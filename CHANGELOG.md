@@ -3,6 +3,28 @@
 所有对本项目的显著更改都将记录在此文件中。
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 规范。
 
+## [0.5.7] - 2026-11-28
+
+### 🐛 全仓深度多视角代码审查与隐性 Bug 修复 (Bug Fixes & Hardening)
+- **【VS Code】并发安全、忽略规则与边界可靠性全面加固**：
+  - 修复 `ClipStackStore.formatAll` 异步读盘期间若暂存栈被清空/修改可能触发数组越界 `TypeError` 的并发缺陷（改用快照迭代）。
+  - 总大小预算精确计入块间分隔符 `"\n\n---\n\n"` 长度，确保最终输出严格不超过 `maxLength`。
+  - 重构忽略规则（抽离 `src/ignoreUtils.ts`）：支持嵌套 `.gitignore` 的 `!pattern` 反选覆盖、修正 `.git/info/exclude` 优先级至 `.gitignore` 之后、修复主动右键被忽略目录（如 `dist`/`.vscode`）误滤为空的问题，以及 `..config` 类合法路径误判缺陷。
+  - 修复大目录递归扫描使用展开运算符 `push(...subFiles)` 引发 V8 参数栈溢出的隐患；修复 `.DS_Store` 无后缀导致 `isBinaryFile` 误判、多根工作区路径区分、盘符根目录名回退、跳转行号 clamp、`copySelection` 异常兜底及 `resetInstance()` 释放状态栏资源。
+- **【JetBrains】线程取消合规、二进制精准识别与过滤器双端对齐**：
+  - 修复 5 处 `catch` 误吞 `ProcessCanceledException` 的取消规范缺陷；全 Action 与回调补齐 `project.isDisposed` 防护及写剪贴板/入栈前最终取消检查。
+  - 排除 `UnknownFileType.INSTANCE` 防无后缀/未知后缀纯文本源码误判为二进制；改用 `getCachedDocument` 并排除大文件截断预览（`isPartialPreviewOfALargeFile`），修复小于 8KB 超剩余预算的未知二进制文件误触发 `TooLarge` 中断后续复制。
+  - 全面对齐 `GitIgnoreFilter`：多层 `.gitignore` 链式反选（敏感文件硬拦截）、外部附加目录独立应用默认忽略与 `.git/info/exclude`、修正 `.git/info/exclude` 优先级、主动复制被忽略目录重置本地根、剥离 UTF-8 BOM 并防御 `IOException`。
+  - `MarkdownFormatter` 计入块间分隔符预算并新增零分配 `utf8ByteLength`；`ManageStackAction` 打开非文本文件自动回退 `openFile`；`BlockClipConfigurable` 动态兼容 `> 10000 MB` 的 Spinner 上限防崩溃。
+- **【Userscript v3.1.2】解析器围栏感知、敏感文件防误发与交互竞态修复**：
+  - `parseBlockClipText` 与 `estimateBlockClipForChat` 升级为围栏感知扫描，杜绝普通 Markdown 代码块内示例 `File:` 误解析或触发粘贴误拦截。
+  - 文件勾选 280ms 防抖期内将旧产物标为过期禁用注入/下载，“一键排除”立即锁态重打包，消除误发敏感文件旧包的时间窗。
+  - 修复降级悬浮按钮残留内嵌悬停样式、`busy` 态点击粘贴胶囊丢内容、文件名输入框 `Ctrl/Cmd+Enter` 冒泡误发消息，并加固 DOS 年份 7-bit 钳制、单文件目录树自适应围栏、`escapeCssAttrValue` 与拖拽/页面退出生命周期清理。
+- **【CI / Release】流水线安全与可靠性加固**：
+  - `esbuild.config.js` 判空 `location` 防二次崩溃；`ci.yaml` 改用 `env` 传参防 shell 注入、优先 `BEFORE_SHA..HEAD` 防止多 commit 漏检 IntelliJ 改动并补齐 `pnpm run build`；`release.yaml` 改用 `awk` 字面精确提取更新日志。
+
+---
+
 ## [0.5.6] - 2026-11-27
 
 ### 🏷️ 元数据更新 (Chore)

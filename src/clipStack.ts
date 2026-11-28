@@ -26,6 +26,7 @@ export class ClipStackManager {
   }
 
   public static resetInstance(): void {
+    ClipStackManager.instance?.statusBarItem.dispose()
     ClipStackManager.instance = undefined
   }
 

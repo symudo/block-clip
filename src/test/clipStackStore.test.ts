@@ -359,4 +359,77 @@ describe('ClipStackStore', () => {
     assert.strictEqual(cancelledRes.processedCount, 0)
     assert.strictEqual(cancelledRes.content, '')
   })
+
+  it('remains safe when the stack is cleared or mutated during async formatAll', async () => {
+    const store = new ClipStackStore()
+    store.addItems([
+      {
+        id: '1',
+        fsPath: '/proj/a.ts',
+        relativePath: 'a.ts',
+        language: 'typescript',
+        isSnippet: false,
+        previewText: 'a',
+        addedAt: 1
+      },
+      {
+        id: '2',
+        fsPath: '/proj/b.ts',
+        relativePath: 'b.ts',
+        language: 'typescript',
+        isSnippet: false,
+        previewText: 'b',
+        addedAt: 2
+      }
+    ])
+
+    const res = await store.formatAll(async (item) => {
+      if (item.id === '1') {
+        store.clear()
+      }
+      return { status: 'ok', content: `// ${item.relativePath}` }
+    })
+
+    assert.strictEqual(res.cancelled, false)
+    assert.strictEqual(res.processedCount, 2)
+    assert.ok(res.content.includes('// a.ts'))
+    assert.ok(res.content.includes('// b.ts'))
+  })
+
+  it('accounts for block separator length when enforcing maxLength budget', async () => {
+    const store = new ClipStackStore()
+    store.addItems([
+      {
+        id: '1',
+        fsPath: '/proj/a.ts',
+        relativePath: 'a.ts',
+        language: 'ts',
+        isSnippet: true,
+        snippetContent: '1',
+        previewText: '1',
+        addedAt: 1
+      },
+      {
+        id: '2',
+        fsPath: '/proj/b.ts',
+        relativePath: 'b.ts',
+        language: 'ts',
+        isSnippet: true,
+        snippetContent: '2',
+        previewText: '2',
+        addedAt: 2
+      }
+    ])
+
+    // 单个块: "File: a.ts\n\n```ts\n1\n```\n" 长度 = 24；两块合计 48，加上分隔符 "\n\n---\n\n"(7) 为 55
+    const exactTwoWithoutSep = await store.formatAll(async () => ({ status: 'missing' }), 48)
+    assert.strictEqual(exactTwoWithoutSep.processedCount, 1)
+    assert.strictEqual(exactTwoWithoutSep.stoppedEarly, true)
+    assert.ok(exactTwoWithoutSep.content.length <= 48)
+
+    const exactTwoWithSep = await store.formatAll(async () => ({ status: 'missing' }), 55)
+    assert.strictEqual(exactTwoWithSep.processedCount, 2)
+    assert.strictEqual(exactTwoWithSep.stoppedEarly, false)
+    assert.strictEqual(exactTwoWithSep.content.length, 55)
+  })
 })

@@ -19,7 +19,7 @@ class ManageStackAction : AnAction(), DumbAware {
 
     override fun update(e: AnActionEvent) {
         val project = e.project
-        val count = if (project != null) ClipStackService.getInstance(project).count() else 0
+        val count = if (project != null && !project.isDisposed) ClipStackService.getInstance(project).count() else 0
         e.presentation.isEnabled = count > 0
         e.presentation.text = BlockClipBundle.message("action.ManageStack.text")
     }
@@ -64,6 +64,7 @@ class ManageStackAction : AnAction(), DumbAware {
 
                     if (selectedValue.item == null) {
                         return doFinalStep {
+                            if (project.isDisposed) return@doFinalStep
                             when (selectedValue.actionId) {
                                 "copy" -> CopyStackAction.executeCopyStack(project)
                                 "clear" -> ClearStackAction.executeClearStack(project)
@@ -81,6 +82,7 @@ class ManageStackAction : AnAction(), DumbAware {
                     ) {
                         override fun onChosen(actionTitle: String?, finalChoice2: Boolean): PopupStep<*>? {
                             return doFinalStep {
+                                if (project.isDisposed) return@doFinalStep
                                 if (actionTitle == removeLabel) {
                                     stackService.removeById(item.id)
                                     notify(
@@ -96,9 +98,12 @@ class ManageStackAction : AnAction(), DumbAware {
                                             NotificationType.WARNING
                                         )
                                     } else {
+                                        val editorManager = FileEditorManager.getInstance(project)
                                         val startLineZeroBased = MarkdownFormatter.parseStartLineZeroBased(item.lineRange)
                                         val descriptor = OpenFileDescriptor(project, item.file, startLineZeroBased, 0)
-                                        FileEditorManager.getInstance(project).openTextEditor(descriptor, true)
+                                        if (editorManager.openTextEditor(descriptor, true) == null) {
+                                            editorManager.openFile(item.file, true)
+                                        }
                                     }
                                 }
                             }
@@ -112,6 +117,7 @@ class ManageStackAction : AnAction(), DumbAware {
         }
 
         private fun notify(project: Project?, content: String, type: NotificationType) {
+            if (project != null && project.isDisposed) return
             NotificationGroupManager.getInstance()
                 .getNotificationGroup("BlockClip Notification")
                 .createNotification(content, type)

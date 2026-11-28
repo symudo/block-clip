@@ -3,11 +3,13 @@ package com.symudo.blockclip
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.fileTypes.FileTypeManager
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.vfs.VirtualFile
 import java.io.File
+import java.io.IOException
 
 class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true) {
 
@@ -46,12 +48,16 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
     fun loadGitIgnore(file: File): Boolean {
         if (!file.exists() || !file.isFile) return false
         var loadedAny = false
-        file.forEachLine { rawLine ->
-            val line = rawLine.trim()
-            if (line.isNotEmpty() && !line.startsWith("#")) {
-                addRule(line)
-                loadedAny = true
+        try {
+            file.forEachLine { rawLine ->
+                val line = rawLine.trimStart('\uFEFF').trim()
+                if (line.isNotEmpty() && !line.startsWith("#")) {
+                    addRule(line)
+                    loadedAny = true
+                }
             }
+        } catch (_: IOException) {
+            return loadedAny
         }
         return loadedAny
     }
@@ -118,13 +124,13 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         return sb.toString()
     }
 
-    fun isIgnoredPath(relativePath: String, isDirectory: Boolean): Boolean {
+    fun evaluatePath(relativePath: String, isDirectory: Boolean, initialIgnored: Boolean = false): Boolean {
         val normalized = relativePath.replace('\\', '/').trimStart('/')
-        if (normalized.isEmpty()) return false
+        if (normalized.isEmpty()) return initialIgnored
         if (!isDirectory && MarkdownFormatter.isSensitiveFile(normalized)) {
             return true
         }
-        var ignored = false
+        var ignored = initialIgnored
         for (rule in patterns) {
             if (rule.isDirectoryOnly && !isDirectory) {
                 // 目录规则（如 build/）同样忽略其内部文件（如 build/a.js），但不忽略同名普通文件（如 build）
@@ -141,15 +147,23 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         return ignored
     }
 
-    fun isIgnored(virtualFile: VirtualFile): Boolean {
+    fun isIgnoredPath(relativePath: String, isDirectory: Boolean): Boolean {
+        return evaluatePath(relativePath, isDirectory, initialIgnored = false)
+    }
+
+    fun evaluate(virtualFile: VirtualFile, initialIgnored: Boolean): Boolean {
         val rootNorm = MarkdownFormatter.normalizePathKey(rootDir.path).trimEnd('/')
         val fileNorm = MarkdownFormatter.normalizePathKey(virtualFile.path)
         val relativePath = if (fileNorm.startsWith("$rootNorm/")) {
             virtualFile.path.replace('\\', '/').substring(rootNorm.length + 1)
         } else {
-            return false
+            return initialIgnored
         }
-        return isIgnoredPath(relativePath, virtualFile.isDirectory)
+        return evaluatePath(relativePath, virtualFile.isDirectory, initialIgnored)
+    }
+
+    fun isIgnored(virtualFile: VirtualFile): Boolean {
+        return evaluate(virtualFile, initialIgnored = false)
     }
 
     companion object {
@@ -161,7 +175,8 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                 ReadAction.compute<Boolean, Throwable> {
                     file.isValid && ProjectFileIndex.getInstance(project).isExcluded(file)
                 }
-            } catch (_: Exception) {
+            } catch (ex: Exception) {
+                if (ex is ProcessCanceledException) throw ex
                 false
             }
         }
@@ -187,7 +202,8 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                     }
                     false
                 }
-            } catch (_: Exception) {
+            } catch (ex: Exception) {
+                if (ex is ProcessCanceledException) throw ex
                 false
             }
         }
@@ -201,18 +217,23 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             val folderFile = File(folder.path)
             val filters = mutableListOf<GitIgnoreFilter>()
 
-            // 1. 构建多层级过滤器链：每个 .gitignore 以其自身所在目录为基准，同时读取 .git/info/exclude
-            if (projectBaseDir != null && projectBaseDir.exists()) {
-                val rootFilter = GitIgnoreFilter(projectBaseDir, includeDefaults = true)
-                rootFilter.loadGitIgnore(File(projectBaseDir, ".git/info/exclude"))
+            // 1. 构建多层级过滤器链：仅当 folder 位于 projectBaseDir 之下时以项目根为起点，
+            //    外部附加模块/目录则以 folder 自身为根，确保默认忽略规则与 .git/info/exclude 生效
+            val rootNorm = projectBaseDir?.let { MarkdownFormatter.normalizePathKey(it.path).trimEnd('/') }
+            val folderNorm = MarkdownFormatter.normalizePathKey(folderFile.path).trimEnd('/')
+            val isUnderProjectBase = projectBaseDir != null && projectBaseDir.exists() && rootNorm != null &&
+                (folderNorm == rootNorm || folderNorm.startsWith("$rootNorm/"))
+
+            if (isUnderProjectBase) {
+                val rootFilter = GitIgnoreFilter(projectBaseDir!!, includeDefaults = true)
+                // Git 规范：.git/info/exclude 优先级高于仓库根 .gitignore，应后加载以允许覆盖
                 rootFilter.loadGitIgnore(File(projectBaseDir, ".gitignore"))
+                rootFilter.loadGitIgnore(File(projectBaseDir, ".git/info/exclude"))
                 filters.add(rootFilter)
 
-                val rootNorm = MarkdownFormatter.normalizePathKey(projectBaseDir.path).trimEnd('/')
-                val folderNorm = MarkdownFormatter.normalizePathKey(folderFile.path).trimEnd('/')
                 if (folderNorm.startsWith("$rootNorm/")) {
                     val relParts = folderFile.path.replace('\\', '/')
-                        .substring(rootNorm.length + 1)
+                        .substring(rootNorm!!.length + 1)
                         .split('/')
                         .filter { it.isNotEmpty() }
                     var cur = projectBaseDir
@@ -226,11 +247,24 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                             }
                         }
                     }
+
+                    // 若用户主动复制一个自身已被父级规则/默认规则忽略的目录（如 dist / build / .vscode），
+                    // 改为以该目录为根应用忽略规则，避免因目录名命中父级规则而将其内部文件全部过滤为空（与 VS Code 对齐）
+                    val folderIgnoredByParent = filters.fold(false) { ignored, filter ->
+                        filter.evaluate(folder, ignored)
+                    }
+                    if (folderIgnoredByParent) {
+                        filters.clear()
+                        val localFilter = GitIgnoreFilter(folderFile, includeDefaults = true)
+                        localFilter.loadGitIgnore(File(folderFile, ".gitignore"))
+                        localFilter.loadGitIgnore(File(folderFile, ".git/info/exclude"))
+                        filters.add(localFilter)
+                    }
                 }
             } else {
                 val localFilter = GitIgnoreFilter(folderFile, includeDefaults = true)
-                localFilter.loadGitIgnore(File(folderFile, ".git/info/exclude"))
                 localFilter.loadGitIgnore(File(folderFile, ".gitignore"))
+                localFilter.loadGitIgnore(File(folderFile, ".git/info/exclude"))
                 filters.add(localFilter)
             }
 
@@ -252,6 +286,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             skipProjectExcluded: Boolean
         ) {
             indicator?.checkCanceled()
+            if (!dir.isValid) return
             val canonicalKey = try {
                 MarkdownFormatter.normalizePathKey(File(dir.path).canonicalPath)
             } catch (_: Exception) {
@@ -276,24 +311,31 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             val children = dir.children ?: return
             for (child in children) {
                 indicator?.checkCanceled()
+                if (!child.isValid) continue
+                // 敏感文件属于安全红线，不可被任何子目录 .gitignore 的 ! 规则反选放行
+                if (!child.isDirectory && MarkdownFormatter.isSensitiveFile(child.name)) {
+                    continue
+                }
                 // 尊重 IDE 目录树中的忽略与排除目录（例如插件生成并隐藏的数据/日志目录）
                 if (isHiddenOrExcludedInIde(child, project, skipProjectExcluded)) {
                     continue
                 }
-                if (activeFilters.any { it.isIgnored(child) }) {
+                // 从外到内链式评估多层 .gitignore，使子目录反选规则（!pattern）能够覆盖父级忽略规则
+                val isIgnored = activeFilters.fold(false) { ignored, filter ->
+                    filter.evaluate(child, ignored)
+                }
+                if (isIgnored) {
                     continue
                 }
                 if (child.isDirectory) {
                     traverse(child, activeFilters, result, visitedDirs, indicator, project, skipProjectExcluded)
                 } else {
-                    if (!MarkdownFormatter.isSensitiveFile(child.name)) {
-                        result.add(child)
-                        if (indicator != null && (result.size == 1 || result.size % 20 == 0)) {
-                            indicator.text2 = if (ApplicationManager.getApplication() != null) {
-                                BlockClipBundle.message("progress.scanning.count", result.size)
-                            } else {
-                                "Scanning (${result.size})..."
-                            }
+                    result.add(child)
+                    if (indicator != null && (result.size == 1 || result.size % 20 == 0)) {
+                        indicator.text2 = if (ApplicationManager.getApplication() != null) {
+                            BlockClipBundle.message("progress.scanning.count", result.size)
+                        } else {
+                            "Scanning (${result.size})..."
                         }
                     }
                 }

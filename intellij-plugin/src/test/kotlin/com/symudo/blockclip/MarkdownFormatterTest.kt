@@ -131,4 +131,23 @@ class MarkdownFormatterTest {
         assertEquals("abcdef", MarkdownFormatter.sanitizeForClipboard("abc\u0000def"))
         assertEquals("clean", MarkdownFormatter.sanitizeForClipboard("clean"))
     }
+
+    @Test
+    fun testUtf8ByteLengthMatchesStandardEncoding() {
+        val samples = listOf(
+            "",
+            "hello world 123",
+            "café résumé",
+            "你好世界，BlockClip 测试！",
+            "Emoji 🚀🎉👨‍👩‍👧‍👦 end",
+            "unpaired high \uD83D and low \uDE80 surrogates"
+        )
+        for (sample in samples) {
+            assertEquals(
+                sample.toByteArray(Charsets.UTF_8).size.toLong(),
+                MarkdownFormatter.utf8ByteLength(sample),
+                "Mismatch for sample: $sample"
+            )
+        }
+    }
 }

@@ -70,6 +70,7 @@ class CopySelectionAction : AnAction(), DumbAware {
         }
 
         private fun notify(project: com.intellij.openapi.project.Project?, content: String, type: NotificationType) {
+            if (project != null && project.isDisposed) return
             NotificationGroupManager.getInstance()
                 .getNotificationGroup("BlockClip Notification")
                 .createNotification(content, type)

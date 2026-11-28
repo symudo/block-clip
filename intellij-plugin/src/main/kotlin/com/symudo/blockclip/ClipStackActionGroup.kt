@@ -11,7 +11,7 @@ class ClipStackActionGroup : DefaultActionGroup(), DumbAware {
 
     override fun update(e: AnActionEvent) {
         val project = e.project
-        val count = if (project != null) ClipStackService.getInstance(project).count() else 0
+        val count = if (project != null && !project.isDisposed) ClipStackService.getInstance(project).count() else 0
         e.presentation.text = if (count > 0) {
             BlockClipBundle.message("group.ClipStack.count.text", count)
         } else {

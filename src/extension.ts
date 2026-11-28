@@ -4,6 +4,7 @@ import ignore from 'ignore'
 import * as vscode from 'vscode'
 import { ClipStackManager } from './clipStack'
 import {
+  BLOCK_SEPARATOR,
   DEFAULT_MAX_CONTENT_SIZE_MB,
   formatFileBlock,
   formatLineRange,
@@ -16,11 +17,7 @@ import {
   resolveMaxContentLength,
   sanitizeForClipboard
 } from './formatter'
-
-interface ScopedIgnore {
-  baseDir: string
-  ig: ReturnType<typeof ignore>
-}
+import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
 
 interface ProcessUrisResult {
   content: string
@@ -69,7 +66,15 @@ function getRelativePath(uri: vscode.Uri, workspaceFolder?: vscode.WorkspaceFold
     return path.basename(uri.path) || uri.toString()
   }
   const folder = workspaceFolder ?? vscode.workspace.getWorkspaceFolder(uri)
-  return folder ? path.relative(folder.uri.fsPath, uri.fsPath).replace(/\\/g, '/') : path.basename(uri.fsPath)
+  if (!folder) {
+    return path.basename(uri.fsPath)
+  }
+  const rel = path.relative(folder.uri.fsPath, uri.fsPath).replace(/\\/g, '/')
+  const isMultiRoot = (vscode.workspace.workspaceFolders?.length ?? 0) > 1
+  if (isMultiRoot) {
+    return rel ? `${folder.name}/${rel}` : folder.name
+  }
+  return rel
 }
 
 async function readGitIgnoreScope(dirUri: vscode.Uri, includeDefaults = false): Promise<ScopedIgnore | null> {
@@ -98,15 +103,6 @@ async function readGitIgnoreScope(dirUri: vscode.Uri, includeDefaults = false): 
     } catch {
       // 忽略配置读取异常
     }
-
-    // 同步读取 .git/info/exclude（本地私有忽略规则）
-    try {
-      const gitExcludeUri = vscode.Uri.joinPath(dirUri, '.git', 'info', 'exclude')
-      const bytes = await vscode.workspace.fs.readFile(gitExcludeUri)
-      ig.add(Buffer.from(bytes).toString('utf8'))
-    } catch {
-      // 无 .git/info/exclude 时静默处理
-    }
   }
 
   try {
@@ -118,21 +114,18 @@ async function readGitIgnoreScope(dirUri: vscode.Uri, includeDefaults = false): 
     // 无 .gitignore 时静默处理
   }
 
-  return hasRules ? { baseDir: dirUri.fsPath, ig } : null
-}
-
-function isIgnoredByScopes(entryFsPath: string, isDirectory: boolean, scopes: ScopedIgnore[]): boolean {
-  for (const scope of scopes) {
-    const rel = path.relative(scope.baseDir, entryFsPath).replace(/\\/g, '/')
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-      continue
-    }
-    const candidate = isDirectory ? `${rel}/` : rel
-    if (scope.ig.ignores(candidate)) {
-      return true
+  if (includeDefaults) {
+    // 遵循 Git 优先级规范：.git/info/exclude（本地私有忽略规则）在 .gitignore 之后加载
+    try {
+      const gitExcludeUri = vscode.Uri.joinPath(dirUri, '.git', 'info', 'exclude')
+      const bytes = await vscode.workspace.fs.readFile(gitExcludeUri)
+      ig.add(Buffer.from(bytes).toString('utf8'))
+    } catch {
+      // 无 .git/info/exclude 时静默处理
     }
   }
-  return false
+
+  return hasRules ? { baseDir: dirUri.fsPath, ig } : null
 }
 
 async function getAllFileUris(
@@ -192,7 +185,10 @@ async function getAllFileUris(
     }
 
     if (isDir) {
-      allFiles.push(...(await getAllFileUris(entryUri, activeScopes, visitedRealDirs, onFileFound, token, counter)))
+      const subFiles = await getAllFileUris(entryUri, activeScopes, visitedRealDirs, onFileFound, token, counter)
+      for (const file of subFiles) {
+        allFiles.push(file)
+      }
     } else if (isFile) {
       if (isSensitiveFile(entryUri.fsPath)) {
         continue
@@ -225,19 +221,34 @@ async function collectFolderFileUris(
       scopes.push(rootScope)
     }
 
-    const relToRoot = path.relative(workspaceFolder.uri.fsPath, folderUri.fsPath)
-    if (relToRoot && !relToRoot.startsWith('..') && !path.isAbsolute(relToRoot)) {
-      const parts = relToRoot.split(path.sep).filter(Boolean)
+    const relToRoot = getRelativeSubpath(workspaceFolder.uri.fsPath, folderUri.fsPath)
+    if (relToRoot) {
+      const parts = relToRoot.split('/').filter(Boolean)
       let currentUri = workspaceFolder.uri
-      for (const part of parts) {
+      // 先加载严格父级目录的 .gitignore，不含目标目录自身
+      for (let i = 0; i < parts.length - 1; i++) {
         if (token?.isCancellationRequested) {
           return []
         }
-        currentUri = vscode.Uri.joinPath(currentUri, part)
+        currentUri = vscode.Uri.joinPath(currentUri, parts[i])
         const midScope = await readGitIgnoreScope(currentUri, false)
         if (midScope) {
           scopes.push(midScope)
         }
+      }
+
+      // 若用户显式选中了被父级规则或默认规则忽略的目录（如 .vscode、dist），以该目录自身为根应用忽略规则
+      if (isIgnoredByScopes(folderUri.fsPath, true, scopes)) {
+        const selfScope = await readGitIgnoreScope(folderUri, true)
+        return getAllFileUris(folderUri, selfScope ? [selfScope] : [], new Set<string>(), onFileFound, token, counter)
+      }
+
+      if (token?.isCancellationRequested) {
+        return []
+      }
+      const targetScope = await readGitIgnoreScope(folderUri, false)
+      if (targetScope) {
+        scopes.push(targetScope)
       }
     }
   } else {
@@ -391,7 +402,13 @@ async function processUris(
     const displayName = uri.scheme === 'untitled' ? getRelativePath(uri) : path.basename(uri.fsPath)
     reportItem?.(i + 1, total, displayName)
 
-    const remaining = maxLength - currentLength
+    const separatorLength = allFormattedContents.length > 0 ? BLOCK_SEPARATOR.length : 0
+    const remaining = maxLength - currentLength - separatorLength
+    if (remaining <= 0) {
+      stoppedEarly = true
+      break
+    }
+
     const result = await getFormattedFileString(uri, remaining)
 
     if (token?.isCancellationRequested) {
@@ -417,10 +434,10 @@ async function processUris(
       firstProcessedPath = uri.scheme === 'untitled' ? getRelativePath(uri) : uri.fsPath
     }
     allFormattedContents.push(result.block)
-    currentLength += result.block.length
+    currentLength += separatorLength + result.block.length
   }
 
-  const finalContent = sanitizeForClipboard(allFormattedContents.join('\n\n---\n\n'))
+  const finalContent = sanitizeForClipboard(allFormattedContents.join(BLOCK_SEPARATOR))
   return {
     content: finalContent,
     processedCount: allFormattedContents.length,
@@ -455,25 +472,31 @@ export function activate(context: vscode.ExtensionContext) {
       return
     }
 
-    const { sizeMB, maxLength } = getMaxContentConfig()
-    const doc = editor.document
-    const selection = editor.selection
-    const snippetText = doc.getText(selection)
-    const lineRange = formatLineRange(selection.start.line, selection.end.line, selection.end.character)
-    const relPath = getRelativePath(doc.uri)
-    const lang = getLanguage(doc.uri.fsPath, doc.languageId)
-    const formatted = sanitizeForClipboard(formatFileBlock(relPath, lang, snippetText, lineRange))
+    try {
+      const { sizeMB, maxLength } = getMaxContentConfig()
+      const doc = editor.document
+      const selection = editor.selection
+      const snippetText = doc.getText(selection)
+      const lineRange = formatLineRange(selection.start.line, selection.end.line, selection.end.character)
+      const relPath = getRelativePath(doc.uri)
+      const lang = getLanguage(doc.uri.fsPath, doc.languageId)
+      const formatted = sanitizeForClipboard(formatFileBlock(relPath, lang, snippetText, lineRange))
 
-    if (formatted.length > maxLength) {
-      vscode.window.showWarningMessage(vscode.l10n.t('Selected content exceeds the {0}MB size limit.', sizeMB))
-      return
+      if (formatted.length > maxLength) {
+        vscode.window.showWarningMessage(vscode.l10n.t('Selected content exceeds the {0}MB size limit.', sizeMB))
+        return
+      }
+
+      await vscode.env.clipboard.writeText(formatted)
+      const stats = formatStats(formatted)
+      vscode.window.showInformationMessage(
+        vscode.l10n.t('Snippet copied: {0} ({1}) [{2}]', path.basename(relPath), lineRange, stats)
+      )
+    } catch (error) {
+      console.error(error)
+      const message = getErrorMessage(error)
+      vscode.window.showErrorMessage(vscode.l10n.t('Failed to copy file content: {0}', message))
     }
-
-    await vscode.env.clipboard.writeText(formatted)
-    const stats = formatStats(formatted)
-    vscode.window.showInformationMessage(
-      vscode.l10n.t('Snippet copied: {0} ({1}) [{2}]', path.basename(relPath), lineRange, stats)
-    )
   })
 
   // 1. 复制单文件 / 多文件（无参数快捷键触发且有选区时，智能复制选中片段）
@@ -608,7 +631,7 @@ export function activate(context: vscode.ExtensionContext) {
           return
         }
 
-        const folderName = path.basename(targetFolderUri.fsPath)
+        const folderName = path.basename(targetFolderUri.fsPath) || targetFolderUri.fsPath
         const { sizeMB, maxLength } = getMaxContentConfig()
 
         const runResult = await vscode.window.withProgress(
@@ -773,7 +796,9 @@ export function activate(context: vscode.ExtensionContext) {
               if (token?.isCancellationRequested) {
                 return true
               }
-              fileUris.push(...folderFiles)
+              for (const file of folderFiles) {
+                fileUris.push(file)
+              }
             }
           }
           return Boolean(token?.isCancellationRequested)
@@ -1051,7 +1076,7 @@ export function activate(context: vscode.ExtensionContext) {
             if (item.lineRange) {
               const match = item.lineRange.match(/\d+/)
               if (match) {
-                const lineNum = Math.max(0, parseInt(match[0], 10) - 1)
+                const lineNum = Math.min(Math.max(0, parseInt(match[0], 10) - 1), Math.max(0, doc.lineCount - 1))
                 const pos = new vscode.Position(lineNum, 0)
                 ed.selection = new vscode.Selection(pos, pos)
                 ed.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter)

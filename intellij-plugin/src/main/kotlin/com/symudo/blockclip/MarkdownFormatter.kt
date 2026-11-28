@@ -3,6 +3,8 @@ package com.symudo.blockclip
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.fileTypes.UnknownFileType
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
@@ -14,6 +16,7 @@ import kotlin.math.max
 object MarkdownFormatter {
     const val DEFAULT_MAX_CONTENT_SIZE_MB = 50
     const val MAX_CONTENT_LENGTH: Long = DEFAULT_MAX_CONTENT_SIZE_MB.toLong() * 1024L * 1024L
+    const val BLOCK_SEPARATOR = "\n\n---\n\n"
 
     /**
      * 将用户配置的 MB 上限换算为最大字符/字节数（使用 Long 避免大数值 Int 溢出）。
@@ -122,16 +125,21 @@ object MarkdownFormatter {
         if (extension != null && binaryExtensions.contains(extension)) {
             return true
         }
-        // 在真实 IDE 环境下于 ReadAction 中借助 IntelliJ 自身文件类型系统判定二进制文件
+        // 在真实 IDE 环境下于 ReadAction 中借助 IntelliJ 自身文件类型系统判定已知二进制文件；
+        // 排除 UnknownFileType（其 isBinary 恒为 true，否则未装语言插件的纯文本源码会被误判为二进制），
+        // 未知类型交由后续前 8KB 流式 NUL 探测按内容准确判定。
         if (ApplicationManager.getApplication() != null) {
             try {
                 val isBinary = ReadAction.compute<Boolean, Throwable> {
-                    file.isValid && file.fileType.isBinary
+                    if (!file.isValid) return@compute false
+                    val fileType = file.fileType
+                    fileType !== UnknownFileType.INSTANCE && fileType.isBinary
                 }
                 if (isBinary) {
                     return true
                 }
-            } catch (_: Exception) {
+            } catch (ex: Exception) {
+                if (ex is ProcessCanceledException) throw ex
             }
         }
         return false
@@ -263,8 +271,34 @@ object MarkdownFormatter {
         }
     }
 
+    /**
+     * 零分配计算字符串的 UTF-8 字节长度（与 String.toByteArray(Charsets.UTF_8).size 字节级等价），
+     * 避免大文本统计时额外分配整份临时 ByteArray。
+     */
+    fun utf8ByteLength(text: String): Long {
+        var bytes = 0L
+        var i = 0
+        val len = text.length
+        while (i < len) {
+            val ch = text[i]
+            val code = ch.code
+            when {
+                code <= 0x7F -> bytes += 1L
+                code <= 0x7FF -> bytes += 2L
+                Character.isHighSurrogate(ch) && i + 1 < len && Character.isLowSurrogate(text[i + 1]) -> {
+                    bytes += 4L
+                    i++
+                }
+                Character.isSurrogate(ch) -> bytes += 1L
+                else -> bytes += 3L
+            }
+            i++
+        }
+        return bytes
+    }
+
     fun formatStats(text: String): String {
-        val byteSize = text.toByteArray(Charsets.UTF_8).size.toLong()
+        val byteSize = utf8ByteLength(text)
         val tokens = estimateTokens(text)
         return "${formatBytes(byteSize)}, ${formatTokenCount(tokens)}"
     }
@@ -293,11 +327,15 @@ object MarkdownFormatter {
             return FileReadResult.Missing
         }
 
-        // 优先在 ReadAction 中读取已打开的 Document 内存缓存，实现“未保存脏数据优先”且线程安全
+        // 优先在 ReadAction 中仅读取已缓存/已打开的 Document（绝不用 getDocument 强行加载未打开文件，
+        // 避免绕过前 8KB 二进制探测与物理大小预检，同时排除超大文件的截断预览文档）
         val app = ApplicationManager.getApplication()
         if (app != null) {
             val docText = ReadAction.compute<String?, Throwable> {
-                if (!file.isValid) null else FileDocumentManager.getInstance().getDocument(file)?.text
+                if (!file.isValid) return@compute null
+                val fdm = FileDocumentManager.getInstance()
+                val doc = fdm.getCachedDocument(file) ?: return@compute null
+                if (fdm.isPartialPreviewOfALargeFile(doc)) null else doc.text
             }
             if (docText != null) {
                 return if (docText.length.toLong() > remainingBudget) {
@@ -308,14 +346,13 @@ object MarkdownFormatter {
             }
         }
 
-        // 大文件在检查大小上限与全量读盘前，先仅流式读取前 8KB 探测二进制，避免超大未知二进制文件误中断后续复制
-        if (file.length > 8192L && isFileHeaderBinary(file)) {
-            return FileReadResult.Binary
-        }
-
-        // 读取磁盘前先预检物理大小，避免将超大文件整份读入内存
+        // 超出剩余预算时先流式读取前 8KB 探测二进制，避免未知二进制文件误报 TooLarge 中断后续复制；
+        // 对大于 1MB 的未超限大文件也先做前 8KB 头探测，防止无限制模式下将超大未知二进制整份读入内存
         if (file.length > remainingBudget) {
-            return FileReadResult.TooLarge
+            return if (isFileHeaderBinary(file)) FileReadResult.Binary else FileReadResult.TooLarge
+        }
+        if (file.length > 1024L * 1024L && isFileHeaderBinary(file)) {
+            return FileReadResult.Binary
         }
 
         return try {
@@ -329,7 +366,8 @@ object MarkdownFormatter {
             } else {
                 FileReadResult.Ok(text)
             }
-        } catch (_: Exception) {
+        } catch (ex: Exception) {
+            if (ex is ProcessCanceledException) throw ex
             FileReadResult.Missing
         }
     }
@@ -351,7 +389,8 @@ object MarkdownFormatter {
                 }
                 false
             }
-        } catch (_: Exception) {
+        } catch (ex: Exception) {
+            if (ex is ProcessCanceledException) throw ex
             false
         }
     }
@@ -401,7 +440,12 @@ object MarkdownFormatter {
                 indicator.text2 = "(${index + 1}/$total) ${file.name}"
             }
 
-            val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength
+            val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR.length.toLong()
+            val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
+            if (remaining < 0L) {
+                stoppedEarly = true
+                break
+            }
             val relativePath = getRelativePath(file, project)
             val block = if (isBinaryFile(file)) {
                 "File: $relativePath\n"
@@ -434,10 +478,10 @@ object MarkdownFormatter {
                 firstProcessedFileName = file.name
             }
             formattedContents.add(block)
-            currentLength += block.length.toLong()
+            currentLength += separatorLen + block.length.toLong()
         }
 
-        val finalContent = sanitizeForClipboard(formattedContents.joinToString("\n\n---\n\n"))
+        val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
         return ProcessResult(finalContent, formattedContents.size, stoppedEarly, skippedMissing, firstProcessedFileName)
     }
 
@@ -492,7 +536,12 @@ object MarkdownFormatter {
                 indicator.text2 = "(${index + 1}/$total) ${item.file.name}"
             }
 
-            val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength
+            val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR.length.toLong()
+            val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
+            if (remaining < 0L) {
+                stoppedEarly = true
+                break
+            }
             val relativePath = item.relativePath.ifEmpty { getRelativePath(item.file, project) }
             val block = if (!item.isSnippet && isBinaryFile(item.file)) {
                 "File: $relativePath\n"
@@ -529,10 +578,10 @@ object MarkdownFormatter {
                 firstProcessedFileName = item.file.name
             }
             formattedContents.add(block)
-            currentLength += block.length.toLong()
+            currentLength += separatorLen + block.length.toLong()
         }
 
-        val finalContent = sanitizeForClipboard(formattedContents.joinToString("\n\n---\n\n"))
+        val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
         return ProcessResult(finalContent, formattedContents.size, stoppedEarly, skippedMissing, firstProcessedFileName)
     }
 }

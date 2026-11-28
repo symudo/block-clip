@@ -22,6 +22,7 @@ describe('Formatter & Helpers', () => {
     assert.strictEqual(isBinaryFile('image.png'), true)
     assert.strictEqual(isBinaryFile('data.sqlite'), true)
     assert.strictEqual(isBinaryFile('cache.db'), true)
+    assert.strictEqual(isBinaryFile('/proj/.DS_Store'), true)
     assert.strictEqual(isBinaryFile('script.ts'), false)
     assert.strictEqual(isBinaryFile('README.md'), false)
 

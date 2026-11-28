@@ -17,8 +17,9 @@ class BlockClipConfigurable : Configurable {
     override fun getDisplayName(): String = BlockClipBundle.message("settings.display.name")
 
     override fun createComponent(): JComponent {
-        val currentVal = BlockClipSettings.getCurrentMaxSizeMB()
-        val spinner = JSpinner(SpinnerNumberModel(currentVal, 0, 10000, 10))
+        val currentVal = BlockClipSettings.getCurrentMaxSizeMB().coerceAtLeast(0)
+        val maxVal = maxOf(DEFAULT_SPINNER_MAX_MB, currentVal)
+        val spinner = JSpinner(SpinnerNumberModel(currentVal, 0, maxVal, 10))
         maxSizeSpinner = spinner
 
         val hintLabel = JBLabel(BlockClipBundle.message("settings.maxSizeMB.hint")).apply {
@@ -47,11 +48,24 @@ class BlockClipConfigurable : Configurable {
     }
 
     override fun reset() {
-        maxSizeSpinner?.value = BlockClipSettings.getCurrentMaxSizeMB()
+        val currentVal = BlockClipSettings.getCurrentMaxSizeMB().coerceAtLeast(0)
+        val spinner = maxSizeSpinner ?: return
+        val model = spinner.model as? SpinnerNumberModel
+        if (model != null) {
+            val currentMax = (model.maximum as? Number)?.toInt() ?: DEFAULT_SPINNER_MAX_MB
+            if (currentVal > currentMax) {
+                model.maximum = currentVal
+            }
+        }
+        spinner.value = currentVal
     }
 
     override fun disposeUIResources() {
         mainPanel = null
         maxSizeSpinner = null
+    }
+
+    companion object {
+        private const val DEFAULT_SPINNER_MAX_MB = 10000
     }
 }

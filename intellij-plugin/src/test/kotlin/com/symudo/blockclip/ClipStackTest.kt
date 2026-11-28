@@ -1,8 +1,10 @@
 package com.symudo.blockclip
 
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.vfs.VirtualFile
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
@@ -17,7 +19,9 @@ class ClipStackTest {
         private val valid: Boolean = true,
         private val fakeLength: Long? = null,
         private val failOnRead: Boolean = false,
-        private val headerBytes: ByteArray? = null
+        private val headerBytes: ByteArray? = null,
+        private val throwPceOnRead: Boolean = false,
+        private val throwPceOnHeaderStream: Boolean = false
     ) : VirtualFile() {
         override fun getName(): String = fileName
         override fun getFileSystem() = throw UnsupportedOperationException()
@@ -30,6 +34,9 @@ class ClipStackTest {
         override fun getOutputStream(requestor: Any?, newModificationStamp: Long, newTimeStamp: Long): OutputStream =
             throw UnsupportedOperationException()
         override fun contentsToByteArray(): ByteArray {
+            if (throwPceOnRead) {
+                throw ProcessCanceledException()
+            }
             if (failOnRead) {
                 throw AssertionError("Should not read oversized file into memory!")
             }
@@ -38,8 +45,12 @@ class ClipStackTest {
         override fun getTimeStamp(): Long = 0
         override fun getLength(): Long = fakeLength ?: rawContent.length.toLong()
         override fun refresh(asynchronous: Boolean, recursive: Boolean, postRunnable: Runnable?) {}
-        override fun getInputStream(): InputStream =
-            headerBytes?.let { ByteArrayInputStream(it) } ?: throw UnsupportedOperationException()
+        override fun getInputStream(): InputStream {
+            if (throwPceOnHeaderStream) {
+                throw ProcessCanceledException()
+            }
+            return headerBytes?.let { ByteArrayInputStream(it) } ?: throw UnsupportedOperationException()
+        }
         override fun getExtension(): String = fileName.substringAfterLast('.', "")
     }
 
@@ -151,6 +162,21 @@ class ClipStackTest {
         val truncated = MarkdownFormatter.processClipItems(listOf(item1, item2), null, maxLength = 70)
         assertEquals(1, truncated.processedCount)
         assertTrue(truncated.stoppedEarly)
+
+        // 验证预算计算包含块间分隔符 "\n\n---\n\n"（7 字符），最终输出绝不超过 maxLength
+        val block1Len = MarkdownFormatter.formatClipItem(item1, null).length
+        val block2Len = MarkdownFormatter.formatClipItem(item2, null).length
+        val exactWithoutSep = (block1Len + block2Len).toLong()
+        val sepTruncated = MarkdownFormatter.processClipItems(listOf(item1, item2), null, maxLength = exactWithoutSep)
+        assertEquals(1, sepTruncated.processedCount)
+        assertTrue(sepTruncated.stoppedEarly)
+        assertTrue(sepTruncated.content.length.toLong() <= exactWithoutSep)
+
+        val exactWithSep = exactWithoutSep + MarkdownFormatter.BLOCK_SEPARATOR.length.toLong()
+        val sepFits = MarkdownFormatter.processClipItems(listOf(item1, item2), null, maxLength = exactWithSep)
+        assertEquals(2, sepFits.processedCount)
+        assertFalse(sepFits.stoppedEarly)
+        assertEquals(exactWithSep, sepFits.content.length.toLong())
     }
 
     @Test
@@ -177,5 +203,43 @@ class ClipStackTest {
         assertFalse(resWithHuge.stoppedEarly)
         assertTrue(resWithHuge.content.contains("File: huge_unknown_cache\n"))
         assertTrue(resWithHuge.content.contains("fun main() = println(\"OK\")"))
+
+        // 验证小于 8KB 但超过剩余预算的未知二进制文件同样通过流式头探测识别为 Binary，不误判 TooLarge 中断后续文件
+        val smallOverBudgetBinary = DummyVirtualFile(
+            fileName = "small_cache_blob",
+            fakeLength = 4096L,
+            failOnRead = true,
+            headerBytes = byteArrayOf(0x00, 0x01, 0x02, 0x03)
+        )
+        val resWithSmallBinary = MarkdownFormatter.processFiles(
+            listOf(smallOverBudgetBinary, normalCodeFile),
+            null,
+            maxLength = 100
+        )
+        assertEquals(2, resWithSmallBinary.processedCount)
+        assertFalse(resWithSmallBinary.stoppedEarly)
+        assertTrue(resWithSmallBinary.content.contains("File: small_cache_blob\n"))
+        assertTrue(resWithSmallBinary.content.contains("fun main() = println(\"OK\")"))
+    }
+
+    @Test
+    fun testProcessCanceledExceptionIsNeverSwallowedDuringFileRead() {
+        val pceOnReadFile = DummyVirtualFile(
+            fileName = "CancelRead.kt",
+            rawContent = "fun a() {}",
+            throwPceOnRead = true
+        )
+        assertThrows(ProcessCanceledException::class.java) {
+            MarkdownFormatter.processFiles(listOf(pceOnReadFile), null)
+        }
+
+        val pceOnHeaderFile = DummyVirtualFile(
+            fileName = "CancelHeader.bin_unknown",
+            fakeLength = 2L * 1024 * 1024,
+            throwPceOnHeaderStream = true
+        )
+        assertThrows(ProcessCanceledException::class.java) {
+            MarkdownFormatter.processFiles(listOf(pceOnHeaderFile), null, maxLength = 1024)
+        }
     }
 }

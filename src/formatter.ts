@@ -2,6 +2,7 @@ import * as path from 'node:path'
 
 export const DEFAULT_MAX_CONTENT_SIZE_MB = 50
 export const MAX_CONTENT_LENGTH = DEFAULT_MAX_CONTENT_SIZE_MB * 1024 * 1024
+export const BLOCK_SEPARATOR = '\n\n---\n\n'
 
 /**
  * 将用户配置的 MB 上限换算为最大字符/字节数。
@@ -160,7 +161,11 @@ export function normalizePathKey(filePath: string, isCaseInsensitive: boolean = 
 }
 
 export function isBinaryFile(filePath: string): boolean {
-  const extension = path.extname(filePath).substring(1).toLowerCase()
+  const baseName = path.basename(filePath).toLowerCase()
+  if (baseName === '.ds_store') {
+    return true
+  }
+  const extension = path.extname(baseName).substring(1)
   return binaryFileExtensions.has(extension)
 }
 

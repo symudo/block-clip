@@ -2,7 +2,7 @@
   "name": "block-clip",
   "displayName": "blockClip",
   "description": "%extension.description%",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "author": "六月的雨",
   "publisher": "rainyJune",
   "l10n": "./l10n",

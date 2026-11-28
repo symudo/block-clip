@@ -14,7 +14,7 @@ class ClearStackAction : AnAction(), DumbAware {
 
     override fun update(e: AnActionEvent) {
         val project = e.project
-        val count = if (project != null) ClipStackService.getInstance(project).count() else 0
+        val count = if (project != null && !project.isDisposed) ClipStackService.getInstance(project).count() else 0
         e.presentation.isEnabled = count > 0
         e.presentation.text = BlockClipBundle.message("action.ClearStack.text")
     }
@@ -36,6 +36,7 @@ class ClearStackAction : AnAction(), DumbAware {
         }
 
         private fun notify(project: Project?, content: String, type: NotificationType) {
+            if (project != null && project.isDisposed) return
             NotificationGroupManager.getInstance()
                 .getNotificationGroup("BlockClip Notification")
                 .createNotification(content, type)

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BlockClip to ZIP for Gemini & AI Studio (丝滑无闪烁 Pro)
 // @namespace    https://github.com/symudo/block-clip
-// @version      3.1.1
+// @version      3.1.2
 // @description  将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置原生流式 DEFLATE 压缩引擎(零CDN/彻底修复沙箱卡死)，融合【工具栏内嵌秒传】+【全程可视化进度 HUD】+【粘贴无闪烁/原生Input/自动兜底】+【聊天框自动转附件】+【侧边栏与面板上下自由拖动】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
 // @author       六月的雨
 // @license      MIT
@@ -424,6 +424,20 @@
   const FILE_HEADER_REGEX = /^File:\s*(.+?)(?:\s*\((lines?\s*[\d\s,-]+)\))?\s*$/i
   const FENCE_START_REGEX = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/
 
+  function matchFenceStart(line) {
+    if (!line) return null
+    const m = line.match(FENCE_START_REGEX)
+    if (!m) return null
+    const fenceStr = m[1]
+    const infoStr = (m[2] || '').trim()
+    if (fenceStr[0] === '`' && infoStr.includes('`')) return null
+    return { fenceChar: fenceStr[0], fenceLen: fenceStr.length, infoStr }
+  }
+
+  function buildFenceEndRegex(fenceChar, fenceLen) {
+    return new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}\\s*$`)
+  }
+
   function normalizePath(filePath) {
     if (!filePath) return ''
     let normalized = String(filePath).trim()
@@ -451,27 +465,75 @@
 
   function estimateBlockClipForChat(text) {
     if (!text || text.length < 24 || !/file:/i.test(text)) return { match: false, estimatedFiles: 0 }
-    const clean = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+    const clean = (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).replace(/\r\n?/g, '\n')
     if (!/^ {0,3}(`{3,}|~{3,})/m.test(clean)) return { match: false, estimatedFiles: 0 }
 
-    const headerRe = /^File:\s*(.+?)(?:\s*\((lines?\s*[\d\s,-]+)\))?\s*$/gim
+    const lines = clean.split('\n')
     const uniquePaths = new Set()
     let headerCount = 0
-    for (const m of clean.matchAll(headerRe)) {
-      headerCount++
-      const p = normalizePath(m[1])
-      if (p) uniquePaths.add(p)
+    let fencedHeaderCount = 0
+    let hasPendingHeader = false
+    let inFence = false
+    let fenceEndRe = null
+    let firstNonEmptyLine = null
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      if (firstNonEmptyLine === null && line.trim() !== '') firstNonEmptyLine = line
+
+      if (inFence) {
+        if (fenceEndRe?.test(line)) {
+          inFence = false
+          fenceEndRe = null
+        }
+        continue
+      }
+
+      const fileMatch = line.match(FILE_HEADER_REGEX)
+      if (fileMatch) {
+        headerCount++
+        hasPendingHeader = true
+        const p = normalizePath(fileMatch[1])
+        if (p) uniquePaths.add(p)
+        continue
+      }
+
+      const fence = matchFenceStart(line)
+      if (fence) {
+        if (hasPendingHeader) {
+          fencedHeaderCount++
+          hasPendingHeader = false
+        }
+        inFence = true
+        fenceEndRe = buildFenceEndRegex(fence.fenceChar, fence.fenceLen)
+        continue
+      }
+
+      if (hasPendingHeader && line.trim() === '---') {
+        let upcoming = null
+        for (let j = i + 1; j < lines.length; j++) {
+          if (lines[j].trim() !== '') {
+            upcoming = lines[j]
+            break
+          }
+        }
+        if (!matchFenceStart(upcoming)) hasPendingHeader = false
+      }
     }
 
-    if (headerCount >= 2 && uniquePaths.size >= 1) {
+    if (headerCount >= 2 && uniquePaths.size >= 1 && fencedHeaderCount >= 1) {
       return { match: true, estimatedFiles: uniquePaths.size }
     }
 
-    if (headerCount === 1 && uniquePaths.size === 1 && clean.length >= SINGLE_FILE_INTERCEPT_MIN_CHARS) {
-      const firstLine = clean.trimStart().split(/\r?\n/, 1)[0] || ''
-      if (FILE_HEADER_REGEX.test(firstLine)) {
-        return { match: true, estimatedFiles: 1 }
-      }
+    if (
+      headerCount === 1 &&
+      uniquePaths.size === 1 &&
+      fencedHeaderCount === 1 &&
+      clean.length >= SINGLE_FILE_INTERCEPT_MIN_CHARS &&
+      firstNonEmptyLine &&
+      FILE_HEADER_REGEX.test(firstNonEmptyLine)
+    ) {
+      return { match: true, estimatedFiles: 1 }
     }
 
     return { match: false, estimatedFiles: 0 }
@@ -541,14 +603,10 @@
         continue
       }
       if (currentFile) {
-        const fenceMatch = line.match(FENCE_START_REGEX)
-        if (fenceMatch) {
-          const fenceStr = fenceMatch[1]
-          const infoStr = (fenceMatch[2] || '').trim()
-          if (fenceStr[0] === '`' && infoStr.includes('`')) continue
-          const fenceChar = fenceStr[0] === '`' ? '`' : '~'
-          fenceEndRegex = new RegExp(`^ {0,3}${fenceChar}{${fenceStr.length},}\\s*$`)
-          const langToken = infoStr ? infoStr.split(/\s+/)[0] : 'plaintext'
+        const fence = matchFenceStart(line)
+        if (fence) {
+          fenceEndRegex = buildFenceEndRegex(fence.fenceChar, fence.fenceLen)
+          const langToken = fence.infoStr ? fence.infoStr.split(/\s+/)[0] : 'plaintext'
           currentFile.language = langToken || 'plaintext'
           currentFile.hasCodeBlock = true
           inCodeBlock = true
@@ -557,9 +615,20 @@
         }
         if (line.trim() === '---') {
           const upcoming = nextNonEmptyLine(i + 1)
-          if (upcoming && FENCE_START_REGEX.test(upcoming)) continue
+          if (matchFenceStart(upcoming)) continue
           currentFile.isBinary = true
           finalizeCurrentFile()
+        }
+      } else {
+        const strayFence = matchFenceStart(line)
+        if (strayFence) {
+          const endRe = buildFenceEndRegex(strayFence.fenceChar, strayFence.fenceLen)
+          for (let j = i + 1; j < lines.length; j++) {
+            if (endRe.test(lines[j])) {
+              i = j
+              break
+            }
+          }
         }
       }
     }
@@ -702,8 +771,18 @@
           isBinary: file.isBinary
         })
       } else {
-        existing.snippets.push({ lineRange: file.lineRange, content: file.content })
-        if (!file.isBinary) existing.isBinary = false
+        const isIncomingEmptyPlaceholder = file.isBinary && !file.content
+        const isExistingEmptyPlaceholder = existing.isBinary && existing.snippets.every((s) => !s.content)
+        if (isIncomingEmptyPlaceholder && !isExistingEmptyPlaceholder) {
+          continue
+        }
+        if (isExistingEmptyPlaceholder && !isIncomingEmptyPlaceholder) {
+          existing.snippets = [{ lineRange: file.lineRange, content: file.content }]
+          existing.isBinary = false
+        } else {
+          existing.snippets.push({ lineRange: file.lineRange, content: file.content })
+          if (!file.isBinary) existing.isBinary = false
+        }
         if (existing.language === 'plaintext' && file.language && file.language !== 'plaintext') {
           existing.language = file.language
         }
@@ -884,7 +963,8 @@
 
     const now = new Date()
     const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)
-    const dosDate = (Math.max(0, now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()
+    const dosYear = Math.min(127, Math.max(0, now.getFullYear() - 1980))
+    const dosDate = (dosYear << 9) | ((now.getMonth() + 1) << 5) | now.getDate()
 
     const localChunks = []
     const centralChunks = []
@@ -1018,16 +1098,27 @@
     return lines.join('\n')
   }
 
+  function buildBacktickFence(text) {
+    const matches = text ? text.match(/`{3,}/g) : null
+    let fenceLen = 3
+    if (matches) {
+      for (const m of matches) if (m.length >= fenceLen) fenceLen = m.length + 1
+    }
+    return '`'.repeat(fenceLen)
+  }
+
   async function createSingleMarkdownBlob(items, onProgress, shouldAbort) {
+    const treeText = buildDirectoryTreeText(items)
+    const treeFence = buildBacktickFence(treeText)
     const parts = [
       '# BlockClip Project Bundle',
       '',
       `> Total Files: ${items.length}`,
       '',
       '## Directory Structure',
-      '```text',
-      buildDirectoryTreeText(items),
-      '```',
+      `${treeFence}text`,
+      treeText,
+      treeFence,
       '',
       '## Files',
       ''
@@ -1043,16 +1134,13 @@
         for (const m of pathBackticks) if (m.length >= inlineTickLen) inlineTickLen = m.length + 1
       }
       const inlineTicks = '`'.repeat(inlineTickLen)
-      parts.push(`### File: ${inlineTicks}${item.relativePath}${inlineTicks}`)
+      const needsPad = item.relativePath.startsWith('`') || item.relativePath.endsWith('`')
+      const wrappedPath = needsPad ? ` ${item.relativePath} ` : item.relativePath
+      parts.push(`### File: ${inlineTicks}${wrappedPath}${inlineTicks}`)
       if (item.isBinary && !item.content) {
         parts.push('_Binary file placeholder (empty)_', '')
       } else {
-        const backtickMatches = item.content.match(/`{3,}/g)
-        let fenceLen = 3
-        if (backtickMatches) {
-          for (const m of backtickMatches) if (m.length >= fenceLen) fenceLen = m.length + 1
-        }
-        const fence = '`'.repeat(fenceLen)
+        const fence = buildBacktickFence(item.content)
         const lang = item.language && item.language !== 'plaintext' ? item.language : ''
         parts.push(`${fence}${lang}`, item.content, fence, '')
       }
@@ -1341,14 +1429,21 @@
     'ms-chunk-media'
   ].join(',')
 
+  function escapeCssAttrValue(str) {
+    return String(str)
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"')
+      .replace(/[\r\n\f]/g, ' ')
+  }
+
   function buildFileAttrSelector(fileName, timeStem) {
     const parts = []
     if (fileName) {
-      const escName = CSS.escape(fileName)
+      const escName = escapeCssAttrValue(fileName)
       parts.push(`[title*="${escName}"]`, `[aria-label*="${escName}"]`)
     }
     if (timeStem && fileName && fileName.includes(timeStem)) {
-      const escTime = CSS.escape(timeStem)
+      const escTime = escapeCssAttrValue(timeStem)
       parts.push(`[title*="${escTime}"]`, `[aria-label*="${escTime}"]`)
     }
     return parts.join(', ')
@@ -1370,7 +1465,11 @@
     const sel = buildFileAttrSelector(fileName, effectiveStem)
     if (!sel) return false
     const searchRoot = scope || document
-    return Boolean(searchRoot.querySelector(sel))
+    try {
+      return Boolean(searchRoot.querySelector(sel))
+    } catch {
+      return false
+    }
   }
 
   function createAttachmentWatcher(scope, fileName, timeStem, timeoutMs, hostEl) {
@@ -1413,7 +1512,11 @@
       const title = node.getAttribute?.('title') || ''
       const label = node.getAttribute?.('aria-label') || ''
       if (matchesText(title) || matchesText(label)) return true
-      if (attrSel && (node.matches?.(attrSel) || node.querySelector?.(attrSel))) return true
+      if (attrSel) {
+        try {
+          if (node.matches?.(attrSel) || node.querySelector?.(attrSel)) return true
+        } catch {}
+      }
 
       if (inScope) {
         if (node.matches?.(PREVIEW_SEL) || node.querySelector?.(PREVIEW_SEL)) return true
@@ -1811,6 +1914,7 @@
 
       handleEl.addEventListener('pointerup', finishDrag)
       handleEl.addEventListener('pointercancel', finishDrag)
+      handleEl.addEventListener('lostpointercapture', finishDrag)
       handleEl.addEventListener(
         'click',
         (e) => {
@@ -1921,6 +2025,10 @@
           type: 'button',
           className: 'bc-pill-btn',
           onClick: async () => {
+            if (busy) {
+              showNotice('正在处理上一个任务，请稍候…', 'warn', '', 1600)
+              return
+            }
             const text = pendingChatPasteText
             const target = pendingChatPasteTarget
             hidePastePill()
@@ -2097,6 +2205,7 @@
       if (outerBusy) return
       repackToken++
       clearTimeout(repackTimer)
+      repackTimer = null
       innerBusy = false
       revokeCurrentUrl()
       currentArtifact = null
@@ -2295,6 +2404,11 @@
     textareaEl.addEventListener('paste', (e) => {
       const pasted = e.clipboardData ? e.clipboardData.getData('text/plain') : ''
       if (!pasted) return
+      if (busy) {
+        e.preventDefault()
+        showNotice('正在处理上一个任务，请稍候…', 'warn', '', 1600)
+        return
+      }
       if (pasted.length >= LARGE_TEXT_THRESHOLD) {
         e.preventDefault()
         setRawText(pasted)
@@ -2329,7 +2443,10 @@
         type: 'button',
         className: 'bc-paste-btn',
         onClick: async () => {
-          if (outerBusy) return
+          if (busy) {
+            showNotice('正在处理上一个任务，请稍候…', 'warn', '', 1600)
+            return
+          }
           let clipText
           try {
             clipText = await readClipboardActive()
@@ -2367,8 +2484,7 @@
           if (outerBusy) return
           for (const f of parsedFiles) if (f.isSensitive) f.selected = false
           renderFileTree()
-          scheduleRepack(0)
-          showNotice('已取消勾选敏感文件并重新打包', 'info', '', 1800)
+          rebuildCurrentSelection(true)
         }
       },
       '一键排除'
@@ -2458,15 +2574,17 @@
 
     function updateBusyUI() {
       busy = outerBusy || innerBusy
+      const artifactStale = repackTimer !== null
       processBtn.disabled = busy
       instantClipboardBtn.disabled = busy
-      injectBtn.disabled = busy || !currentArtifact
-      downloadBtn.disabled = busy || !currentArtifact
+      injectBtn.disabled = busy || !currentArtifact || artifactStale
+      downloadBtn.disabled = busy || !currentArtifact || artifactStale
+      fileCard.classList.toggle('dimmed', !currentArtifact || artifactStale)
       modeZipBtn.disabled = outerBusy
       modeMdBtn.disabled = outerBusy
       clearBtn.disabled = outerBusy
       largeClearBtn.disabled = outerBusy
-      pasteBtn.disabled = outerBusy
+      pasteBtn.disabled = busy
       sensitiveExcludeBtn.disabled = outerBusy
       geminiSwitchMdBtn.disabled = outerBusy
       treeListEl.querySelectorAll('.bc-tree-check').forEach((cb) => {
@@ -2582,8 +2700,11 @@
     function scheduleRepack(delay = 280) {
       clearTimeout(repackTimer)
       repackTimer = setTimeout(() => {
+        repackTimer = null
         if (!outerBusy) rebuildCurrentSelection(true)
+        else updateBusyUI()
       }, delay)
+      updateBusyUI()
     }
 
     function renderFileTree() {
@@ -2693,6 +2814,7 @@
     async function rebuildCurrentSelection(showSuccessNotice = true, keepBusyOuter = false) {
       if (!keepBusyOuter && outerBusy) return null
       clearTimeout(repackTimer)
+      repackTimer = null
       const myToken = ++repackToken
 
       const selectedItems = parsedFiles.filter((f) => f.selected)
@@ -2962,7 +3084,10 @@
       panelEl.addEventListener(evType, (e) => {
         if (evType === 'keydown') {
           if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-            if (shadow.activeElement === nameInputEl) return
+            if (shadow.activeElement === nameInputEl) {
+              e.stopPropagation()
+              return
+            }
             e.preventDefault()
             e.stopPropagation()
             processRawText(getActiveRawText(), true)
@@ -3144,9 +3269,9 @@
       }
 
       if (!slot) slot = usableSlot()
-      const btn = createInlineButton()
 
       if (slot) {
+        const btn = createInlineButton()
         const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
         styleInlineBtn(btn)
         slot.parent.insertBefore(btn, before)
@@ -3163,12 +3288,13 @@
         failedSlotAt = Date.now()
       }
 
-      styleFloatingBtn(btn)
-      btn.dataset.floating = '1'
+      const floatBtn = createInlineButton()
+      styleFloatingBtn(floatBtn)
+      floatBtn.dataset.floating = '1'
       if (mountParent) {
-        mountParent.appendChild(btn)
-        applyVerticalCenterPosition(btn, prefs.floatingBtnTopPct, 14)
-        cachedInlineBtn = btn
+        mountParent.appendChild(floatBtn)
+        applyVerticalCenterPosition(floatBtn, prefs.floatingBtnTopPct, 14)
+        cachedInlineBtn = floatBtn
       }
     }
 
@@ -3257,6 +3383,8 @@
     })
 
     let checkQueued = false
+    let domCheckTimer = null
+    let domCheckRafId = 0
     let lastCheckTime = 0
     let observersActive = false
 
@@ -3266,8 +3394,10 @@
       checkQueued = true
       const elapsed = performance.now() - lastCheckTime
       const delay = elapsed >= OBSERVER_THROTTLE_MS ? 0 : OBSERVER_THROTTLE_MS - elapsed
-      setTimeout(() => {
-        requestAnimationFrame(() => {
+      domCheckTimer = setTimeout(() => {
+        domCheckTimer = null
+        domCheckRafId = requestAnimationFrame(() => {
+          domCheckRafId = 0
           checkQueued = false
           lastCheckTime = performance.now()
           ensureMounts(false)
@@ -3309,6 +3439,19 @@
       observersActive = false
       domObserver.disconnect()
       themeObserver.disconnect()
+      if (domCheckTimer) {
+        clearTimeout(domCheckTimer)
+        domCheckTimer = null
+      }
+      if (domCheckRafId) {
+        cancelAnimationFrame(domCheckRafId)
+        domCheckRafId = 0
+      }
+      checkQueued = false
+      if (themeRafId) {
+        cancelAnimationFrame(themeRafId)
+        themeRafId = 0
+      }
       if (sweepTimer) {
         clearInterval(sweepTimer)
         sweepTimer = null
@@ -3321,6 +3464,7 @@
       'pagehide',
       (e) => {
         clearAllResiduals()
+        hidePastePill()
         stopObservers()
         if (!e.persisted) revokeCurrentUrl()
       },
@@ -3342,7 +3486,10 @@
     window.addEventListener(
       'popstate',
       () => {
-        if (!busy) clearAllResiduals()
+        if (!busy) {
+          clearAllResiduals()
+          hidePastePill()
+        }
         ensureMounts(true)
       },
       true

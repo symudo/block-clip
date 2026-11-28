@@ -21,7 +21,7 @@ class CopyStackAction : AnAction(), DumbAware {
 
     override fun update(e: AnActionEvent) {
         val project = e.project
-        val count = if (project != null) ClipStackService.getInstance(project).count() else 0
+        val count = if (project != null && !project.isDisposed) ClipStackService.getInstance(project).count() else 0
         e.presentation.text = if (count > 0) {
             BlockClipBundle.message("action.CopyStack.count.text", count)
         } else {
@@ -67,6 +67,7 @@ class CopyStackAction : AnAction(), DumbAware {
                             return
                         }
 
+                        indicator.checkCanceled()
                         CopyPasteManager.getInstance().setContents(StringSelection(result.content))
                         val stats = MarkdownFormatter.formatStats(result.content)
 
@@ -76,6 +77,7 @@ class CopyStackAction : AnAction(), DumbAware {
                             BlockClipBundle.message("notification.stack.copied.all", result.processedCount, stats)
                         }
 
+                        if (project.isDisposed) return
                         val type = if (result.stoppedEarly) NotificationType.WARNING else NotificationType.INFORMATION
                         val notification = NotificationGroupManager.getInstance()
                             .getNotificationGroup("BlockClip Notification")
@@ -83,6 +85,7 @@ class CopyStackAction : AnAction(), DumbAware {
 
                         notification.addAction(
                             NotificationAction.createSimpleExpiring(BlockClipBundle.message("action.ClearStack.short.text")) {
+                                if (project.isDisposed) return@createSimpleExpiring
                                 stackService.clear()
                                 notify(project, BlockClipBundle.message("notification.stack.cleared"), NotificationType.INFORMATION)
                             }
@@ -101,6 +104,7 @@ class CopyStackAction : AnAction(), DumbAware {
         }
 
         private fun notify(project: Project?, content: String, type: NotificationType) {
+            if (project != null && project.isDisposed) return
             NotificationGroupManager.getInstance()
                 .getNotificationGroup("BlockClip Notification")
                 .createNotification(content, type)

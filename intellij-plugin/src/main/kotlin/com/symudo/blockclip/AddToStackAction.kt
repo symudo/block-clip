@@ -77,6 +77,8 @@ class AddToStackAction : AnAction(), DumbAware {
                                 collected.add(entry)
                             }
                         }
+                        indicator.checkCanceled()
+                        if (project.isDisposed) return
                         addFilesToStack(project, stackService, collected)
                     } catch (ex: Exception) {
                         if (ex is ProcessCanceledException) throw ex
@@ -143,6 +145,7 @@ class AddToStackAction : AnAction(), DumbAware {
     }
 
     private fun notify(project: com.intellij.openapi.project.Project?, content: String, type: NotificationType) {
+        if (project != null && project.isDisposed) return
         NotificationGroupManager.getInstance()
             .getNotificationGroup("BlockClip Notification")
             .createNotification(content, type)
