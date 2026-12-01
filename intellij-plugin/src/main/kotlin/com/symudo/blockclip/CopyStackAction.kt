@@ -68,6 +68,7 @@ class CopyStackAction : AnAction(), DumbAware {
                         }
 
                         indicator.checkCanceled()
+                        if (project.isDisposed) return
                         CopyPasteManager.getInstance().setContents(StringSelection(result.content))
                         val stats = MarkdownFormatter.formatStats(result.content)
 
@@ -77,7 +78,6 @@ class CopyStackAction : AnAction(), DumbAware {
                             BlockClipBundle.message("notification.stack.copied.all", result.processedCount, stats)
                         }
 
-                        if (project.isDisposed) return
                         val type = if (result.stoppedEarly) NotificationType.WARNING else NotificationType.INFORMATION
                         val notification = NotificationGroupManager.getInstance()
                             .getNotificationGroup("BlockClip Notification")

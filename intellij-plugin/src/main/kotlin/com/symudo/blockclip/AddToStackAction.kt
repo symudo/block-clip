@@ -40,6 +40,7 @@ class AddToStackAction : AnAction(), DumbAware {
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
+        if (project.isDisposed) return
         val stackService = ClipStackService.getInstance(project)
 
         // 通过快捷键（Alt+Shift+S）等非右键菜单触发且编辑器有选区时，智能将选区加入暂存栈（与 VS Code 100% 对齐）
@@ -68,15 +69,7 @@ class AddToStackAction : AnAction(), DumbAware {
                     indicator.isIndeterminate = true
                     try {
                         val projectBaseDir = project.basePath?.let { File(it) }
-                        val collected = mutableListOf<VirtualFile>()
-                        for (entry in targets) {
-                            indicator.checkCanceled()
-                            if (entry.isDirectory) {
-                                collected.addAll(GitIgnoreFilter.collectAllFiles(entry, projectBaseDir, indicator, project))
-                            } else {
-                                collected.add(entry)
-                            }
-                        }
+                        val collected = GitIgnoreFilter.collectFilesFromTargets(targets, projectBaseDir, indicator, project)
                         indicator.checkCanceled()
                         if (project.isDisposed) return
                         addFilesToStack(project, stackService, collected)
@@ -91,7 +84,8 @@ class AddToStackAction : AnAction(), DumbAware {
                 }
             })
         } else {
-            addFilesToStack(project, stackService, targets)
+            val uniqueFiles = GitIgnoreFilter.deduplicateFiles(targets.filter { !it.isDirectory && it.isValid })
+            addFilesToStack(project, stackService, uniqueFiles)
         }
     }
 
@@ -126,10 +120,10 @@ class AddToStackAction : AnAction(), DumbAware {
 
     private fun getTargetEntries(e: AnActionEvent): List<VirtualFile> {
         val fileArray = e.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY)
-        if (!fileArray.isNullOrEmpty()) return fileArray.toList()
+        if (!fileArray.isNullOrEmpty()) return fileArray.filter { it.isValid }
 
         val singleFile = e.getData(CommonDataKeys.VIRTUAL_FILE)
-        if (singleFile != null) return listOf(singleFile)
+        if (singleFile != null && singleFile.isValid) return listOf(singleFile)
 
         if (e.place == ActionPlaces.PROJECT_VIEW_POPUP || e.place == ActionPlaces.EDITOR_TAB_POPUP) {
             return emptyList()
@@ -139,7 +133,7 @@ class AddToStackAction : AnAction(), DumbAware {
         val document = editor?.document
         if (document != null) {
             val virtualFile = FileDocumentManager.getInstance().getFile(document)
-            if (virtualFile != null) return listOf(virtualFile)
+            if (virtualFile != null && virtualFile.isValid) return listOf(virtualFile)
         }
         return emptyList()
     }

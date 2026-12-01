@@ -16,6 +16,7 @@ import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.vfs.VirtualFile
 import java.awt.datatransfer.StringSelection
+import java.io.File
 
 class CopyCodeAction : AnAction(), DumbAware {
 
@@ -28,11 +29,17 @@ class CopyCodeAction : AnAction(), DumbAware {
     }
 
     override fun update(e: AnActionEvent) {
-        val files = getTargetFiles(e)
-        val hasFiles = files.any { !it.isDirectory }
-        e.presentation.isEnabledAndVisible = hasFiles
-        e.presentation.text = BlockClipBundle.message("action.CopyCode.text")
-        e.presentation.description = BlockClipBundle.message("action.CopyCode.description")
+        val targets = getTargetEntries(e)
+        val isSingleFolder = targets.size == 1 && targets[0].isDirectory
+        val isMixedOrMultiFolder = targets.size > 1 && targets.any { it.isDirectory }
+        e.presentation.isEnabledAndVisible = targets.isNotEmpty() && !isSingleFolder
+        if (isMixedOrMultiFolder) {
+            e.presentation.setText(BlockClipBundle.message("action.CopyMixed.text"), false)
+            e.presentation.description = BlockClipBundle.message("action.CopyMixed.description")
+        } else {
+            e.presentation.setText(BlockClipBundle.message("action.CopyCode.text"), false)
+            e.presentation.description = BlockClipBundle.message("action.CopyCode.description")
+        }
     }
 
     override fun actionPerformed(e: AnActionEvent) {
@@ -46,25 +53,46 @@ class CopyCodeAction : AnAction(), DumbAware {
             }
         }
 
-        // 场景 B: 单文件 / 多文件复制（放入后台任务执行，杜绝阻塞 UI 主线程）
-        val files = getTargetFiles(e).filter { !it.isDirectory }
-        if (files.isEmpty()) {
+        // 场景 B: 单文件 / 多文件 / 多文件夹 / 文件夹与文件混合多选（放入后台任务执行，杜绝阻塞 UI 主线程）
+        val targets = getTargetEntries(e)
+        if (targets.isEmpty()) {
             notify(project, BlockClipBundle.message("notification.no.files"), NotificationType.WARNING)
             return
         }
 
+        val hasDirectory = targets.any { it.isDirectory }
+        val taskTitle = if (hasDirectory) {
+            BlockClipBundle.message("progress.copying.mixed")
+        } else {
+            BlockClipBundle.message("progress.copying.files")
+        }
+
         ProgressManager.getInstance().run(object : Task.Backgroundable(
             project,
-            BlockClipBundle.message("progress.copying.files"),
+            taskTitle,
             true
         ) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
                 try {
                     indicator.checkCanceled()
+                    val projectBaseDir = project?.basePath?.let { File(it) }
+                    val uniqueFiles = GitIgnoreFilter.collectFilesFromTargets(targets, projectBaseDir, indicator, project)
+
+                    indicator.checkCanceled()
+                    if (project != null && project.isDisposed) return
+
+                    if (uniqueFiles.isEmpty()) {
+                        notify(project, BlockClipBundle.message("notification.no.files"), NotificationType.WARNING)
+                        return
+                    }
+
                     val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB()
                     val maxLength = BlockClipSettings.getCurrentMaxLength()
-                    val result = MarkdownFormatter.processFiles(files, project, maxLength, indicator)
+                    val result = MarkdownFormatter.processFiles(uniqueFiles, project, maxLength, indicator)
+
+                    indicator.checkCanceled()
+                    if (project != null && project.isDisposed) return
 
                     if (result.processedCount == 0) {
                         val warnMsg = if (result.stoppedEarly) {
@@ -77,6 +105,7 @@ class CopyCodeAction : AnAction(), DumbAware {
                     }
 
                     indicator.checkCanceled()
+                    if (project != null && project.isDisposed) return
                     CopyPasteManager.getInstance().setContents(StringSelection(result.content))
                     val stats = MarkdownFormatter.formatStats(result.content)
 
@@ -93,7 +122,7 @@ class CopyCodeAction : AnAction(), DumbAware {
                         )
                         else -> BlockClipBundle.message(
                             "notification.copied.single",
-                            result.firstProcessedFileName ?: files[0].name,
+                            result.firstProcessedFileName ?: uniqueFiles[0].name,
                             stats
                         )
                     }
@@ -102,9 +131,10 @@ class CopyCodeAction : AnAction(), DumbAware {
                     notify(project, message, type)
                 } catch (ex: Exception) {
                     if (ex is ProcessCanceledException) throw ex
+                    val errorKey = if (hasDirectory) "notification.error.folder" else "notification.error.file"
                     notify(
                         project,
-                        BlockClipBundle.message("notification.error.file", ex.message ?: "Unknown error"),
+                        BlockClipBundle.message(errorKey, ex.message ?: "Unknown error"),
                         NotificationType.ERROR
                     )
                 }
@@ -112,14 +142,14 @@ class CopyCodeAction : AnAction(), DumbAware {
         })
     }
 
-    private fun getTargetFiles(e: AnActionEvent): List<VirtualFile> {
+    private fun getTargetEntries(e: AnActionEvent): List<VirtualFile> {
         val fileArray = e.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY)
         if (!fileArray.isNullOrEmpty()) {
-            return fileArray.toList()
+            return fileArray.filter { it.isValid }
         }
 
         val singleFile = e.getData(CommonDataKeys.VIRTUAL_FILE)
-        if (singleFile != null) {
+        if (singleFile != null && singleFile.isValid) {
             return listOf(singleFile)
         }
 
@@ -131,7 +161,7 @@ class CopyCodeAction : AnAction(), DumbAware {
         val document = editor?.document
         if (document != null) {
             val virtualFile = FileDocumentManager.getInstance().getFile(document)
-            if (virtualFile != null) {
+            if (virtualFile != null && virtualFile.isValid) {
                 return listOf(virtualFile)
             }
         }

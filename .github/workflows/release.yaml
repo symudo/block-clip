@@ -83,10 +83,19 @@ jobs:
             cat CHANGELOG.md > RELEASE_NOTES.md
           fi
 
-      - name: Publish to VS Code Marketplace
-        if: ${{ env.VS_MARKETPLACE_TOKEN != '' }}
+      - name: Check Marketplace Token
+        id: check_token
         env:
           VS_MARKETPLACE_TOKEN: ${{ secrets.VS_MARKETPLACE_TOKEN }}
+        run: |
+          if [ -n "$VS_MARKETPLACE_TOKEN" ]; then
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to VS Code Marketplace
+        if: steps.check_token.outputs.has_token == 'true'
         uses: HaaLeo/publish-vscode-extension@v2
         with:
           pat: ${{ secrets.VS_MARKETPLACE_TOKEN }}

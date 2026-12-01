@@ -38,10 +38,12 @@ class CopySelectionAction : AnAction(), DumbAware {
                 return null
             }
             val editor = e.getData(CommonDataKeys.EDITOR) ?: return null
+            if (editor.isDisposed) return null
             return if (editor.selectionModel.hasSelection()) editor else null
         }
 
         fun copyEditorSelection(project: com.intellij.openapi.project.Project?, editor: Editor): Boolean {
+            if (editor.isDisposed || (project != null && project.isDisposed)) return false
             val selectionModel = editor.selectionModel
             val selectedText = selectionModel.selectedText ?: ""
             val document = editor.document

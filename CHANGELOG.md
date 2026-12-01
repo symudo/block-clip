@@ -3,6 +3,23 @@
 所有对本项目的显著更改都将记录在此文件中。
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/) 规范。
 
+## [0.5.8] - 2026-12-01
+
+### ✨ 新增特性 (Features)
+- **【双端对齐】目录树支持多选多个文件夹及「文件夹 + 文件」混合直接复制**：
+  - 无需先加入暂存栈，在 VS Code 资源管理器或 JetBrains（IDEA / WebStorm）项目树中同时选中多个文件夹，或文件夹与文件混合多选后，直接右键即可一键递归扫描并复制全部代码。
+  - **智能保序去重**：当选中项存在重叠（如同时选中父目录与子目录，或文件夹与其内部文件）时，自动按归一化路径保序去重，避免重复输出同一文件；显式选中的单文件保留，目录递归扫描继续遵守 `.gitignore`、`.git/info/exclude`、IDE 隐藏/排除目录与敏感文件过滤规则。
+  - **菜单清爽无重复入口**：VS Code 端右键落在文件或文件夹上均统一触发混合收集与两阶段进度条（扫描计数 -> 百分比读取）及随时取消；JetBrains 端在多文件夹/混选时仅展示单一「复制所选代码」入口，单文件夹与单/多文件既有体验 100% 保留。
+
+### 🐛 全仓审查与隐性 Bug 修复 (Bug Fixes)
+- **【VS Code】复用统一混合目标收集模块**：抽离 `src/targetCollector.ts`（附 5 组单元测试），`copyCode`、`copyFolderCode`（多选时）与 `addToStack` 共享同一套保序去重与扫描计数逻辑。
+- **【JetBrains】混合目标收集与边界加固**：
+  - 新增 `GitIgnoreFilter.deduplicateFiles` / `collectFilesFromTargets` 并复用于 `CopyCodeAction` 与 `AddToStackAction`，跨多目录共享去重计数并随时响应取消；使用 `presentation.setText(..., false)` 避免英文文案中 `&` 被解析为助记符。
+  - 补齐各 Action 的 `isDisposed` / `isValid` 防护、修复非 ASCII 大小写变长路径切片偏移隐患，并新增零剩余预算（`remaining <= 0L`）早停保护。
+- **【Release 工作流】修复 VS Code Marketplace 发布步骤 `if` 条件恒被跳过的 Bug**：`.github/workflows/release.yaml` 原在同一步骤 `if` 中引用自身 `env`，现改为前置 `check_token` 步骤通过 `GITHUB_OUTPUT` 判断。
+
+---
+
 ## [0.5.7] - 2026-11-28
 
 ### 🐛 全仓深度多视角代码审查与隐性 Bug 修复 (Bug Fixes & Hardening)

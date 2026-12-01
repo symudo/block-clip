@@ -18,6 +18,7 @@ import {
   sanitizeForClipboard
 } from './formatter'
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
+import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
 
 interface ProcessUrisResult {
   content: string
@@ -132,7 +133,7 @@ async function getAllFileUris(
   directoryUri: vscode.Uri,
   scopes: ScopedIgnore[],
   visitedRealDirs: Set<string>,
-  onFileFound?: (totalFound: number) => void,
+  onFileFound?: (totalFound: number, fileUri: vscode.Uri) => void,
   token?: vscode.CancellationToken,
   counter: { count: number } = { count: 0 }
 ): Promise<vscode.Uri[]> {
@@ -195,7 +196,7 @@ async function getAllFileUris(
       }
       allFiles.push(entryUri)
       counter.count++
-      onFileFound?.(counter.count)
+      onFileFound?.(counter.count, entryUri)
     }
   }
 
@@ -205,7 +206,7 @@ async function getAllFileUris(
 async function collectFolderFileUris(
   folderUri: vscode.Uri,
   workspaceFolder: vscode.WorkspaceFolder | undefined,
-  onFileFound?: (totalFound: number) => void,
+  onFileFound?: (totalFound: number, fileUri: vscode.Uri) => void,
   token?: vscode.CancellationToken,
   counter: { count: number } = { count: 0 }
 ): Promise<vscode.Uri[]> {
@@ -461,6 +462,147 @@ function resolveTargetUris(clickedUri?: vscode.Uri, allSelectedUris?: vscode.Uri
   return []
 }
 
+async function classifyTargetUris(targetUris: vscode.Uri[]): Promise<ResolvedTarget<vscode.Uri>[]> {
+  const statResults = await Promise.allSettled(
+    targetUris.map((uri) =>
+      uri.scheme === 'untitled'
+        ? Promise.resolve({ type: vscode.FileType.File } as vscode.FileStat)
+        : vscode.workspace.fs.stat(uri)
+    )
+  )
+  return targetUris.map((item, index) => {
+    const res = statResults[index]
+    if (res.status !== 'fulfilled') {
+      return { item, kind: 'unknown' as const }
+    }
+    if ((res.value.type & vscode.FileType.Directory) !== 0) {
+      return { item, kind: 'directory' as const }
+    }
+    if ((res.value.type & vscode.FileType.File) !== 0) {
+      return { item, kind: 'file' as const }
+    }
+    return { item, kind: 'unknown' as const }
+  })
+}
+
+async function collectTargetFileUris(
+  resolvedTargets: readonly ResolvedTarget<vscode.Uri>[],
+  progress?: ProgressReporter,
+  token?: vscode.CancellationToken
+): Promise<{ files: vscode.Uri[]; cancelled: boolean }> {
+  const onScanFile = progress ? createScanProgressCallback(progress) : undefined
+  return collectMixedTargets(resolvedTargets, {
+    getPath: (uri) => (uri.scheme === 'file' ? uri.fsPath : uri.toString()),
+    collectDirectory: (dirUri, onDiscoverFile) =>
+      collectFolderFileUris(
+        dirUri,
+        vscode.workspace.getWorkspaceFolder(dirUri),
+        onDiscoverFile ? (_count, fileUri) => onDiscoverFile(fileUri) : undefined,
+        token
+      ),
+    isCancelled: () => Boolean(token?.isCancellationRequested),
+    onFileFound: onScanFile
+  })
+}
+
+async function copyMixedTargetUris(targetUris: vscode.Uri[]): Promise<void> {
+  const resolvedTargets = await classifyTargetUris(targetUris)
+  const hasDirectory = resolvedTargets.some((t) => t.kind === 'directory')
+  const { sizeMB, maxLength } = getMaxContentConfig()
+
+  let runResult: { cancelled: boolean; empty: boolean; firstFileUri?: vscode.Uri; result?: ProcessUrisResult }
+
+  if (hasDirectory) {
+    runResult = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: vscode.l10n.t('Copying selected files...'),
+        cancellable: true
+      },
+      async (progress, token) => {
+        const collected = await collectTargetFileUris(resolvedTargets, progress, token)
+        if (collected.cancelled || token.isCancellationRequested) {
+          return { cancelled: true, empty: false }
+        }
+        if (collected.files.length === 0) {
+          return { cancelled: false, empty: true }
+        }
+        const res = await processUris(collected.files, maxLength, progress, token)
+        return {
+          cancelled: Boolean(res.cancelled),
+          empty: false,
+          firstFileUri: collected.files[0],
+          result: res
+        }
+      }
+    )
+  } else {
+    const { files: fileUris } = await collectTargetFileUris(resolvedTargets)
+    if (fileUris.length === 0) {
+      vscode.window.showWarningMessage(vscode.l10n.t('No valid files found in the selection.'))
+      return
+    }
+
+    const res =
+      fileUris.length > 1
+        ? await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Notification,
+              title: vscode.l10n.t('Copying selected files...'),
+              cancellable: true
+            },
+            (progress, token) => processUris(fileUris, maxLength, progress, token)
+          )
+        : await processUris(fileUris, maxLength)
+
+    runResult = {
+      cancelled: Boolean(res.cancelled),
+      empty: false,
+      firstFileUri: fileUris[0],
+      result: res
+    }
+  }
+
+  if (runResult.cancelled) {
+    return
+  }
+  if (runResult.empty || !runResult.result) {
+    vscode.window.showWarningMessage(vscode.l10n.t('No valid files found in the selection.'))
+    return
+  }
+
+  const { content: finalContent, processedCount, stoppedEarly, firstProcessedPath } = runResult.result
+
+  if (processedCount === 0) {
+    vscode.window.showWarningMessage(
+      stoppedEarly
+        ? vscode.l10n.t('No files copied. File size exceeds the {0}MB limit.', sizeMB)
+        : vscode.l10n.t('No valid files found in the selection.')
+    )
+    return
+  }
+
+  await vscode.env.clipboard.writeText(finalContent)
+  const contentStats = formatStats(finalContent)
+
+  if (stoppedEarly) {
+    vscode.window.showWarningMessage(
+      vscode.l10n.t(
+        'Copied {0} file(s) [{1}]. Some files were skipped due to size limits.',
+        processedCount,
+        contentStats
+      )
+    )
+  } else if (processedCount > 1) {
+    vscode.window.showInformationMessage(
+      vscode.l10n.t('Copied contents of {0} file(s) [{1}].', processedCount, contentStats)
+    )
+  } else {
+    const copiedName = path.basename(firstProcessedPath ?? runResult.firstFileUri?.fsPath ?? '')
+    vscode.window.showInformationMessage(vscode.l10n.t('Code copied: {0} [{1}]', copiedName, contentStats))
+  }
+}
+
 export function activate(context: vscode.ExtensionContext) {
   const stackManager = ClipStackManager.getInstance()
 
@@ -499,7 +641,7 @@ export function activate(context: vscode.ExtensionContext) {
     }
   })
 
-  // 1. 复制单文件 / 多文件（无参数快捷键触发且有选区时，智能复制选中片段）
+  // 1. 复制单文件 / 多文件 / 混合目标（无参数快捷键触发且有选区时，智能复制选中片段）
   const copyCodeCommand = vscode.commands.registerCommand(
     'copy-code-with-path.copyCode',
     async (clickedUri?: vscode.Uri, allSelectedUris?: vscode.Uri[]) => {
@@ -518,75 +660,7 @@ export function activate(context: vscode.ExtensionContext) {
       }
 
       try {
-        const fileUris: vscode.Uri[] = []
-        const statResults = await Promise.allSettled(
-          targetUris.map((uri) =>
-            uri.scheme === 'untitled'
-              ? Promise.resolve({ type: vscode.FileType.File } as vscode.FileStat)
-              : vscode.workspace.fs.stat(uri)
-          )
-        )
-        statResults.forEach((res, index) => {
-          if (res.status === 'fulfilled' && (res.value.type & vscode.FileType.File) !== 0) {
-            fileUris.push(targetUris[index])
-          }
-        })
-
-        if (fileUris.length === 0) {
-          vscode.window.showWarningMessage(vscode.l10n.t('No valid files found in the selection.'))
-          return
-        }
-
-        const { sizeMB, maxLength } = getMaxContentConfig()
-        const {
-          content: finalContent,
-          processedCount,
-          stoppedEarly,
-          firstProcessedPath,
-          cancelled
-        } = fileUris.length > 1
-          ? await vscode.window.withProgress(
-              {
-                location: vscode.ProgressLocation.Notification,
-                title: vscode.l10n.t('Copying selected files...'),
-                cancellable: true
-              },
-              (progress, token) => processUris(fileUris, maxLength, progress, token)
-            )
-          : await processUris(fileUris, maxLength)
-
-        if (cancelled) {
-          return
-        }
-
-        if (processedCount === 0) {
-          vscode.window.showWarningMessage(
-            stoppedEarly
-              ? vscode.l10n.t('No files copied. File size exceeds the {0}MB limit.', sizeMB)
-              : vscode.l10n.t('No valid files found in the selection.')
-          )
-          return
-        }
-
-        await vscode.env.clipboard.writeText(finalContent)
-        const contentStats = formatStats(finalContent)
-
-        if (stoppedEarly) {
-          vscode.window.showWarningMessage(
-            vscode.l10n.t(
-              'Copied {0} file(s) [{1}]. Some files were skipped due to size limits.',
-              processedCount,
-              contentStats
-            )
-          )
-        } else if (processedCount > 1) {
-          vscode.window.showInformationMessage(
-            vscode.l10n.t('Copied contents of {0} file(s) [{1}].', processedCount, contentStats)
-          )
-        } else {
-          const copiedName = path.basename(firstProcessedPath ?? fileUris[0].fsPath)
-          vscode.window.showInformationMessage(vscode.l10n.t('Code copied: {0} [{1}]', copiedName, contentStats))
-        }
+        await copyMixedTargetUris(targetUris)
       } catch (error) {
         console.error(error)
         const message = getErrorMessage(error)
@@ -595,11 +669,22 @@ export function activate(context: vscode.ExtensionContext) {
     }
   )
 
-  // 2. 复制文件夹（支持资源管理器空白处右键或命令面板自动回退到工作区根目录）
+  // 2. 复制文件夹（支持多选文件夹或混合目标、空白处右键及命令面板自动回退到工作区根目录）
   const copyFolderCodeCommand = vscode.commands.registerCommand(
     'copy-code-with-path.copyFolderCode',
-    async (folderUri?: vscode.Uri) => {
-      let targetFolderUri = folderUri
+    async (folderUri?: vscode.Uri, allSelectedUris?: vscode.Uri[]) => {
+      if (allSelectedUris && allSelectedUris.length > 1) {
+        try {
+          await copyMixedTargetUris(allSelectedUris)
+        } catch (error) {
+          console.error(error)
+          const message = getErrorMessage(error)
+          vscode.window.showErrorMessage(vscode.l10n.t('Failed to copy folder content: {0}', message))
+        }
+        return
+      }
+
+      let targetFolderUri = folderUri ?? allSelectedUris?.[0]
       if (!targetFolderUri) {
         const folders = vscode.workspace.workspaceFolders
         if (!folders || folders.length === 0) {
@@ -754,66 +839,19 @@ export function activate(context: vscode.ExtensionContext) {
       }
 
       try {
-        const fileUris: vscode.Uri[] = []
-        const statResults = await Promise.allSettled(
-          targetUris.map((uri) =>
-            uri.scheme === 'untitled'
-              ? Promise.resolve({ type: vscode.FileType.File } as vscode.FileStat)
-              : vscode.workspace.fs.stat(uri)
-          )
-        )
-        const hasDirectory = statResults.some(
-          (res) => res.status === 'fulfilled' && (res.value.type & vscode.FileType.Directory) !== 0
-        )
+        const resolvedTargets = await classifyTargetUris(targetUris)
+        const hasDirectory = resolvedTargets.some((t) => t.kind === 'directory')
 
-        const collectTargets = async (
-          progress?: ProgressReporter,
-          token?: vscode.CancellationToken
-        ): Promise<boolean> => {
-          const onScanFile = progress ? createScanProgressCallback(progress) : undefined
-          const sharedCounter = { count: 0 }
-          for (let i = 0; i < statResults.length; i++) {
-            if (token?.isCancellationRequested) {
-              return true
-            }
-            const res = statResults[i]
-            if (res.status !== 'fulfilled') {
-              continue
-            }
-            const stat = res.value
-            const targetUri = targetUris[i]
-            if ((stat.type & vscode.FileType.File) !== 0) {
-              fileUris.push(targetUri)
-            } else if ((stat.type & vscode.FileType.Directory) !== 0) {
-              const workspaceFolder = vscode.workspace.getWorkspaceFolder(targetUri)
-              const folderFiles = await collectFolderFileUris(
-                targetUri,
-                workspaceFolder,
-                onScanFile,
-                token,
-                sharedCounter
-              )
-              if (token?.isCancellationRequested) {
-                return true
-              }
-              for (const file of folderFiles) {
-                fileUris.push(file)
-              }
-            }
-          }
-          return Boolean(token?.isCancellationRequested)
-        }
-
-        const cancelled = hasDirectory
+        const { files: fileUris, cancelled } = hasDirectory
           ? await vscode.window.withProgress(
               {
                 location: vscode.ProgressLocation.Notification,
                 title: vscode.l10n.t('Scanning folder files for Clip Stack...'),
                 cancellable: true
               },
-              (progress, token) => collectTargets(progress, token)
+              (progress, token) => collectTargetFileUris(resolvedTargets, progress, token)
             )
-          : await collectTargets()
+          : await collectTargetFileUris(resolvedTargets)
 
         if (cancelled) {
           return

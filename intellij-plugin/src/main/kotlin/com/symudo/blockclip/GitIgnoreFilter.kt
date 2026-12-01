@@ -152,10 +152,12 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
     }
 
     fun evaluate(virtualFile: VirtualFile, initialIgnored: Boolean): Boolean {
-        val rootNorm = MarkdownFormatter.normalizePathKey(rootDir.path).trimEnd('/')
-        val fileNorm = MarkdownFormatter.normalizePathKey(virtualFile.path)
-        val relativePath = if (fileNorm.startsWith("$rootNorm/")) {
-            virtualFile.path.replace('\\', '/').substring(rootNorm.length + 1)
+        val rawRoot = rootDir.path.replace('\\', '/').trimEnd('/')
+        val rawFile = virtualFile.path.replace('\\', '/')
+        val rootNorm = MarkdownFormatter.normalizePathKey(rawRoot)
+        val fileNorm = MarkdownFormatter.normalizePathKey(rawFile)
+        val relativePath = if (fileNorm.startsWith("$rootNorm/") && rawFile.length > rawRoot.length) {
+            rawFile.substring(rawRoot.length + 1)
         } else {
             return initialIgnored
         }
@@ -208,19 +210,103 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             }
         }
 
+        /**
+         * 按标准化路径保序去重（默认在 Windows 下大小写不敏感、Unix 下敏感），保留首次出现的条目。
+         */
+        fun deduplicateFiles(
+            files: List<VirtualFile>,
+            caseInsensitive: Boolean? = null
+        ): List<VirtualFile> {
+            val uniqueByPath = LinkedHashMap<String, VirtualFile>(files.size)
+            for (file in files) {
+                val key = if (caseInsensitive != null) {
+                    MarkdownFormatter.normalizePathKey(file.path, caseInsensitive)
+                } else {
+                    MarkdownFormatter.normalizePathKey(file.path)
+                }
+                uniqueByPath.putIfAbsent(key, file)
+            }
+            return uniqueByPath.values.toList()
+        }
+
+        /**
+         * 从混合目标（多个文件夹、普通文件或父子目录重叠）中递归收集文件并按标准化路径保序去重：
+         * - 显式选中的普通文件直接保留；
+         * - 选中的文件夹通过 collectAllFiles 递归扫描并应用忽略/敏感/排除规则；
+         * - 跨多个目录共享累计发现文件数，实时更新进度并支持随时取消。
+         */
+        fun collectFilesFromTargets(
+            targets: List<VirtualFile>,
+            projectBaseDir: File?,
+            indicator: ProgressIndicator? = null,
+            project: Project? = null
+        ): List<VirtualFile> {
+            val uniqueByPath = LinkedHashMap<String, VirtualFile>()
+            var lastReportedCount = 0
+            val reportFound: (Int) -> Unit = { totalFound ->
+                if (indicator != null && (totalFound == 1 || totalFound - lastReportedCount >= 20)) {
+                    lastReportedCount = totalFound
+                    indicator.text2 = if (ApplicationManager.getApplication() != null) {
+                        BlockClipBundle.message("progress.scanning.count", totalFound)
+                    } else {
+                        "Scanning ($totalFound)..."
+                    }
+                }
+            }
+
+            for (entry in targets) {
+                indicator?.checkCanceled()
+                if (!entry.isValid) continue
+                if (entry.isDirectory) {
+                    collectAllFilesInternal(
+                        folder = entry,
+                        projectBaseDir = projectBaseDir,
+                        indicator = indicator,
+                        project = project,
+                        onFileFound = { child ->
+                            val key = MarkdownFormatter.normalizePathKey(child.path)
+                            if (!uniqueByPath.containsKey(key)) {
+                                uniqueByPath[key] = child
+                                reportFound(uniqueByPath.size)
+                            }
+                        }
+                    )
+                } else {
+                    val key = MarkdownFormatter.normalizePathKey(entry.path)
+                    if (uniqueByPath.putIfAbsent(key, entry) == null) {
+                        reportFound(uniqueByPath.size)
+                    }
+                }
+            }
+
+            return uniqueByPath.values.toList()
+        }
+
         fun collectAllFiles(
             folder: VirtualFile,
             projectBaseDir: File?,
             indicator: ProgressIndicator? = null,
             project: Project? = null
         ): List<VirtualFile> {
+            return collectAllFilesInternal(folder, projectBaseDir, indicator, project, onFileFound = null)
+        }
+
+        private fun collectAllFilesInternal(
+            folder: VirtualFile,
+            projectBaseDir: File?,
+            indicator: ProgressIndicator?,
+            project: Project?,
+            onFileFound: ((VirtualFile) -> Unit)?
+        ): List<VirtualFile> {
             val folderFile = File(folder.path)
             val filters = mutableListOf<GitIgnoreFilter>()
 
             // 1. 构建多层级过滤器链：仅当 folder 位于 projectBaseDir 之下时以项目根为起点，
             //    外部附加模块/目录则以 folder 自身为根，确保默认忽略规则与 .git/info/exclude 生效
-            val rootNorm = projectBaseDir?.let { MarkdownFormatter.normalizePathKey(it.path).trimEnd('/') }
-            val folderNorm = MarkdownFormatter.normalizePathKey(folderFile.path).trimEnd('/')
+            val rawRoot = projectBaseDir?.path?.replace('\\', '/')?.trimEnd('/')
+            val rawFolder = folderFile.path.replace('\\', '/').trimEnd('/')
+            val rootNorm = rawRoot?.let { MarkdownFormatter.normalizePathKey(it) }
+            val folderNorm = MarkdownFormatter.normalizePathKey(rawFolder)
             val isUnderProjectBase = projectBaseDir != null && projectBaseDir.exists() && rootNorm != null &&
                 (folderNorm == rootNorm || folderNorm.startsWith("$rootNorm/"))
 
@@ -231,9 +317,9 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                 rootFilter.loadGitIgnore(File(projectBaseDir, ".git/info/exclude"))
                 filters.add(rootFilter)
 
-                if (folderNorm.startsWith("$rootNorm/")) {
-                    val relParts = folderFile.path.replace('\\', '/')
-                        .substring(rootNorm!!.length + 1)
+                if (folderNorm.startsWith("$rootNorm/") && rawRoot != null && rawFolder.length > rawRoot.length) {
+                    val relParts = rawFolder
+                        .substring(rawRoot.length + 1)
                         .split('/')
                         .filter { it.isNotEmpty() }
                     var cur = projectBaseDir
@@ -272,7 +358,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             val skipProjectExcluded = !isProjectExcluded(folder, project)
             val result = mutableListOf<VirtualFile>()
             val visitedDirs = mutableSetOf<String>()
-            traverse(folder, filters, result, visitedDirs, indicator, project, skipProjectExcluded)
+            traverse(folder, filters, result, visitedDirs, indicator, project, skipProjectExcluded, onFileFound)
             return result
         }
 
@@ -283,7 +369,8 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             visitedDirs: MutableSet<String>,
             indicator: ProgressIndicator?,
             project: Project?,
-            skipProjectExcluded: Boolean
+            skipProjectExcluded: Boolean,
+            onFileFound: ((VirtualFile) -> Unit)?
         ) {
             indicator?.checkCanceled()
             if (!dir.isValid) return
@@ -328,10 +415,12 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                     continue
                 }
                 if (child.isDirectory) {
-                    traverse(child, activeFilters, result, visitedDirs, indicator, project, skipProjectExcluded)
+                    traverse(child, activeFilters, result, visitedDirs, indicator, project, skipProjectExcluded, onFileFound)
                 } else {
                     result.add(child)
-                    if (indicator != null && (result.size == 1 || result.size % 20 == 0)) {
+                    if (onFileFound != null) {
+                        onFileFound(child)
+                    } else if (indicator != null && (result.size == 1 || result.size % 20 == 0)) {
                         indicator.text2 = if (ApplicationManager.getApplication() != null) {
                             BlockClipBundle.message("progress.scanning.count", result.size)
                         } else {

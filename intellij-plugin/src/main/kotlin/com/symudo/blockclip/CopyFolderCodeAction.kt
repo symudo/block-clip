@@ -81,6 +81,7 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
                     }
 
                     indicator.checkCanceled()
+                    if (project != null && project.isDisposed) return
                     CopyPasteManager.getInstance().setContents(StringSelection(result.content))
                     val stats = MarkdownFormatter.formatStats(result.content)
 
@@ -119,16 +120,17 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
     private fun getTargetFolder(e: AnActionEvent): VirtualFile? {
         val fileArray = e.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY)
         if (!fileArray.isNullOrEmpty()) {
-            return if (fileArray.size == 1 && fileArray[0].isDirectory) fileArray[0] else null
+            val validFiles = fileArray.filter { it.isValid }
+            return if (validFiles.size == 1 && validFiles[0].isDirectory) validFiles[0] else null
         }
         val singleFile = e.getData(CommonDataKeys.VIRTUAL_FILE)
-        if (singleFile != null) {
+        if (singleFile != null && singleFile.isValid) {
             return if (singleFile.isDirectory) singleFile else null
         }
         // 非目录树右键（如 Find Action / 全局调用）无目录选中时自动回退至项目根目录（与 VS Code 对齐）
         if (e.place != ActionPlaces.PROJECT_VIEW_POPUP) {
             val basePath = e.project?.basePath ?: return null
-            return LocalFileSystem.getInstance().findFileByPath(basePath)?.takeIf { it.isDirectory }
+            return LocalFileSystem.getInstance().findFileByPath(basePath)?.takeIf { it.isValid && it.isDirectory }
         }
         return null
     }

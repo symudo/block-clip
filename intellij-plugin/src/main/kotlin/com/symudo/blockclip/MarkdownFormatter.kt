@@ -306,10 +306,12 @@ object MarkdownFormatter {
     fun getRelativePath(file: VirtualFile, project: Project?): String {
         val basePath = project?.basePath
         if (basePath != null) {
-            val baseNorm = normalizePathKey(basePath).trimEnd('/')
-            val fileNorm = normalizePathKey(file.path)
-            if (fileNorm.startsWith("$baseNorm/")) {
-                return file.path.replace('\\', '/').substring(baseNorm.length + 1)
+            val rawBase = basePath.replace('\\', '/').trimEnd('/')
+            val rawFile = file.path.replace('\\', '/')
+            val baseNorm = normalizePathKey(rawBase)
+            val fileNorm = normalizePathKey(rawFile)
+            if (fileNorm.startsWith("$baseNorm/") && rawFile.length > rawBase.length) {
+                return rawFile.substring(rawBase.length + 1)
             }
         }
         return file.name
@@ -442,7 +444,7 @@ object MarkdownFormatter {
 
             val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR.length.toLong()
             val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
-            if (remaining < 0L) {
+            if (remaining <= 0L) {
                 stoppedEarly = true
                 break
             }
@@ -538,7 +540,7 @@ object MarkdownFormatter {
 
             val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR.length.toLong()
             val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
-            if (remaining < 0L) {
+            if (remaining <= 0L) {
                 stoppedEarly = true
                 break
             }

@@ -37,10 +37,12 @@ class AddSelectionToStackAction : AnAction(), DumbAware {
                 return null
             }
             val editor = e.getData(CommonDataKeys.EDITOR) ?: return null
+            if (editor.isDisposed) return null
             return if (editor.selectionModel.hasSelection()) editor else null
         }
 
         fun addEditorSelectionToStack(project: Project, editor: Editor): Boolean {
+            if (project.isDisposed || editor.isDisposed) return false
             val selectionModel = editor.selectionModel
             val selectedText = selectionModel.selectedText ?: ""
             val document = editor.document
