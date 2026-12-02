@@ -6,7 +6,7 @@
 
 无论是向 AI 助手提问（如 ChatGPT、Claude、DeepSeek）、编写技术文档，还是与团队同事分享代码，都能完整保留上下文与结构。
 
-> 💡 **配套油猴脚本**：在浏览器端配合 **Google Gemini** 或 **Google AI Studio** 使用时，可配合 [userscript 油猴脚本](./userscript/README.md) 实现一键将 BlockClip 格式文本还原为代码目录树，自动打包为 ZIP 附件或单文件 Markdown 极速拖拽注入对话框！
+> 💡 **配套油猴脚本**：在浏览器端配合 **Google Gemini**、**Google AI Studio** 或 **ChatGPT 网页版** 使用时，可配合 [userscript 油猴脚本](./userscript/README.md) 实现一键将 BlockClip 格式文本还原为代码目录树，自动打包为 ZIP 附件或单文件 Markdown 秒传注入对话框！
 
 ---
 
@@ -47,7 +47,7 @@
 | `Alt + Shift + B` | 复制当前文件（若编辑器内有选中代码，自动复制选中片段） |
 | `Alt + Shift + S` | 将当前文件或选中代码片段加入暂存栈 |
 | `Alt + Shift + X` | 一键复制暂存栈中的全部代码 |
-| `Alt + Shift + Z` | *(浏览器配套油猴脚本)* 直接从剪贴板打包并注入 Gemini / AI Studio |
+| `Alt + Shift + Z` | *(浏览器配套油猴脚本)* 直接从剪贴板打包并注入 Gemini / AI Studio / ChatGPT |
 
 ---
 
@@ -78,9 +78,10 @@
 
 ### 3. 油猴脚本 (Tampermonkey Userscript)
 
-用于在浏览器中配合 **Google Gemini** 或 **Google AI Studio** 自动还原文件树、打包 ZIP 与拖拽注入：
-- 脚本位置：[`userscript/blockclip-to-zip.user.js`](./userscript/blockclip-to-zip.user.js)
-- 安装指南：确保已安装 Tampermonkey 或 Violentmonkey，具体请参阅 [userscript 详细说明文档](./userscript/README.md)。
+用于在浏览器中配合主流 AI 网页端自动还原文件树、原生流式打包 ZIP / 单文件 Markdown 并秒传注入附件（两套脚本完全隔离，可同时安装）：
+- **Google Gemini / Google AI Studio 专属脚本**：[`userscript/blockclip-to-zip.user.js`](./userscript/blockclip-to-zip.user.js)
+- **ChatGPT 网页版（`chatgpt.com` / `chat.openai.com`）专属脚本**：[`userscript/blockclip-to-zip-chatgpt.user.js`](./userscript/blockclip-to-zip-chatgpt.user.js)
+- 安装指南：确保已安装 Tampermonkey、Violentmonkey 或 ScriptCat，具体请参阅 [userscript 详细说明文档](./userscript/README.md)。
 
 ---
 
