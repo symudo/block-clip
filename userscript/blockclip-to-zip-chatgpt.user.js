@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         BlockClip to ZIP for ChatGPT (丝滑无闪烁 Pro)
 // @namespace    https://github.com/symudo/block-clip
-// @version      1.0.0
-// @description  专为 ChatGPT 网页版（chatgpt.com / chat.openai.com）定制的代码还原与原生流式压缩打包助手：将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置零 CDN 流式 DEFLATE 压缩引擎，融合【工具栏内嵌秒传】+【全程可视化进度 HUD】+【粘贴/原生上传/拖放三通道自动兜底】+【聊天框自动转附件】+【侧边栏与面板上下自由拖动】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
+// @version      1.1.0
+// @description  专为 ChatGPT 网页版（chatgpt.com / chat.openai.com）定制的代码还原与原生流式压缩打包助手：将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置零 CDN 流式 DEFLATE 压缩引擎，融合【工具栏内嵌秒传】+【全程可视化进度 HUD】+【粘贴/原生上传/拖放三通道自动兜底】+【聊天框自动转附件】+【侧边栏与面板上下自由拖动】+【双脚本协同防卡顿】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
 // @author       六月的雨
 // @license      MIT
 // @match        *://chatgpt.com/*
+// @match        *://*.chatgpt.com/*
 // @match        *://chat.openai.com/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=chatgpt.com
 // @grant        GM_getValue
@@ -22,10 +23,12 @@
 
   const HOST_ID = 'blockclip-to-zip-chatgpt-root'
   const INLINE_BTN_ID = 'blockclip-chatgpt-paste-as-zip-btn'
+  const TXT_HELPER_HOST_ID = 'chatgpt-txt-helper-host'
+  const TXT_HELPER_BTN_ID = 'chatgpt-paste-as-file-btn'
   if (document.getElementById(HOST_ID)) return
 
   const STORAGE_KEY = 'blockclip_to_zip_chatgpt_prefs_v1'
-  const SCRIPT_VERSION = 'v1.0.0'
+  const SCRIPT_VERSION = 'v1.1.0'
   const LARGE_TEXT_THRESHOLD = 250 * 1024
   const SINGLE_FILE_INTERCEPT_MIN_CHARS = 4096
   const PREVIEW_CHAR_LIMIT = 2400
@@ -33,8 +36,10 @@
   const PRIMARY_TIMEOUT_MS = 1200
   const FALLBACK_TIMEOUT_MS = 900
   const POST_INJECT_CLEANUP_MS = 800
-  const SWEEP_MS = 2500
-  const OBSERVER_THROTTLE_MS = 250
+  const SWEEP_MS = 3500
+  const VISIBILITY_CHECK_EVERY = 3
+  const OBSERVER_THROTTLE_MS = 350
+  const OBSERVER_WINDOW_MS = 5000
   const FAILED_SLOT_BASE_COOLDOWN_MS = 3000
   const FAILED_SLOT_MAX_COOLDOWN_MS = 60000
   const DRAG_THRESHOLD_PX = 5
@@ -248,15 +253,17 @@
     return null
   }
 
-  function querySelectorAllDeep(selector, root = document, results = []) {
+  function querySelectorAllDeep(selector, root = document, results = [], budget = { remaining: 4000 }) {
+    if (!root || budget.remaining <= 0) return results
     try {
       const matched = root.querySelectorAll(selector)
       for (const node of matched) results.push(node)
     } catch {}
     const all = root.querySelectorAll('*')
     for (const el of all) {
-      if (el.id === HOST_ID) continue
-      if (el.shadowRoot) querySelectorAllDeep(selector, el.shadowRoot, results)
+      if (--budget.remaining <= 0) break
+      if (el.id === HOST_ID || el.id === TXT_HELPER_HOST_ID) continue
+      if (el.shadowRoot) querySelectorAllDeep(selector, el.shadowRoot, results, budget)
     }
     return results
   }
@@ -336,7 +343,7 @@
 
       const fallbackBtn = firstVisible(
         ['button[type="submit"]', 'button[aria-haspopup="menu"]'],
-        `#${INLINE_BTN_ID}`,
+        `#${INLINE_BTN_ID}, #${TXT_HELPER_BTN_ID}`,
         root
       )
       if (fallbackBtn && validParent(fallbackBtn.parentElement)) {
@@ -466,8 +473,11 @@
   }
 
   function estimateBlockClipForChat(text) {
-    if (!text || text.length < 24 || !/file:/i.test(text)) return { match: false, estimatedFiles: 0 }
-    const clean = (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).replace(/\r\n?/g, '\n')
+    if (!text || text.length < 24) return { match: false, estimatedFiles: 0 }
+    // 仅截取前 64KB 做特征预检，避免粘贴数 MB 普通文本时全量 split 阻塞主线程
+    const sample = text.length > 65536 ? text.slice(0, 65536) : text
+    if (!/file:/i.test(sample)) return { match: false, estimatedFiles: 0 }
+    const clean = (sample.charCodeAt(0) === 0xfeff ? sample.slice(1) : sample).replace(/\r\n?/g, '\n')
     if (!/^ {0,3}(`{3,}|~{3,})/m.test(clean)) return { match: false, estimatedFiles: 0 }
 
     const lines = clean.split('\n')
@@ -531,7 +541,7 @@
       headerCount === 1 &&
       uniquePaths.size === 1 &&
       fencedHeaderCount === 1 &&
-      clean.length >= SINGLE_FILE_INTERCEPT_MIN_CHARS &&
+      text.length >= SINGLE_FILE_INTERCEPT_MIN_CHARS &&
       firstNonEmptyLine &&
       FILE_HEADER_REGEX.test(firstNonEmptyLine)
     ) {
@@ -1500,7 +1510,7 @@
 
     let fallbackEntries = collectFallback(document.querySelectorAll('input[type="file"]'))
     if (fallbackEntries.length === 0) {
-      fallbackEntries = collectFallback(querySelectorAllDeep('input[type="file"]', document))
+      fallbackEntries = collectFallback(querySelectorAllDeep('input[type="file"]', document, [], { remaining: 4000 }))
     }
     fallbackEntries.sort((a, b) => a.rank - b.rank)
     return fallbackEntries.map((item) => item.el)
@@ -1574,32 +1584,35 @@
     return parts.join(', ')
   }
 
-  function isExcludedVerifyNode(node, hostEl, editor) {
+  function isExcludedVerifyNode(node, hostEl, editor, txtHelperHost = null) {
     if (!node) return true
     const el = node.nodeType === 1 ? node : node.parentElement
     if (!el) return true
     if (hostEl && (el === hostEl || hostEl.contains(el))) return true
+    const helperEl = txtHelperHost || document.getElementById(TXT_HELPER_HOST_ID)
+    if (helperEl && (el === helperEl || helperEl.contains(el))) return true
     if (el.id === INLINE_BTN_ID || el.closest?.(`#${INLINE_BTN_ID}`)) return true
+    if (el.id === TXT_HELPER_BTN_ID || el.closest?.(`#${TXT_HELPER_BTN_ID}`)) return true
     if (editor && (el === editor || editor.contains(el))) return true
     if (el.matches?.(EDITABLE_EXCLUDE_SEL) || el.closest?.(EDITABLE_EXCLUDE_SEL)) return true
     return false
   }
 
-  function countAttachmentSignals(scope, hostEl, editor) {
+  function countAttachmentSignals(scope, hostEl, editor, txtHelperHost = null) {
     const root = scope?.isConnected ? scope : document.body
     if (!root?.querySelectorAll) return { chipCount: 0, removeBtnCount: 0 }
     let chipCount = 0
     let removeBtnCount = 0
     try {
       for (const el of root.querySelectorAll(ATTACHMENT_CHIP_SEL)) {
-        if (isExcludedVerifyNode(el, hostEl, editor)) continue
+        if (isExcludedVerifyNode(el, hostEl, editor, txtHelperHost)) continue
         if (el.closest?.(ACTION_AREA_EXCLUDE_SEL)) continue
         chipCount += 1
       }
     } catch {}
     try {
       for (const btn of root.querySelectorAll(ATTACHMENT_REMOVE_BTN_SEL)) {
-        if (isExcludedVerifyNode(btn, hostEl, editor)) continue
+        if (isExcludedVerifyNode(btn, hostEl, editor, txtHelperHost)) continue
         if (btn.closest?.(ACTION_AREA_EXCLUDE_SEL)) continue
         if (btn.matches?.(NON_ATTACHMENT_BTN_SEL)) continue
         removeBtnCount += 1
@@ -1608,7 +1621,7 @@
     return { chipCount, removeBtnCount }
   }
 
-  function isFileRenderedInScope(scope, fileName, timeStem, hostEl, editor) {
+  function isFileRenderedInScope(scope, fileName, timeStem, hostEl, editor, txtHelperHost = null) {
     const root = scope?.isConnected ? scope : null
     if (!root) return false
     const effectiveStem = timeStem && fileName && fileName.includes(timeStem) ? timeStem : ''
@@ -1619,7 +1632,7 @@
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
       let cur = walker.nextNode()
       while (cur) {
-        if (!isExcludedVerifyNode(cur, hostEl, editor) && matchesText(cur.nodeValue)) return true
+        if (!isExcludedVerifyNode(cur, hostEl, editor, txtHelperHost) && matchesText(cur.nodeValue)) return true
         cur = walker.nextNode()
       }
     } catch {}
@@ -1628,7 +1641,7 @@
     if (!sel) return false
     try {
       for (const el of root.querySelectorAll(sel)) {
-        if (!isExcludedVerifyNode(el, hostEl, editor)) return true
+        if (!isExcludedVerifyNode(el, hostEl, editor, txtHelperHost)) return true
       }
     } catch {}
     return false
@@ -1637,8 +1650,16 @@
   function createAttachmentWatcher(scope, fileName, timeStem, timeoutMs, hostEl, editor) {
     const effectiveStem = timeStem && fileName && fileName.includes(timeStem) ? timeStem : ''
     const observeRoot = scope?.isConnected ? scope : document.body
-    const existedBeforeDispatch = isFileRenderedInScope(observeRoot, fileName, effectiveStem, hostEl, editor)
-    const beforeCounts = countAttachmentSignals(observeRoot, hostEl, editor)
+    const txtHelperHost = document.getElementById(TXT_HELPER_HOST_ID)
+    const existedBeforeDispatch = isFileRenderedInScope(
+      observeRoot,
+      fileName,
+      effectiveStem,
+      hostEl,
+      editor,
+      txtHelperHost
+    )
+    const beforeCounts = countAttachmentSignals(observeRoot, hostEl, editor, txtHelperHost)
     const attrSel = buildFileAttrSelector(fileName, effectiveStem)
 
     let settled = false
@@ -1665,12 +1686,12 @@
       Boolean(txt && ((fileName && txt.includes(fileName)) || (effectiveStem && txt.includes(effectiveStem))))
 
     const hasChipIncrease = () => {
-      const after = countAttachmentSignals(observeRoot, hostEl, editor)
+      const after = countAttachmentSignals(observeRoot, hostEl, editor, txtHelperHost)
       return after.chipCount > beforeCounts.chipCount || after.removeBtnCount > beforeCounts.removeBtnCount
     }
 
     const matchesAddedNode = (node) => {
-      if (!node || !isInsideScope(node) || isExcludedVerifyNode(node, hostEl, editor)) return false
+      if (!node || !isInsideScope(node) || isExcludedVerifyNode(node, hostEl, editor, txtHelperHost)) return false
       if (node.nodeType === 3) return matchesText(node.nodeValue)
       if (node.nodeType !== 1) return false
 
@@ -1681,7 +1702,7 @@
         try {
           if (node.matches?.(attrSel)) return true
           for (const child of node.querySelectorAll(attrSel)) {
-            if (!isExcludedVerifyNode(child, hostEl, editor)) return true
+            if (!isExcludedVerifyNode(child, hostEl, editor, txtHelperHost)) return true
           }
         } catch {}
       }
@@ -1689,7 +1710,7 @@
       if (
         node !== document.body &&
         node.tagName !== 'MAIN' &&
-        isFileRenderedInScope(node, fileName, effectiveStem, hostEl, editor)
+        isFileRenderedInScope(node, fileName, effectiveStem, hostEl, editor, txtHelperHost)
       ) {
         return true
       }
@@ -1707,7 +1728,7 @@
     }
 
     const matchesMutatedTarget = (node) => {
-      if (!node || !isInsideScope(node) || isExcludedVerifyNode(node, hostEl, editor)) return false
+      if (!node || !isInsideScope(node) || isExcludedVerifyNode(node, hostEl, editor, txtHelperHost)) return false
       if (node.nodeType === 3) return matchesText(node.nodeValue)
       if (node.nodeType !== 1) return false
       const title = node.getAttribute?.('title') || ''
@@ -1721,7 +1742,7 @@
 
       obs = new MutationObserver((mutations) => {
         for (const m of mutations) {
-          if (isExcludedVerifyNode(m.target, hostEl, editor)) continue
+          if (isExcludedVerifyNode(m.target, hostEl, editor, txtHelperHost)) continue
           if (m.type === 'characterData' || m.type === 'attributes') {
             if (matchesMutatedTarget(m.target)) return finish(true)
           } else {
@@ -1745,7 +1766,8 @@
       timer = setTimeout(() => {
         const chipIncreased = hasChipIncrease()
         const renderedNow =
-          !existedBeforeDispatch && isFileRenderedInScope(observeRoot, fileName, effectiveStem, hostEl, editor)
+          !existedBeforeDispatch &&
+          isFileRenderedInScope(observeRoot, fileName, effectiveStem, hostEl, editor, txtHelperHost)
         finish(chipIncreased || renderedNow)
       }, timeoutMs)
     })
@@ -1805,12 +1827,16 @@
       position: fixed; top: 18px; left: 50%; transform: translate(-50%, -18px);
       width: min(410px, calc(100vw - 28px)); background: var(--bc-bg); color: var(--bc-text);
       border: 1px solid var(--bc-border); border-radius: 12px; padding: 10px 14px;
-      box-shadow: var(--bc-shadow); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+      box-shadow: var(--bc-shadow);
+      backdrop-filter: none; -webkit-backdrop-filter: none;
       opacity: 0; visibility: hidden; pointer-events: none;
       transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.16, 1, 0.3, 1), visibility 0.2s;
       z-index: 2147483647; display: flex; flex-direction: column; gap: 6px;
     }
-    .bc-hud.show { opacity: 1; visibility: visible; transform: translate(-50%, 0); }
+    .bc-hud.show {
+      opacity: 1; visibility: visible; transform: translate(-50%, 0);
+      backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    }
     .bc-hud[data-state="success"] { border-color: rgba(16, 185, 129, 0.5); }
     .bc-hud[data-state="error"] { border-color: rgba(239, 68, 68, 0.55); }
     .bc-hud[data-state="warn"] { border-color: rgba(245, 158, 11, 0.55); }
@@ -1837,12 +1863,15 @@
     .bc-paste-pill {
       position: fixed; bottom: 24px; left: 50%; transform: translate(-50%, 16px);
       background: var(--bc-bg); color: var(--bc-text); border: 1px solid var(--bc-border);
-      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border-radius: 999px;
+      backdrop-filter: none; -webkit-backdrop-filter: none; border-radius: 999px;
       padding: 7px 10px 7px 14px; box-shadow: var(--bc-shadow); display: flex; align-items: center;
       gap: 10px; font-size: 12px; opacity: 0; visibility: hidden; pointer-events: none;
       transition: opacity 0.2s ease, transform 0.22s ease, visibility 0.2s; z-index: 2147483646;
     }
-    .bc-paste-pill.show { opacity: 1; visibility: visible; pointer-events: auto; transform: translate(-50%, 0); }
+    .bc-paste-pill.show {
+      opacity: 1; visibility: visible; pointer-events: auto; transform: translate(-50%, 0);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    }
     .bc-pill-btn { border: none; border-radius: 999px; padding: 4px 10px; background: var(--bc-primary); color: #fff; font-size: 11px; font-weight: 600; cursor: pointer; }
     .bc-pill-btn:hover { background: var(--bc-primary-hover); }
     .bc-pill-close { border: none; background: transparent; color: var(--bc-text-dim); cursor: pointer; padding: 2px 6px; font-size: 13px; border-radius: 50%; }
@@ -1872,7 +1901,10 @@
       z-index: 2147483644;
     }
     .bc-panel.dragging { transition: none; }
-    .bc-panel.hidden { opacity: 0; visibility: hidden; transform: translateY(-50%) scale(0.95); pointer-events: none; }
+    .bc-panel.hidden {
+      opacity: 0; visibility: hidden; transform: translateY(-50%) scale(0.95); pointer-events: none;
+      backdrop-filter: none; -webkit-backdrop-filter: none;
+    }
     .bc-header {
       display: flex; align-items: center; justify-content: space-between;
       padding: 11px 14px; border-bottom: 1px solid var(--bc-border); background: rgba(128, 128, 128, 0.05); flex-shrink: 0;
@@ -3403,7 +3435,7 @@
       if (failedSlotParent && failedSlotParent === slot.parent && failedSlotParent.isConnected) {
         const cooldown = Math.min(
           FAILED_SLOT_MAX_COOLDOWN_MS,
-          FAILED_SLOT_BASE_COOLDOWN_MS * 2 ** Math.min(failedSlotCount - 1, 5)
+          FAILED_SLOT_BASE_COOLDOWN_MS * 2 ** Math.min(Math.max(0, failedSlotCount - 1), 5)
         )
         if (Date.now() - failedSlotAt < cooldown) return null
       } else if (failedSlotParent && failedSlotParent !== slot.parent) {
@@ -3418,12 +3450,16 @@
       const mountParent = document.body || document.documentElement
       if (hostEl && mountParent && !hostEl.isConnected) mountParent.appendChild(hostEl)
 
+      if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1' && !verifyVisibility) {
+        return 'inline'
+      }
+
       const editor = SITE.findEditor()
       const editorForm = editor ? editor.closest('form') : null
 
       if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1') {
         const sameForm = !editorForm || cachedInlineBtn.closest('form') === editorForm
-        if (editor && sameForm && (!verifyVisibility || isVisibleOnce(cachedInlineBtn))) return
+        if (editor && sameForm && isVisibleOnce(cachedInlineBtn)) return 'inline'
         cachedInlineBtn.remove()
         cachedInlineBtn = null
       }
@@ -3433,7 +3469,7 @@
           cachedInlineBtn.remove()
           cachedInlineBtn = null
         }
-        return
+        return 'none'
       }
 
       const existing = cachedInlineBtn?.isConnected ? cachedInlineBtn : document.getElementById(INLINE_BTN_ID)
@@ -3444,31 +3480,35 @@
           slot = usableSlot(editor)
           if (!slot) {
             cachedInlineBtn = existing
-            return
+            return 'floating'
           }
           const probe = createInlineButton()
           const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
           styleInlineBtn(probe)
-          slot.parent.insertBefore(probe, before)
-          if (isVisibleOnce(probe)) {
+          try {
+            slot.parent.insertBefore(probe, before)
+          } catch {
+            probe.remove()
+          }
+          if (probe.isConnected && isVisibleOnce(probe)) {
             existing.remove()
             failedSlotParent = null
             failedSlotAt = 0
             failedSlotCount = 0
             cachedInlineBtn = probe
-            return
+            return 'inline'
           }
           probe.remove()
           failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
           failedSlotParent = slot.parent
           failedSlotAt = Date.now()
           cachedInlineBtn = existing
-          return
+          return 'floating'
         }
         const existingSameForm = !editorForm || existing.closest('form') === editorForm
         if (existingSameForm && isVisibleOnce(existing)) {
           cachedInlineBtn = existing
-          return
+          return 'inline'
         }
         existing.remove()
       }
@@ -3479,13 +3519,17 @@
         const btn = createInlineButton()
         const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
         styleInlineBtn(btn)
-        slot.parent.insertBefore(btn, before)
-        if (isVisibleOnce(btn)) {
+        try {
+          slot.parent.insertBefore(btn, before)
+        } catch {
+          btn.remove()
+        }
+        if (btn.isConnected && isVisibleOnce(btn)) {
           failedSlotParent = null
           failedSlotAt = 0
           failedSlotCount = 0
           cachedInlineBtn = btn
-          return
+          return 'inline'
         }
         btn.remove()
         failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
@@ -3501,6 +3545,7 @@
         applyVerticalCenterPosition(floatBtn, prefs.floatingBtnTopPct, 14)
         cachedInlineBtn = floatBtn
       }
+      return 'floating'
     }
 
     function isEventFromHost(e) {
@@ -3542,12 +3587,25 @@
       true
     )
 
+    function clipboardHasFile(cd) {
+      if (!cd) return false
+      try {
+        if (cd.files && cd.files.length > 0) return true
+        if (cd.items) {
+          for (const item of Array.from(cd.items)) {
+            if (item && item.kind === 'file') return true
+          }
+        }
+      } catch {}
+      return false
+    }
+
     window.addEventListener(
       'paste',
       (e) => {
         if (isDispatchingSynthetic || !e.isTrusted || isEventFromHost(e)) return
         const cd = e.clipboardData
-        if (!cd || (cd.files && cd.files.length > 0)) return
+        if (!cd || clipboardHasFile(cd)) return
         const text = cd.getData('text/plain')
         const probe = estimateBlockClipForChat(text)
         if (!probe.match) return
@@ -3564,6 +3622,10 @@
         if (!inEditor) return
 
         if (prefs.autoInterceptChatPaste) {
+          if (busy) {
+            showNotice('正在处理上一个任务，请稍候…', 'warn', '', 1600)
+            return
+          }
           e.preventDefault()
           e.stopPropagation()
           e.stopImmediatePropagation()
@@ -3591,8 +3653,57 @@
     let domCheckTimer = null
     let domCheckRafId = 0
     let lastCheckTime = 0
-    let observersActive = false
+    let domObserverActive = false
+    let domObserverSleepTimer = null
+    let themeObserverActive = false
+    let sweepTimer = null
+    let sweepTick = 0
 
+    function clearPendingDomCheck() {
+      if (domCheckTimer) {
+        clearTimeout(domCheckTimer)
+        domCheckTimer = null
+      }
+      if (domCheckRafId) {
+        cancelAnimationFrame(domCheckRafId)
+        domCheckRafId = 0
+      }
+      checkQueued = false
+    }
+
+    function stopDomObserver() {
+      if (domObserverSleepTimer) {
+        clearTimeout(domObserverSleepTimer)
+        domObserverSleepTimer = null
+      }
+      clearPendingDomCheck()
+      if (domObserverActive) {
+        domObserver.disconnect()
+        domObserverActive = false
+      }
+    }
+
+    function startWatchWindow(durationMs = OBSERVER_WINDOW_MS) {
+      if (document.visibilityState !== 'visible' || !document.body) return
+      if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1' && hostEl.isConnected) {
+        stopDomObserver()
+        return
+      }
+      if (!domObserverActive) {
+        domObserver.observe(document.body, { childList: true, subtree: true })
+        domObserverActive = true
+      }
+      if (domObserverSleepTimer) clearTimeout(domObserverSleepTimer)
+      domObserverSleepTimer = setTimeout(stopDomObserver, durationMs)
+    }
+
+    function runMountCheck(verifyVisibility = false) {
+      const state = ensureMounts(verifyVisibility)
+      if (state === 'inline') stopDomObserver()
+      return state
+    }
+
+    // 仅在需要挂载/切换路由时短窗监听 DOM，挂载成功或进入冷却即刻断开，避免长对话与流式输出时常驻全树监听拖慢页面
     const domObserver = new MutationObserver(() => {
       const hrefChanged = location.href !== lastObservedHref
       if (hrefChanged) {
@@ -3608,8 +3719,8 @@
         cachedInlineBtn.dataset.floating !== '1' &&
         hostEl.isConnected
       ) {
-        const btnForm = cachedInlineBtn.closest('form')
-        if (!btnForm || btnForm.querySelector('#prompt-textarea, [contenteditable="true"]')) return
+        stopDomObserver()
+        return
       }
       if (checkQueued) return
       checkQueued = true
@@ -3621,7 +3732,10 @@
           domCheckRafId = 0
           checkQueued = false
           lastCheckTime = performance.now()
-          ensureMounts(false)
+          const state = runMountCheck(hrefChanged)
+          if (state === 'inline' || (state === 'floating' && failedSlotCount > 0)) {
+            stopDomObserver()
+          }
         })
       }, delay)
     })
@@ -3633,42 +3747,66 @@
     const colorSchemeMedia = window.matchMedia?.('(prefers-color-scheme: dark)')
     colorSchemeMedia?.addEventListener?.('change', scheduleSyncTheme)
 
-    let sweepTimer = null
+    function onRouteOrWake(windowMs = OBSERVER_WINDOW_MS) {
+      if (location.href !== lastObservedHref) {
+        lastObservedHref = location.href
+        failedSlotParent = null
+        failedSlotAt = 0
+        failedSlotCount = 0
+        if (!busy) hidePastePill()
+      }
+      const state = runMountCheck(true)
+      if (state !== 'inline') startWatchWindow(windowMs)
+    }
 
     function startObservers() {
-      if (observersActive) return
-      observersActive = true
-      if (document.body) {
-        domObserver.observe(document.body, { childList: true, subtree: true })
-        themeObserver.observe(document.body, {
+      if (!themeObserverActive) {
+        themeObserverActive = true
+        // 移除高频触发的 style 属性监听，仅监听实际主题 class / data-theme / data-color-scheme / data-oled 变更
+        if (document.body) {
+          themeObserver.observe(document.body, {
+            attributes: true,
+            attributeFilter: ['class', 'data-theme', 'data-color-scheme', 'data-oled']
+          })
+        }
+        themeObserver.observe(document.documentElement, {
           attributes: true,
-          attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme', 'data-oled']
+          attributeFilter: ['class', 'data-theme', 'data-color-scheme', 'data-oled']
         })
       }
-      themeObserver.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme', 'data-oled']
-      })
       if (!sweepTimer) {
         sweepTimer = setInterval(() => {
-          if (document.visibilityState === 'visible') ensureMounts(true)
+          if (document.visibilityState !== 'visible') return
+          sweepTick += 1
+          if (location.href !== lastObservedHref) {
+            onRouteOrWake(OBSERVER_WINDOW_MS)
+            return
+          }
+          if (hostEl && !hostEl.isConnected) {
+            runMountCheck(false)
+          }
+          // 内嵌稳态下优先只查零回流的 isConnected，降低强制重排频率
+          if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1') {
+            if (sweepTick % VISIBILITY_CHECK_EVERY === 0) {
+              const state = runMountCheck(true)
+              if (state !== 'inline') startWatchWindow(OBSERVER_WINDOW_MS)
+            }
+            return
+          }
+          const state = runMountCheck(false)
+          if (state !== 'inline' && failedSlotCount === 0) {
+            startWatchWindow(OBSERVER_WINDOW_MS)
+          }
         }, SWEEP_MS)
       }
     }
 
     function stopObservers() {
-      observersActive = false
-      domObserver.disconnect()
-      themeObserver.disconnect()
-      if (domCheckTimer) {
-        clearTimeout(domCheckTimer)
-        domCheckTimer = null
+      stopDomObserver()
+      if (themeObserverActive) {
+        themeObserverActive = false
+        themeObserver.disconnect()
       }
-      if (domCheckRafId) {
-        cancelAnimationFrame(domCheckRafId)
-        domCheckRafId = 0
-      }
-      checkQueued = false
       if (themeRafId) {
         cancelAnimationFrame(themeRafId)
         themeRafId = 0
@@ -3678,6 +3816,13 @@
         sweepTimer = null
       }
     }
+
+    try {
+      const nav = rawWin?.navigation || window.navigation
+      if (nav && typeof nav.addEventListener === 'function') {
+        nav.addEventListener('navigatesuccess', () => onRouteOrWake(OBSERVER_WINDOW_MS))
+      }
+    } catch {}
 
     startObservers()
 
@@ -3693,40 +3838,46 @@
     )
 
     window.addEventListener(
-      'pageshow',
+      'beforeunload',
       () => {
-        if (!busy) clearAllResiduals()
-        startObservers()
-        syncTheme()
-        ensureMounts(true)
-        syncAllVerticalPositions()
+        clearAllResiduals()
+        stopObservers()
       },
       true
     )
 
     window.addEventListener(
-      'popstate',
+      'pageshow',
       () => {
-        lastObservedHref = location.href
-        failedSlotParent = null
-        failedSlotAt = 0
-        failedSlotCount = 0
-        if (!busy) {
-          clearAllResiduals()
-          hidePastePill()
-        }
-        ensureMounts(true)
+        if (!busy) clearAllResiduals()
+        startObservers()
+        syncTheme()
+        onRouteOrWake(OBSERVER_WINDOW_MS)
+        syncAllVerticalPositions()
       },
       true
     )
+
+    for (const evtName of ['popstate', 'hashchange']) {
+      window.addEventListener(
+        evtName,
+        () => {
+          if (!busy) clearAllResiduals()
+          onRouteOrWake(OBSERVER_WINDOW_MS)
+        },
+        true
+      )
+    }
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         if (!busy) clearAllResiduals()
         startObservers()
         syncTheme()
-        ensureMounts(true)
+        onRouteOrWake(OBSERVER_WINDOW_MS)
         syncAllVerticalPositions()
+      } else {
+        stopObservers()
       }
     })
 
@@ -3736,7 +3887,7 @@
     shadow.appendChild(sideTabBtn)
 
     syncModeUI()
-    ensureMounts(true)
+    onRouteOrWake(8000)
     requestAnimationFrame(syncAllVerticalPositions)
   }
 

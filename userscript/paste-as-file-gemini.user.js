@@ -1,0 +1,2661 @@
+// ==UserScript==
+// @name         剪贴板/长文本转文件粘贴助手 (Gemini & AI Studio 全浏览器丝滑终极版 Pro)
+// @namespace    https://serdarvural.dev/userscripts
+// @version      8.3.3
+// @description  全原生 DOM 构建(100% 兼容 TrustedHTML CSP)：融合【内嵌一键秒传】+【右侧悬浮面板】+【原生超长粘贴自动转附件】+【与 BlockClip 双脚本防卡顿协同】，支持粘贴模式(零遮罩闪烁)/拖拽模式/自动兜底切换与防丢失挂载校验。
+// @author       Serdar Vural / 六月的雨
+// @license      MIT
+// @icon         data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%2024%2024%27%3E%3Crect%20width%3D%2724%27%20height%3D%2724%27%20rx%3D%275%27%20fill%3D%27%231e8e3e%27/%3E%3Cpath%20d%3D%27M8%205.5h5.2L17%209.3V18a1.2%201.2%200%200%201-1.2%201.2H8A1.2%201.2%200%200%201%206.8%2018V6.7A1.2%201.2%200%200%201%208%205.5z%27%20fill%3D%27%23fff%27/%3E%3Cpath%20d%3D%27M9.2%2012h5.4M9.2%2014.4h5.4M9.2%2016.8h3.2%27%20stroke%3D%27%231e8e3e%27%20stroke-width%3D%271.2%27%20stroke-linecap%3D%27round%27/%3E%3C/svg%3E
+// @match        *://gemini.google.com/*
+// @match        *://aistudio.google.com/*
+// @match        *://ai.dev/*
+// @grant        GM_getClipboard
+// @grant        GM.getClipboard
+// @grant        unsafeWindow
+// @run-at       document-idle
+// @noframes
+// ==/UserScript==
+
+;(() => {
+  if (window.top !== window.self) return
+
+  const HOST_ID = 'gemini-txt-helper-host'
+  const BUTTON_ID = 'gemini-paste-as-file-btn'
+  const BLOCKCLIP_HOST_ID = 'blockclip-to-zip-root'
+  const BLOCKCLIP_BTN_ID = 'blockclip-paste-as-zip-btn'
+  if (document.getElementById(HOST_ID)) return
+
+  const IS_FIREFOX = /Firefox\//i.test(navigator.userAgent)
+  const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
+  const rawWin =
+    (typeof unsafeWindow !== 'undefined' && (unsafeWindow.wrappedJSObject || unsafeWindow)) ||
+    window.wrappedJSObject ||
+    window
+
+  const unwrap = (el) => (el?.wrappedJSObject ? el.wrappedJSObject : el)
+  const noop = () => {}
+  const isNode = (n) => Boolean(n) && typeof n.nodeType === 'number'
+  const isElement = (n) => isNode(n) && n.nodeType === 1
+
+  // ------------------------------------------------------------------
+  // 持久化配置管理（逐字段白名单归一化）
+  // ------------------------------------------------------------------
+  const STORAGE_KEY = 'gemini_aistudio_txt_helper_config_v8'
+  const MODES = ['paste', 'drop', 'auto']
+  const STRATEGIES = ['paste', 'drop', 'input']
+  const EXTS = ['.txt', '.md', '.json', '.csv', '.py', '.log']
+  const MIN_AUTO_THRESHOLD = 200
+  const MAX_AUTO_THRESHOLD = 200000
+
+  const defaultConfig = {
+    uploadMode: 'paste', // 'paste' (粘贴模式，零闪烁) | 'drop' (拖拽模式) | 'auto' (自动检测兜底)
+    lastStrategy: 'paste', // 自动模式下记住上次成功通道
+    autoIntercept: true, // 是否开启原生 Ctrl+V 超长文本自动转文件
+    threshold: 4000, // 自动转文件字数阈值
+    smartName: true, // 是否提取首行作为文件名
+    ext: '.txt', // 默认文件扩展名
+    btnTop: '42%' // 右侧悬浮按钮位置（与 BlockClip 56% 错开）
+  }
+
+  function normalizeConfig(raw) {
+    const cfg = { ...defaultConfig }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return cfg
+    if (MODES.includes(raw.uploadMode)) cfg.uploadMode = raw.uploadMode
+    if (STRATEGIES.includes(raw.lastStrategy)) cfg.lastStrategy = raw.lastStrategy
+    if (typeof raw.autoIntercept === 'boolean') cfg.autoIntercept = raw.autoIntercept
+    if (typeof raw.smartName === 'boolean') cfg.smartName = raw.smartName
+    if (EXTS.includes(raw.ext)) cfg.ext = raw.ext
+    const th = Number(raw.threshold)
+    if (Number.isFinite(th)) cfg.threshold = Math.min(MAX_AUTO_THRESHOLD, Math.max(MIN_AUTO_THRESHOLD, Math.round(th)))
+    if (typeof raw.btnTop === 'string' && /^(\d{1,3}%|\d{1,4}px)$/.test(raw.btnTop.trim())) {
+      cfg.btnTop = raw.btnTop.trim()
+    }
+    return cfg
+  }
+
+  let config = { ...defaultConfig }
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY)
+    if (saved) config = normalizeConfig(JSON.parse(saved))
+  } catch {
+    config = { ...defaultConfig }
+  }
+
+  function saveConfig() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(config))
+    } catch {}
+  }
+
+  const T = {
+    label: '📄 粘贴为文件',
+    tooltip: '将剪贴板文本作为文件秒传 (快捷键: Ctrl+Shift+V / Alt+Shift+V | 打开面板: Alt+T)',
+    noEditor: '未找到输入框，请确认当前处于对话或 Playground 页面。',
+    denied: IS_FIREFOX
+      ? '剪贴板读取受阻：请按 Ctrl+Shift+V 免弹窗秒传，或在 about:config 开启 dom.events.testing.asyncClipboard'
+      : '剪贴板访问被拒绝，请在地址栏左侧图标中允许本站访问剪贴板。',
+    empty: '剪贴板为空，未检测到文本。',
+    attached: '已秒传为文件附件',
+    failed: '未检测到附件挂载，请在右侧【TXT 助手】面板切换投递模式后重试。',
+    busy: '正在处理上一个附件，请稍候…',
+    ffTip:
+      '💡 提示：Firefox 下按 Ctrl+Shift+V 可免点第二次直接秒传；或在 about:config 将 dom.events.testing.asyncClipboard 设为 true 永久解锁鼠标一键秒传。'
+  }
+
+  const SINGLE_MODE_VERIFY_MS = 850
+  const PRIMARY_TIMEOUT_MS = 1200
+  const FALLBACK_TIMEOUT_MS = 600
+  const SWEEP_MS = 3500
+  const VISIBILITY_CHECK_EVERY = 3
+  const OBSERVER_THROTTLE_MS = 350
+  const OBSERVER_WINDOW_MS = 5000
+  const FAILED_SLOT_BASE_COOLDOWN_MS = 3000
+  const FAILED_SLOT_MAX_COOLDOWN_MS = 60000
+
+  let ffTipShown = false
+  let busy = false
+  let isDispatchingSynthetic = false // 同步事件防重入锁（无惧 Firefox XrayWrapper）
+
+  // ------------------------------------------------------------------
+  // 基础 DOM 与安全元素构建器（零 innerHTML，100% 兼容 Trusted Types）
+  // ------------------------------------------------------------------
+  function h(tag, props = {}, children = []) {
+    const node = document.createElement(tag)
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null) continue
+      if (k === 'style' && typeof v === 'object') {
+        Object.assign(node.style, v)
+      } else if (k === 'text') {
+        node.textContent = String(v)
+      } else if (k === 'dataset' && typeof v === 'object') {
+        Object.assign(node.dataset, v)
+      } else if (k.startsWith('on') && typeof v === 'function') {
+        node.addEventListener(k.slice(2).toLowerCase(), v)
+      } else if (k in node && k !== 'list') {
+        node[k] = v
+      } else {
+        node.setAttribute(k, String(v))
+      }
+    }
+    const list = Array.isArray(children) ? children : [children]
+    for (const child of list) {
+      if (child === null || child === undefined || child === false) continue
+      if (typeof child === 'string' || typeof child === 'number') {
+        node.appendChild(document.createTextNode(String(child)))
+      } else {
+        node.appendChild(child)
+      }
+    }
+    return node
+  }
+
+  function deepActiveElement() {
+    let active = document.activeElement
+    while (active?.shadowRoot?.activeElement) {
+      active = active.shadowRoot.activeElement
+    }
+    return active
+  }
+
+  function isVisibleOnce(el) {
+    if (!el || !el.isConnected) return false
+    const r = el.getBoundingClientRect()
+    if (r.width <= 0 || r.height <= 0) return false
+    try {
+      const cs = getComputedStyle(el)
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false
+      if (parseFloat(cs.opacity) <= 0.01) return false
+    } catch {}
+    return true
+  }
+
+  function firstVisible(selectors, excludeSelector = null, root = document) {
+    for (const sel of selectors) {
+      const nodes = root.querySelectorAll(sel)
+      for (const node of nodes) {
+        if (excludeSelector && node.closest(excludeSelector)) continue
+        if (isVisibleOnce(node)) return node
+      }
+    }
+    return null
+  }
+
+  function lastVisible(selectors, excludeSelector = null, root = document) {
+    for (const sel of selectors) {
+      const nodes = root.querySelectorAll(sel)
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const node = nodes[i]
+        if (excludeSelector && node.closest(excludeSelector)) continue
+        if (isVisibleOnce(node)) return node
+      }
+    }
+    return null
+  }
+
+  function countLinesFast(str) {
+    if (!str) return 0
+    let count = 1
+    for (let i = 0, len = str.length; i < len; i++) {
+      if (str.charCodeAt(i) === 10) count++
+    }
+    return count
+  }
+
+  // 纯码点循环统计 UTF-8 字节数，零内存分配
+  function utf8ByteLength(str) {
+    if (!str) return 0
+    let bytes = 0
+    for (let i = 0, n = str.length; i < n; i++) {
+      const c = str.charCodeAt(i)
+      if (c < 0x80) {
+        bytes += 1
+      } else if (c < 0x800) {
+        bytes += 2
+      } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < n) {
+        const next = str.charCodeAt(i + 1)
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4
+          i++
+        } else {
+          bytes += 3
+        }
+      } else {
+        bytes += 3
+      }
+    }
+    return bytes
+  }
+
+  function formatBytes(str) {
+    const bytes = utf8ByteLength(str)
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`
+    return `${(bytes / 1048576).toFixed(2)} MB`
+  }
+
+  function clampTopCss(rawTop) {
+    const val = String(rawTop || '42%').trim()
+    return `clamp(40px, ${val}, calc(100vh - 100px))`
+  }
+
+  function nextFrame() {
+    return Promise.race([
+      new Promise((resolve) => requestAnimationFrame(() => resolve())),
+      new Promise((resolve) => setTimeout(resolve, 32))
+    ])
+  }
+
+  // ------------------------------------------------------------------
+  // 站点专属适配器 (Gemini & Google AI Studio)
+  // ------------------------------------------------------------------
+  const ADAPTERS = {
+    gemini: {
+      defaultStrategy: 'paste',
+
+      findEditor: () => {
+        const selectors = [
+          'div.ql-editor[role="textbox"]',
+          'rich-textarea div[contenteditable="true"]',
+          'div[contenteditable="true"][role="textbox"]'
+        ]
+        const active = document.activeElement
+        if (active && isVisibleOnce(active) && selectors.some((s) => active.matches?.(s))) {
+          return active
+        }
+        return lastVisible(selectors)
+      },
+
+      findSlot: () => {
+        const trailing = firstVisible(['.trailing-actions-wrapper', '.input-buttons-wrapper-right'])
+        if (trailing) return { parent: trailing, before: trailing.firstElementChild }
+
+        const leading = firstVisible(['.leading-actions-wrapper', '.leading-actions'])
+        if (leading) return { parent: leading, before: null }
+
+        const old = firstVisible(['.input-area-container .send-button-container'])
+        if (old) return { parent: old, before: old.firstElementChild }
+
+        return null
+      },
+
+      findDropTarget: (editor) =>
+        document.querySelector('[xapfileselectordropzone]') ||
+        editor?.closest('.text-input-field') ||
+        editor?.closest('rich-textarea') ||
+        editor,
+
+      findUploadScope: (editor) => {
+        const explicit =
+          editor.closest('input-container') || editor.closest('.input-area-container') || editor.closest('form')
+        if (explicit) return explicit
+
+        let el = editor
+        for (let i = 0; i < 5 && el.parentElement; i++) {
+          if (el.parentElement === document.body || el.parentElement.tagName === 'MAIN') break
+          el = el.parentElement
+        }
+        return el || document.body
+      }
+    },
+
+    aistudio: {
+      defaultStrategy: 'paste',
+
+      findEditor: () => {
+        const selectors = [
+          'ms-prompt-box textarea',
+          'ms-prompt-input-wrapper textarea',
+          'footer ms-autosize-textarea textarea',
+          'textarea[aria-label="Enter a prompt"]',
+          'textarea[aria-label="Type something"]',
+          'textarea[formcontrolname="promptText"]',
+          'ms-prompt-box div[contenteditable="true"]',
+          'ms-chunk-input textarea'
+        ]
+        const active = document.activeElement
+        if (
+          active &&
+          isVisibleOnce(active) &&
+          !active.closest('ms-system-instructions') &&
+          selectors.some((s) => active.matches?.(s))
+        ) {
+          return active
+        }
+        return lastVisible(selectors, 'ms-system-instructions')
+      },
+
+      findSlot: (editor) => {
+        const scopedRoot =
+          (editor &&
+            (editor.closest('ms-prompt-box') ||
+              editor.closest('ms-prompt-input-wrapper') ||
+              editor.closest('ms-chunk-input') ||
+              editor.closest('footer'))) ||
+          firstVisible(['ms-prompt-box', 'ms-prompt-input-wrapper'])
+
+        const root = scopedRoot || document
+
+        const runBtn = firstVisible(['ms-run-button', 'button.run-button[aria-label="Run"]'], null, root)
+        if (runBtn) {
+          const runWrapper = runBtn.closest('.button-wrapper') || runBtn
+          if (runWrapper.parentElement && isVisibleOnce(runWrapper.parentElement)) {
+            return { parent: runWrapper.parentElement, before: runWrapper }
+          }
+        }
+
+        const addMenu = firstVisible(['ms-add-chunk-menu'], null, root)
+        if (addMenu) {
+          const addWrapper = addMenu.closest('.button-wrapper') || addMenu
+          if (addWrapper.parentElement && isVisibleOnce(addWrapper.parentElement)) {
+            return { parent: addWrapper.parentElement, before: addWrapper }
+          }
+        }
+
+        if (scopedRoot) {
+          const fallbackBar = firstVisible(
+            ['.actions-wrapper', '.right-side', '.prompt-input-wrapper-container'],
+            null,
+            scopedRoot
+          )
+          if (fallbackBar) {
+            return { parent: fallbackBar, before: fallbackBar.lastElementChild }
+          }
+        }
+
+        return null
+      },
+
+      findDropTarget: (editor) =>
+        document.querySelector('[xapfileselectordropzone]') ||
+        editor?.closest('ms-prompt-box') ||
+        editor?.closest('ms-prompt-input-wrapper') ||
+        editor?.closest('ms-chunk-editor') ||
+        document.querySelector('ms-chunk-editor') ||
+        editor,
+
+      findUploadScope: (editor) =>
+        editor.closest('ms-prompt-box') ||
+        editor.closest('ms-prompt-input-wrapper') ||
+        editor.closest('ms-chunk-input') ||
+        editor.closest('footer') ||
+        editor.closest('ms-chunk-editor') ||
+        document.body
+    }
+  }
+
+  const SITE = location.hostname.includes('gemini.google.com') ? ADAPTERS.gemini : ADAPTERS.aistudio
+  let preferredStrategy = config.uploadMode === 'auto' ? config.lastStrategy : SITE.defaultStrategy
+
+  // ------------------------------------------------------------------
+  // 剪贴板读取（主动读取通道，GM 失败自动降级到标准 Clipboard API）
+  // ------------------------------------------------------------------
+  async function readClipboardActive() {
+    try {
+      if (typeof GM !== 'undefined' && GM && typeof GM.getClipboard === 'function') {
+        const text = await GM.getClipboard('text/plain')
+        if (typeof text === 'string') return text
+      }
+    } catch {}
+    try {
+      if (typeof GM_getClipboard === 'function') {
+        const text = await GM_getClipboard('text/plain')
+        if (typeof text === 'string') return text
+      }
+    } catch {}
+    if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+      const t0 = performance.now()
+      const text = await navigator.clipboard.readText()
+      if (IS_FIREFOX && !ffTipShown && performance.now() - t0 > 220) {
+        ffTipShown = true
+        setTimeout(() => notify(T.ffTip, 'info', 4500), 600)
+      }
+      return text
+    }
+    throw new DOMException('NO_CLIPBOARD_API', 'NotAllowedError')
+  }
+
+  // ------------------------------------------------------------------
+  // 零残留生命周期管理（每次投递独立定时器 + 统一 flush）
+  // ------------------------------------------------------------------
+  const activeDataTransfers = new Set()
+  const touchedFileInputs = new Set()
+  const pendingReleases = new Set()
+
+  function trackDT(dt) {
+    if (dt) activeDataTransfers.add(dt)
+    return dt
+  }
+
+  function releaseDT(dt) {
+    if (!dt) return
+    try {
+      if (dt.items && typeof dt.items.clear === 'function') dt.items.clear()
+    } catch {}
+    try {
+      if (typeof dt.clearData === 'function') dt.clearData()
+    } catch {}
+    activeDataTransfers.delete(dt)
+  }
+
+  function scheduleRelease(fn, delayMs) {
+    if (typeof fn !== 'function') return
+    const record = { timer: 0, fn }
+    record.timer = setTimeout(
+      () => {
+        pendingReleases.delete(record)
+        try {
+          fn()
+        } catch {}
+      },
+      Math.max(0, delayMs)
+    )
+    pendingReleases.add(record)
+  }
+
+  function flushReleases() {
+    for (const record of Array.from(pendingReleases)) {
+      clearTimeout(record.timer)
+      pendingReleases.delete(record)
+      try {
+        record.fn()
+      } catch {}
+    }
+  }
+
+  function clearSingleFileInput(input) {
+    if (!input) return
+    for (const [win, el] of [
+      [rawWin, unwrap(input)],
+      [window, input]
+    ]) {
+      try {
+        el.value = ''
+        if (el.files && el.files.length > 0) {
+          el.files = new win.DataTransfer().files
+        }
+      } catch {}
+    }
+  }
+
+  function clearAllResiduals() {
+    flushReleases()
+    for (const dt of Array.from(activeDataTransfers)) releaseDT(dt)
+    activeDataTransfers.clear()
+    for (const inp of Array.from(touchedFileInputs)) clearSingleFileInput(inp)
+    touchedFileInputs.clear()
+  }
+
+  // ------------------------------------------------------------------
+  // 智能文件名生成（清洗 + 纯扩展名识别 + Unicode 码点安全截断）
+  // ------------------------------------------------------------------
+  let lastStamp = ''
+  let sameSecondSeq = 0
+  const ILLEGAL_NAME_CHARS = /[\\/:*?"<>|\p{Cc}]/gu
+  const PURE_EXT_RE = /^\s*\.([A-Za-z][A-Za-z0-9]{0,7})\s*$/
+
+  function sanitizeBaseName(raw) {
+    const cleaned = String(raw || '')
+      .replace(ILLEGAL_NAME_CHARS, '_')
+      .replace(/\s+/g, ' ')
+      .replace(/^[.\s_]+|[.\s_]+$/g, '')
+    return Array.from(cleaned).slice(0, 80).join('')
+  }
+
+  function hasRealExtension(name) {
+    return /\.[A-Za-z][A-Za-z0-9]{0,7}$/.test(name)
+  }
+
+  function makeFileName(text = '', customName = '', ext = config.ext) {
+    const d = new Date()
+    const p = (n) => String(n).padStart(2, '0')
+    const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
+    const shortStamp = `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
+    if (stamp === lastStamp) {
+      sameSecondSeq += 1
+    } else {
+      lastStamp = stamp
+      sameSecondSeq = 1
+    }
+    const suffix = sameSecondSeq > 1 ? `_${sameSecondSeq}` : ''
+    const timeStem = `${shortStamp}${suffix}`
+
+    const rawName = String(customName || '')
+    const pureExtMatch = rawName.match(PURE_EXT_RE)
+    let effectiveExt = ext
+    if (pureExtMatch) effectiveExt = `.${pureExtMatch[1].toLowerCase()}`
+
+    let base = pureExtMatch ? '' : sanitizeBaseName(rawName)
+    if (!base && config.smartName && text) {
+      // 仅截取前 1024 字符提取首行，避免百万字长文全量 split 分配巨型数组
+      const headChunk = text.slice(0, 1024)
+      const firstLineMatch = headChunk.match(/[^\r\n\s][^\r\n]*/)
+      const firstLine = firstLineMatch ? firstLineMatch[0].trim() : ''
+      const cleanTitle = sanitizeBaseName(firstLine.replace(/[#\s]+/g, '_'))
+      const safeTitle = Array.from(cleanTitle).slice(0, 12).join('')
+      if (safeTitle) {
+        base = `${safeTitle}_${timeStem}`
+      }
+    }
+
+    if (!base) {
+      base = `剪贴板文本_${stamp}${suffix}`
+    }
+
+    if (!hasRealExtension(base)) {
+      base += effectiveExt
+    }
+
+    return { fileName: base, timeStem }
+  }
+
+  function getMimeType(fileName) {
+    const lower = fileName.toLowerCase()
+    if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown'
+    if (lower.endsWith('.json')) return 'application/json'
+    if (lower.endsWith('.csv')) return 'text/csv'
+    if (lower.endsWith('.py')) return 'text/x-python'
+    return 'text/plain'
+  }
+
+  function createTransferPayload(win, text, fileName) {
+    const parts = new win.Array()
+    parts.push(text)
+
+    const fileOpts = new win.Object()
+    fileOpts.type = getMimeType(fileName)
+
+    const file = new win.File(parts, fileName, fileOpts)
+    const dt = trackDT(new win.DataTransfer())
+    dt.items.add(file)
+    return { dt, file }
+  }
+
+  function dispatchPasteEvent(target, text, fileName) {
+    if (!target) return { ok: false, release: noop }
+    let dispatched = false
+    let payload = null
+    let extraDT = null
+
+    const tryDispatch = (win, el) => {
+      const { dt, file } = createTransferPayload(win, text, fileName)
+      payload = dt
+      const opts = new win.Object()
+      opts.bubbles = true
+      opts.cancelable = true
+      opts.composed = true
+      opts.clipboardData = dt
+
+      const evt = new win.ClipboardEvent('paste', opts)
+      if (!evt.clipboardData) {
+        try {
+          win.Object.defineProperty(evt, 'clipboardData', { value: dt, configurable: true })
+        } catch {}
+      } else if (evt.clipboardData.files && evt.clipboardData.files.length === 0 && evt.clipboardData.items) {
+        try {
+          evt.clipboardData.items.add(file)
+          trackDT(evt.clipboardData)
+          extraDT = evt.clipboardData
+        } catch {}
+      }
+
+      isDispatchingSynthetic = true
+      try {
+        el.dispatchEvent(evt)
+      } finally {
+        isDispatchingSynthetic = false
+      }
+      dispatched = true
+    }
+
+    try {
+      tryDispatch(rawWin, unwrap(target))
+    } catch {
+      if (!dispatched) {
+        if (payload) releaseDT(payload)
+        payload = null
+        if (extraDT) releaseDT(extraDT)
+        extraDT = null
+        try {
+          tryDispatch(window, target)
+        } catch {}
+      }
+    }
+
+    if (!dispatched) {
+      if (payload) releaseDT(payload)
+      if (extraDT) releaseDT(extraDT)
+      return { ok: false, release: noop }
+    }
+    return {
+      ok: true,
+      release: () => {
+        releaseDT(payload)
+        if (extraDT && extraDT !== payload) releaseDT(extraDT)
+      }
+    }
+  }
+
+  function dispatchDropEvent(target, text, fileName) {
+    if (!target) return { ok: false, release: noop }
+    let dispatched = false
+    let payload = null
+
+    const tryDispatch = (win, el) => {
+      const { dt } = createTransferPayload(win, text, fileName)
+      payload = dt
+      const fire = (type, dataTransfer) => {
+        const opts = new win.Object()
+        opts.bubbles = true
+        opts.cancelable = type !== 'dragleave' && type !== 'dragend'
+        opts.composed = true
+        opts.dataTransfer = dataTransfer
+        let evt
+        try {
+          evt = new win.DragEvent(type, opts)
+        } catch {
+          return false
+        }
+        if (!evt.dataTransfer) {
+          try {
+            win.Object.defineProperty(evt, 'dataTransfer', { value: dataTransfer, configurable: true })
+          } catch {}
+        }
+        try {
+          el.dispatchEvent(evt)
+          return true
+        } catch {
+          return false
+        }
+      }
+
+      fire('dragenter', dt)
+      fire('dragover', dt)
+      dispatched = fire('drop', dt)
+
+      let emptyDT = null
+      try {
+        emptyDT = new win.DataTransfer()
+      } catch {}
+      fire('dragleave', emptyDT || dt)
+      fire('dragend', emptyDT || dt)
+    }
+
+    try {
+      tryDispatch(rawWin, unwrap(target))
+    } catch {}
+    if (!dispatched) {
+      if (payload) releaseDT(payload)
+      payload = null
+      try {
+        tryDispatch(window, target)
+      } catch {}
+    }
+
+    if (!dispatched) {
+      if (payload) releaseDT(payload)
+      return { ok: false, release: noop }
+    }
+    return {
+      ok: true,
+      release: () => releaseDT(payload)
+    }
+  }
+
+  function inputAcceptsText(input) {
+    if (!input || input.disabled || input.webkitdirectory || input.hasAttribute('webkitdirectory')) return false
+    const accept = (input.accept || '').toLowerCase().trim()
+    if (!accept) return true
+    const parts = accept
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (parts.length === 0) return true
+    const textish = parts.some(
+      (p) => p === '*' || p === '*/*' || p.includes('text/') || /\.(txt|md|markdown|csv|json|log|py)$/.test(p)
+    )
+    if (textish) return true
+    const allMedia = parts.every(
+      (p) =>
+        /^(image|audio|video)\//.test(p) || /\.(png|jpe?g|gif|webp|avif|heic|bmp|mp4|mov|webm|mp3|wav|m4a|ogg)$/.test(p)
+    )
+    return !allMedia
+  }
+
+  function dispatchNativeFileInput(text, fileName, scope) {
+    const roots = scope && scope !== document.body ? [scope, document] : [document]
+    let targetInput = null
+    for (const root of roots) {
+      for (const inp of root.querySelectorAll('input[type="file"]')) {
+        if (inputAcceptsText(inp)) {
+          targetInput = inp
+          break
+        }
+      }
+      if (targetInput) break
+    }
+    if (!targetInput) return { ok: false, release: noop }
+
+    touchedFileInputs.add(targetInput)
+    let payload = null
+    let dispatched = false
+
+    const tryAssign = (win, el) => {
+      const { dt } = createTransferPayload(win, text, fileName)
+      payload = dt
+      let assigned = false
+      try {
+        el.files = dt.files
+        assigned = Boolean(el.files && el.files.length > 0)
+      } catch {}
+      if (!assigned) {
+        const desc = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'files')
+        if (desc?.set) {
+          desc.set.call(el, dt.files)
+          assigned = Boolean(el.files && el.files.length > 0)
+        }
+      }
+      if (!assigned) throw new Error('FILE_ASSIGN_FAILED')
+      for (const evType of ['input', 'change']) {
+        const opts = new win.Object()
+        opts.bubbles = true
+        opts.composed = true
+        el.dispatchEvent(new win.Event(evType, opts))
+      }
+      dispatched = true
+    }
+
+    try {
+      tryAssign(rawWin, unwrap(targetInput))
+    } catch {
+      if (!dispatched) {
+        if (payload) releaseDT(payload)
+        payload = null
+        try {
+          tryAssign(window, targetInput)
+        } catch {}
+      }
+    }
+
+    if (!dispatched) {
+      clearSingleFileInput(targetInput)
+      touchedFileInputs.delete(targetInput)
+      if (payload) releaseDT(payload)
+      return { ok: false, release: noop }
+    }
+    return {
+      ok: true,
+      release: () => {
+        clearSingleFileInput(targetInput)
+        touchedFileInputs.delete(targetInput)
+        releaseDT(payload)
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 瞬时附件挂载检测（防文本丢失校验 & auto 自动兜底模式共用）
+  // ------------------------------------------------------------------
+  const PREVIEW_SEL = [
+    'uploader-file-preview',
+    '[data-test-id*="file-preview"]',
+    'ms-prompt-media',
+    'ms-file-chip',
+    'ms-media-chip',
+    'ms-chunk-media'
+  ].join(',')
+
+  const PROGRESS_SEL = '[role="progressbar"], mat-progress-bar, mat-progress-spinner, mat-spinner'
+
+  function escapeCssAttrValue(str) {
+    return String(str)
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"')
+      .replace(/[\r\n\f]/g, ' ')
+  }
+
+  function buildFileAttrSelector(fileName, effectiveStem) {
+    const parts = []
+    if (fileName) {
+      const escName = escapeCssAttrValue(fileName)
+      parts.push(`[title*="${escName}"]`, `[aria-label*="${escName}"]`)
+    }
+    if (effectiveStem) {
+      const escTime = escapeCssAttrValue(effectiveStem)
+      parts.push(`[title*="${escTime}"]`, `[aria-label*="${escTime}"]`)
+    }
+    return parts.join(', ')
+  }
+
+  function countSelectorNodes(root, selector, isIgnoredFn) {
+    if (!root?.querySelectorAll || !selector) return 0
+    let count = 0
+    try {
+      for (const el of root.querySelectorAll(selector)) {
+        if (!isIgnoredFn?.(el)) count++
+      }
+    } catch {
+      return 0
+    }
+    return count
+  }
+
+  function countNameHits(root, matchesTextFn, isIgnoredFn) {
+    if (!root) return 0
+    let count = 0
+    try {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          if (isIgnoredFn?.(node)) return NodeFilter.FILTER_SKIP
+          const v = node.nodeValue || ''
+          if (!v || v.length > 200) return NodeFilter.FILTER_SKIP
+          return matchesTextFn(v) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP
+        }
+      })
+      while (walker.nextNode()) count++
+    } catch {}
+    return count
+  }
+
+  function waitForAttachment(scope, fileName, timeStem, timeoutMs, editor = null) {
+    const observeRoot = scope?.isConnected ? scope : document.body
+    const effectiveStem = timeStem && fileName && fileName.includes(timeStem) ? timeStem : ''
+    const attrSel = buildFileAttrSelector(fileName, effectiveStem)
+
+    const selfBtn = cachedBtn?.isConnected ? cachedBtn : document.getElementById(BUTTON_ID)
+    const blockClipHost = document.getElementById(BLOCKCLIP_HOST_ID)
+    const blockClipBtn = document.getElementById(BLOCKCLIP_BTN_ID)
+    const isIgnoredNode = (node) =>
+      Boolean(
+        node &&
+          ((host && (node === host || (isNode(node) && host.contains(node)))) ||
+            (selfBtn && (node === selfBtn || (isNode(node) && selfBtn.contains(node)))) ||
+            (blockClipHost && (node === blockClipHost || (isNode(node) && blockClipHost.contains(node)))) ||
+            (blockClipBtn && (node === blockClipBtn || (isNode(node) && blockClipBtn.contains(node)))) ||
+            (editor && (node === editor || (isNode(node) && editor.contains(node)))))
+      )
+
+    const matchesText = (txt) =>
+      Boolean(txt && ((fileName && txt.includes(fileName)) || (effectiveStem && txt.includes(effectiveStem))))
+
+    const baselinePreview = countSelectorNodes(observeRoot, PREVIEW_SEL, isIgnoredNode)
+    const baselineAttr = countSelectorNodes(observeRoot, attrSel, isIgnoredNode)
+    const baselineNameHits = countNameHits(observeRoot, matchesText, isIgnoredNode)
+    const nameExistedBefore = baselineNameHits > 0
+
+    // 基线芯片快照：防止框架重渲染旧预览卡片时被误判为本次新上传
+    const baselineChips = new WeakSet()
+    const snapshotChips = (sel) => {
+      if (!sel || !observeRoot?.querySelectorAll) return
+      try {
+        for (const el of observeRoot.querySelectorAll(sel)) {
+          if (!isIgnoredNode(el)) baselineChips.add(el)
+        }
+      } catch {}
+    }
+    snapshotChips(PREVIEW_SEL)
+    snapshotChips(attrSel)
+    snapshotChips(PROGRESS_SEL)
+
+    const hasNewChip = (el) => {
+      if (!isElement(el) || !el.querySelectorAll) return false
+      try {
+        for (const chip of el.querySelectorAll(PREVIEW_SEL)) {
+          if (!isIgnoredNode(chip) && !baselineChips.has(chip)) return true
+        }
+        if (attrSel) {
+          for (const chip of el.querySelectorAll(attrSel)) {
+            if (!isIgnoredNode(chip) && !baselineChips.has(chip)) return true
+          }
+        }
+      } catch {}
+      return false
+    }
+
+    const countIncreased = () => countSelectorNodes(observeRoot, PREVIEW_SEL, isIgnoredNode) > baselinePreview
+    const attrIncreased = () => countSelectorNodes(observeRoot, attrSel, isIgnoredNode) > baselineAttr
+    let lastNameCheckAt = 0
+    const nameIncreased = (force = false) => {
+      const now = performance.now()
+      if (!force && now - lastNameCheckAt < 120) return false
+      lastNameCheckAt = now
+      return countNameHits(observeRoot, matchesText, isIgnoredNode) > baselineNameHits
+    }
+
+    let settled = false
+    let obs = null
+    let timer = null
+    let resolveFn = null
+
+    const finish = (ok) => {
+      if (settled) return
+      settled = true
+      if (obs) {
+        obs.disconnect()
+        obs = null
+      }
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      if (resolveFn) resolveFn(ok)
+    }
+
+    const matchesNode = (node, allowText = true) => {
+      if (!node || isIgnoredNode(node)) return false
+      if (node.nodeType === 3) return !nameExistedBefore && matchesText(node.nodeValue)
+      if (node.nodeType !== 1) return false
+      if (baselineChips.has(node)) return false
+
+      const title = node.getAttribute?.('title') || ''
+      const label = node.getAttribute?.('aria-label') || ''
+      if (matchesText(title) || matchesText(label)) {
+        if (!nameExistedBefore || attrIncreased()) return true
+      }
+
+      if (attrSel) {
+        try {
+          if (node.matches?.(attrSel) && (!nameExistedBefore || attrIncreased())) return true
+        } catch {}
+      }
+
+      if (allowText) {
+        try {
+          if (node.matches?.(PREVIEW_SEL) && countIncreased()) return true
+          if (hasNewChip(node) && (countIncreased() || attrIncreased())) return true
+          if (node.matches?.(PROGRESS_SEL)) return true
+          for (const prog of node.querySelectorAll(PROGRESS_SEL)) {
+            if (!isIgnoredNode(prog) && !baselineChips.has(prog)) return true
+          }
+        } catch {}
+
+        if (!nameExistedBefore && node !== document.body && node.tagName !== 'MAIN') {
+          const txt = node.textContent || ''
+          if (txt.length <= 4000 && matchesText(txt)) return true
+        }
+      }
+      return false
+    }
+
+    const promise = new Promise((resolve) => {
+      resolveFn = resolve
+
+      obs = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          if (isIgnoredNode(m.target)) continue
+          if (m.type === 'characterData') {
+            if (!nameExistedBefore && matchesText(m.target.nodeValue)) return finish(true)
+          } else if (m.type === 'attributes') {
+            if (matchesNode(m.target, false)) return finish(true)
+          } else {
+            for (const node of m.addedNodes) {
+              if (matchesNode(node, true)) return finish(true)
+            }
+          }
+        }
+        if (countIncreased() || attrIncreased() || nameIncreased(false)) finish(true)
+      })
+
+      // 优先仅监听输入/上传局部容器，避免 AI Studio / Gemini 长对话历史 DOM 变更导致主线程过载
+      obs.observe(observeRoot, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['title', 'aria-label']
+      })
+
+      timer = setTimeout(() => {
+        finish(countIncreased() || attrIncreased() || nameIncreased(true))
+      }, timeoutMs)
+    })
+
+    return {
+      promise,
+      cancel: () => finish(false)
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Toast 提示（优先挂载于 ShadowRoot 内部，单实例防重叠、零宿主 DOM 污染）
+  // ------------------------------------------------------------------
+  let host = null
+  let hostShadow = null
+  let activeToast = null
+  let toastFadeTimer = null
+  let toastRemoveTimer = null
+
+  function notify(message, type = 'info', durationMs = 1800) {
+    const mountRoot = hostShadow || document.body || document.documentElement
+    if (!mountRoot) return
+
+    if (toastFadeTimer) clearTimeout(toastFadeTimer)
+    if (toastRemoveTimer) clearTimeout(toastRemoveTimer)
+    if (activeToast) {
+      activeToast.remove()
+      activeToast = null
+    }
+
+    const el = h('div', {
+      text: message,
+      style: {
+        position: 'fixed',
+        top: '24px',
+        left: '50%',
+        transform: 'translateX(-50%)',
+        maxWidth: '86vw',
+        backgroundColor: type === 'error' ? '#c5221f' : '#1e8e3e',
+        color: '#ffffff',
+        padding: '8px 16px',
+        borderRadius: '8px',
+        zIndex: '2147483647',
+        boxShadow: '0 4px 14px rgba(0, 0, 0, 0.28)',
+        fontSize: '13px',
+        fontWeight: '500',
+        fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+        pointerEvents: 'none',
+        transition: 'opacity 0.18s ease, transform 0.18s ease',
+        opacity: '1'
+      }
+    })
+
+    activeToast = el
+    mountRoot.appendChild(el)
+
+    toastFadeTimer = setTimeout(() => {
+      el.style.opacity = '0'
+      el.style.transform = 'translateX(-50%) translateY(-6px)'
+    }, durationMs)
+
+    toastRemoveTimer = setTimeout(() => {
+      el.remove()
+      if (activeToast === el) activeToast = null
+    }, durationMs + 250)
+  }
+
+  // ------------------------------------------------------------------
+  // 核心文件附加执行器（粘贴直发 / 拖拽直发 / 自动兜底）
+  // ------------------------------------------------------------------
+  function acquireLock() {
+    if (busy) {
+      notify(T.busy, 'error')
+      return false
+    }
+    busy = true
+    return true
+  }
+
+  function setBtnBusy(flag) {
+    if (!cachedBtn) return
+    cachedBtn.style.opacity = flag ? '0.5' : cachedBtn.dataset.floating === '1' ? '1' : '0.88'
+  }
+
+  function releaseDelayFor(mode) {
+    return mode === 'input' ? 800 : 250
+  }
+
+  async function attachTextAsFile(text, options = {}) {
+    const {
+      editorOverride = null,
+      customName = '',
+      onSuccess = null,
+      onFail = null,
+      silent = false,
+      lockHeld = false
+    } = options
+
+    if (!lockHeld && !acquireLock()) return false
+    busy = true
+    setBtnBusy(true)
+
+    try {
+      const editor = editorOverride || SITE.findEditor()
+      if (!editor) {
+        notify(T.noEditor, 'error')
+        return false
+      }
+
+      if (!text || !text.trim()) {
+        notify(T.empty, 'error')
+        return false
+      }
+
+      const { fileName, timeStem } = makeFileName(text, customName, config.ext)
+
+      if (document.activeElement !== editor) {
+        try {
+          editor.focus({ preventScroll: true })
+        } catch {}
+        await nextFrame()
+      }
+
+      const scope = SITE.findUploadScope(editor)
+
+      const runStrategy = async (name, timeout) => {
+        const waiter = waitForAttachment(scope, fileName, timeStem, timeout, editor)
+        let result = { ok: false, release: noop }
+        if (name === 'paste') {
+          result = dispatchPasteEvent(editor, text, fileName)
+        } else if (name === 'drop') {
+          result = dispatchDropEvent(SITE.findDropTarget(editor), text, fileName)
+        } else {
+          result = dispatchNativeFileInput(text, fileName, scope)
+        }
+        if (!result.ok) {
+          waiter.cancel()
+          return false
+        }
+        scheduleRelease(result.release, releaseDelayFor(name))
+        return await waiter.promise
+      }
+
+      // 模式 1：粘贴文件模式（默认，派发粘贴事件并瞬时校验附件挂载）
+      if (config.uploadMode === 'paste') {
+        if (await runStrategy('paste', SINGLE_MODE_VERIFY_MS)) {
+          if (!silent) notify(`⚡ ${T.attached}：${fileName}`)
+          if (typeof onSuccess === 'function') onSuccess(fileName)
+          return true
+        }
+        notify(T.failed, 'error', 2800)
+        if (typeof onFail === 'function') onFail()
+        return false
+      }
+
+      // 模式 2：模拟拖拽模式
+      if (config.uploadMode === 'drop') {
+        if (await runStrategy('drop', SINGLE_MODE_VERIFY_MS)) {
+          if (!silent) notify(`🖱️ ${T.attached}：${fileName}`)
+          if (typeof onSuccess === 'function') onSuccess(fileName)
+          return true
+        }
+        notify(T.failed, 'error', 2800)
+        if (typeof onFail === 'function') onFail()
+        return false
+      }
+
+      // 模式 3：自动检测兜底模式（依次尝试 paste -> drop -> input）
+      const order = [preferredStrategy, ...STRATEGIES.filter((k) => k !== preferredStrategy)]
+      for (let i = 0; i < order.length; i++) {
+        const name = order[i]
+        const timeout = i === 0 ? PRIMARY_TIMEOUT_MS : FALLBACK_TIMEOUT_MS
+        if (await runStrategy(name, timeout)) {
+          if (preferredStrategy !== name) {
+            preferredStrategy = name
+            config.lastStrategy = name
+            saveConfig()
+          }
+          if (!silent) notify(`${T.attached}：${fileName}`)
+          if (typeof onSuccess === 'function') onSuccess(fileName)
+          return true
+        }
+      }
+
+      notify(T.failed, 'error', 2800)
+      if (typeof onFail === 'function') onFail()
+      return false
+    } catch (err) {
+      console.error('[PasteAsFile] 附件投递异常:', err)
+      notify(T.failed, 'error', 2800)
+      if (typeof onFail === 'function') onFail()
+      return false
+    } finally {
+      busy = false
+      setBtnBusy(false)
+    }
+  }
+
+  async function triggerActivePasteAsFile(customName = '', onSuccess = null, onFail = null) {
+    if (!acquireLock()) return
+    const editor = SITE.findEditor()
+    if (!editor) {
+      busy = false
+      notify(T.noEditor, 'error')
+      return
+    }
+    setBtnBusy(true)
+
+    let text
+    try {
+      text = await readClipboardActive()
+    } catch (err) {
+      busy = false
+      setBtnBusy(false)
+      notify(T.denied, 'error', 3200)
+      console.error('[PasteAsFile] 剪贴板读取异常:', err)
+      return
+    }
+
+    await attachTextAsFile(text, { editorOverride: editor, customName, onSuccess, onFail, lockHeld: true })
+  }
+
+  // ------------------------------------------------------------------
+  // 右侧 Shadow DOM 悬浮面板（全纯 DOM + CSSOM 构建，彻底免疫 CSP）
+  // ------------------------------------------------------------------
+  let toggleBtn
+  let panel
+  let cachedBtn = null
+  let failedSlotParent = null
+  let failedSlotAt = 0
+  let failedSlotCount = 0
+
+  function parseBgLuma(el) {
+    if (!el) return null
+    try {
+      const bg = getComputedStyle(el).backgroundColor
+      const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/)
+      if (m) {
+        const alpha = m[4] !== undefined ? parseFloat(m[4]) : 1
+        if (alpha > 0.1) {
+          return 0.2126 * +m[1] + 0.7152 * +m[2] + 0.0722 * +m[3]
+        }
+      }
+    } catch {}
+    return null
+  }
+
+  function isPageDark() {
+    const root = document.documentElement
+    const body = document.body
+    for (const el of [body, root]) {
+      if (!el) continue
+      const cls = typeof el.className === 'string' ? el.className.toLowerCase().trim() : ''
+      if (cls) {
+        const tokens = cls.split(/\s+/)
+        if (tokens.includes('dark-theme') || tokens.includes('theme-dark') || tokens.includes('dark')) {
+          return true
+        }
+        if (tokens.includes('light-theme') || tokens.includes('theme-light')) {
+          return false
+        }
+      }
+      const dataTheme = (el.getAttribute('data-theme') || el.getAttribute('data-color-scheme') || '').toLowerCase()
+      if (dataTheme === 'dark') return true
+      if (dataTheme === 'light') return false
+    }
+    for (const el of [body, root]) {
+      if (!el) continue
+      try {
+        const cs = (getComputedStyle(el).colorScheme || '').trim().toLowerCase()
+        if (cs === 'dark') return true
+        if (cs === 'light') return false
+      } catch {}
+    }
+    for (const el of [body, root, document.querySelector('chat-app, ms-app, main')]) {
+      const luma = parseBgLuma(el)
+      if (luma !== null) return luma < 128
+    }
+    return Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches)
+  }
+
+  function buildSidePanel() {
+    host = h('div', {
+      id: HOST_ID,
+      style: {
+        position: 'fixed',
+        zIndex: '2147483646',
+        top: '0',
+        left: '0',
+        width: '0',
+        height: '0'
+      }
+    })
+
+    const shadow = host.attachShadow({ mode: 'open' })
+    hostShadow = shadow
+
+    const cssText = [
+      '* { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }',
+      'button { transition: opacity 0.15s ease, background-color 0.15s ease; }',
+      'button:hover { opacity: 0.9; }'
+    ].join('\n')
+    let styleInjected = false
+    try {
+      if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
+        const sheet = new CSSStyleSheet()
+        sheet.replaceSync(cssText)
+        shadow.adoptedStyleSheets = [sheet]
+        styleInjected = true
+      }
+    } catch {}
+    if (!styleInjected) {
+      try {
+        const styleEl = document.createElement('style')
+        styleEl.textContent = cssText
+        shadow.appendChild(styleEl)
+      } catch {}
+    }
+
+    toggleBtn = h('button', {
+      type: 'button',
+      text: 'TXT 助手',
+      title: '点击打开面板 (Alt+T) / 上下拖动调整位置',
+      style: {
+        position: 'fixed',
+        right: '0',
+        top: clampTopCss(config.btnTop),
+        writingMode: 'vertical-rl',
+        padding: '12px 7px',
+        backgroundColor: '#1e8e3e',
+        color: '#ffffff',
+        border: '1px solid rgba(255,255,255,0.22)',
+        borderRight: 'none',
+        borderRadius: '8px 0 0 8px',
+        cursor: 'pointer',
+        fontSize: '13px',
+        fontWeight: '600',
+        letterSpacing: '2px',
+        boxShadow: '-2px 4px 12px rgba(0, 0, 0, 0.22)',
+        userSelect: 'none',
+        margin: '0',
+        lineHeight: '1.2',
+        touchAction: 'none'
+      }
+    })
+
+    const titleText = h(
+      'span',
+      {
+        style: { fontSize: '14px', fontWeight: '600', display: 'inline-flex', alignItems: 'center', gap: '6px' }
+      },
+      [
+        'Gemini / AI Studio 转文件助手',
+        h('small', { text: 'v8.3.3', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+      ]
+    )
+
+    const closeBtn = h('button', {
+      type: 'button',
+      text: '×',
+      title: '关闭 (Esc)',
+      style: {
+        background: 'transparent',
+        border: 'none',
+        fontSize: '20px',
+        lineHeight: '1',
+        cursor: 'pointer',
+        padding: '2px 6px',
+        borderRadius: '4px',
+        color: 'inherit'
+      }
+    })
+
+    const headerRow = h(
+      'div',
+      {
+        style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }
+      },
+      [titleText, closeBtn]
+    )
+
+    const fileNameInput = h('input', {
+      type: 'text',
+      placeholder: '留空则提取首行智能命名...',
+      style: {
+        flex: '1',
+        minWidth: '0',
+        padding: '6px 10px',
+        fontSize: '12px',
+        borderRadius: '6px',
+        outline: 'none',
+        border: '1px solid #d4d4d8'
+      }
+    })
+
+    const extSelect = h(
+      'select',
+      {
+        title: '选择文件扩展名',
+        style: {
+          padding: '6px 8px',
+          fontSize: '12px',
+          borderRadius: '6px',
+          outline: 'none',
+          border: '1px solid #d4d4d8',
+          cursor: 'pointer'
+        }
+      },
+      EXTS.map((ext) => h('option', { value: ext, text: ext }))
+    )
+    extSelect.value = config.ext
+
+    const nameRow = h(
+      'div',
+      {
+        style: { display: 'flex', gap: '6px', marginBottom: '8px' }
+      },
+      [fileNameInput, extSelect]
+    )
+
+    const textArea = h('textarea', {
+      placeholder: '在此粘贴长文本 (Ctrl+Enter 立即转文件放入输入框)...',
+      style: {
+        width: '100%',
+        height: '155px',
+        padding: '10px',
+        fontSize: '13px',
+        lineHeight: '1.5',
+        borderRadius: '8px',
+        resize: 'vertical',
+        outline: 'none',
+        border: '1px solid #d4d4d8',
+        boxSizing: 'border-box'
+      }
+    })
+
+    const metaCount = h('span', { text: '0 字 · 0 行 · 0 B' })
+    const clearBtn = h('button', {
+      type: 'button',
+      text: '清空内容',
+      style: {
+        background: 'transparent',
+        border: 'none',
+        cursor: 'pointer',
+        fontSize: '12px',
+        textDecoration: 'underline',
+        padding: '0',
+        color: 'inherit'
+      }
+    })
+
+    const metaBar = h(
+      'div',
+      {
+        style: {
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          margin: '6px 0 10px',
+          fontSize: '12px'
+        }
+      },
+      [metaCount, clearBtn]
+    )
+
+    const modeMeta = [
+      { id: 'paste', label: '⚡ 粘贴(无闪烁)', tip: '直接向输入框派发粘贴文件事件，无遮罩闪烁' },
+      { id: 'drop', label: '🖱️ 拖拽', tip: '向 Dropzone 派发拖拽事件' },
+      { id: 'auto', label: '🔄 自动兜底', tip: '自动检测挂载状态并依次尝试 粘贴->拖拽->Input' }
+    ]
+
+    const segContainer = h('div', {
+      style: {
+        display: 'flex',
+        padding: '2px',
+        borderRadius: '6px',
+        gap: '2px'
+      }
+    })
+
+    const modeBtns = modeMeta.map((m) => {
+      const b = h('button', {
+        type: 'button',
+        text: m.label,
+        title: m.tip,
+        dataset: { mode: m.id },
+        style: {
+          border: 'none',
+          fontSize: '11px',
+          padding: '4px 7px',
+          borderRadius: '4px',
+          cursor: 'pointer',
+          fontWeight: '500'
+        }
+      })
+      segContainer.appendChild(b)
+      return b
+    })
+
+    const modeRow = h(
+      'div',
+      {
+        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' }
+      },
+      [h('span', { text: '文件投递模式' }), segContainer]
+    )
+
+    const autoCheckbox = h('input', { type: 'checkbox', checked: config.autoIntercept })
+    const autoLabel = h(
+      'label',
+      {
+        style: { display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', userSelect: 'none' }
+      },
+      [autoCheckbox, h('span', { text: '网页原生粘贴超长自动转附件' })]
+    )
+
+    const thresholdInput = h('input', {
+      type: 'number',
+      min: String(MIN_AUTO_THRESHOLD),
+      max: String(MAX_AUTO_THRESHOLD),
+      step: '500',
+      value: String(config.threshold),
+      style: {
+        width: '58px',
+        padding: '2px 6px',
+        fontSize: '12px',
+        borderRadius: '4px',
+        textAlign: 'center',
+        border: '1px solid #d4d4d8'
+      }
+    })
+
+    const thresholdWrap = h(
+      'span',
+      {
+        style: { display: 'inline-flex', alignItems: 'center', gap: '4px' }
+      },
+      ['≥', thresholdInput, '字']
+    )
+
+    const autoRow = h(
+      'div',
+      {
+        title: '开启后，直接在网页对话输入框 Ctrl+V 粘贴超过指定字数时，将自动拦截并转为文件附件',
+        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' }
+      },
+      [autoLabel, thresholdWrap]
+    )
+
+    const settingBox = h(
+      'div',
+      {
+        style: {
+          borderRadius: '8px',
+          padding: '8px 10px',
+          marginBottom: '12px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '8px',
+          fontSize: '12px'
+        }
+      },
+      [modeRow, autoRow]
+    )
+
+    const clipBtn = h('button', {
+      type: 'button',
+      text: '读取剪贴板直传',
+      title: '跳过渲染，直接读取剪贴板极速生成文件 (同 Ctrl+Shift+V)',
+      style: {
+        flex: '1',
+        padding: '8px 10px',
+        fontSize: '12px',
+        fontWeight: '500',
+        borderRadius: '6px',
+        cursor: 'pointer',
+        border: '1px solid #d4d4d8'
+      }
+    })
+
+    const dropBtn = h('button', {
+      type: 'button',
+      text: '转为文件粘贴入框',
+      title: '快捷键: Ctrl + Enter',
+      style: {
+        flex: '1.4',
+        padding: '8px 12px',
+        fontSize: '13px',
+        fontWeight: '600',
+        color: '#ffffff',
+        backgroundColor: '#1e8e3e',
+        border: 'none',
+        borderRadius: '6px',
+        cursor: 'pointer'
+      }
+    })
+
+    const btnGroup = h('div', { style: { display: 'flex', gap: '8px' } }, [clipBtn, dropBtn])
+    const statusDiv = h('div', {
+      style: { marginTop: '8px', fontSize: '12px', minHeight: '16px', textAlign: 'center' }
+    })
+
+    panel = h(
+      'div',
+      {
+        style: {
+          display: 'none',
+          position: 'fixed',
+          right: '16px',
+          top: '50%',
+          transform: 'translateY(-50%)',
+          width: '390px',
+          maxWidth: 'calc(100vw - 32px)',
+          maxHeight: '92vh',
+          overflowY: 'auto',
+          borderRadius: '12px',
+          boxShadow: '0 12px 36px rgba(0, 0, 0, 0.3)',
+          padding: '16px',
+          boxSizing: 'border-box',
+          fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+        }
+      },
+      [headerRow, nameRow, textArea, metaBar, settingBox, btnGroup, statusDiv]
+    )
+
+    shadow.appendChild(toggleBtn)
+    shadow.appendChild(panel)
+
+    let lastAppliedDark = null
+    function applyTheme() {
+      const dark = isPageDark()
+      lastAppliedDark = dark
+      const bgPanel = dark ? '#1e1f22' : '#ffffff'
+      const bgSubtle = dark ? '#2b2d31' : '#f4f4f5'
+      const bgInput = dark ? '#2b2d31' : '#fafafa'
+      const textMain = dark ? '#f4f4f5' : '#18181b'
+      const textMuted = dark ? '#a1a1aa' : '#71717a'
+      const borderCol = dark ? '#3f3f46' : '#e4e4e7'
+      const borderIn = dark ? '#52525b' : '#d4d4d8'
+      const segBg = dark ? '#141517' : '#e4e4e7'
+      const segActive = dark ? '#3f3f46' : '#ffffff'
+
+      panel.style.backgroundColor = bgPanel
+      panel.style.color = textMain
+      panel.style.border = `1px solid ${borderCol}`
+      panel.style.colorScheme = dark ? 'dark' : 'light'
+
+      closeBtn.style.color = textMuted
+      metaBar.style.color = textMuted
+
+      ;[fileNameInput, extSelect, thresholdInput].forEach((el) => {
+        el.style.backgroundColor = bgInput
+        el.style.color = textMain
+        el.style.border = `1px solid ${borderIn}`
+        el.style.colorScheme = dark ? 'dark' : 'light'
+      })
+
+      textArea.style.backgroundColor = bgPanel
+      textArea.style.color = textMain
+      textArea.style.border = `1px solid ${borderIn}`
+      textArea.style.colorScheme = dark ? 'dark' : 'light'
+
+      settingBox.style.backgroundColor = bgSubtle
+      segContainer.style.backgroundColor = segBg
+
+      clipBtn.style.backgroundColor = bgSubtle
+      clipBtn.style.color = textMain
+      clipBtn.style.border = `1px solid ${borderIn}`
+
+      modeBtns.forEach((btn) => {
+        const active = btn.dataset.mode === config.uploadMode
+        btn.style.backgroundColor = active ? segActive : 'transparent'
+        btn.style.color = active ? textMain : textMuted
+        btn.style.boxShadow = active ? '0 1px 3px rgba(0,0,0,0.16)' : 'none'
+      })
+    }
+
+    function updateModeUI() {
+      dropBtn.textContent = config.uploadMode === 'drop' ? '转为文件拖入框内' : '转为文件粘贴入框'
+      applyTheme()
+    }
+
+    function setStatus(msg, isError = false) {
+      statusDiv.style.color = isError ? '#ef4444' : '#1e8e3e'
+      statusDiv.textContent = msg
+    }
+
+    let metaDebounceTimer = null
+    function computeMetaNow() {
+      const val = textArea.value
+      if (!val) {
+        metaCount.textContent = '0 字 · 0 行 · 0 B'
+        return
+      }
+      const lines = countLinesFast(val)
+      metaCount.textContent = `${val.length.toLocaleString()} 字 · ${lines} 行 · ${formatBytes(val)}`
+    }
+
+    function updateMeta() {
+      const len = textArea.value.length
+      if (len > 10000) {
+        if (metaDebounceTimer) clearTimeout(metaDebounceTimer)
+        metaDebounceTimer = setTimeout(computeMetaNow, 100)
+      } else {
+        computeMetaNow()
+      }
+    }
+
+    let autoCloseTimer = null
+    const clearAutoClose = () => {
+      if (autoCloseTimer) {
+        clearTimeout(autoCloseTimer)
+        autoCloseTimer = null
+      }
+    }
+
+    function openPanel() {
+      clearAutoClose()
+      applyTheme()
+      setStatus('')
+      panel.style.display = 'block'
+      toggleBtn.style.display = 'none'
+      textArea.focus()
+    }
+
+    function closePanel() {
+      clearAutoClose()
+      panel.style.display = 'none'
+      toggleBtn.style.display = 'block'
+    }
+
+    updateModeUI()
+    const mountParent = document.body || document.documentElement
+    if (mountParent) mountParent.appendChild(host)
+    ;['paste', 'keydown', 'keyup', 'input'].forEach((evtName) => {
+      panel.addEventListener(evtName, (e) => e.stopPropagation(), false)
+    })
+
+    modeBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        config.uploadMode = btn.dataset.mode
+        if (config.uploadMode !== 'auto') {
+          preferredStrategy = config.uploadMode
+          config.lastStrategy = config.uploadMode
+        }
+        updateModeUI()
+        saveConfig()
+      })
+    })
+
+    // PointerEvent + setPointerCapture：支持触摸、失焦清理与键盘可达性
+    let suppressClickUntil = 0
+    toggleBtn.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return
+      e.preventDefault()
+      const startY = e.clientY
+      const startTop = toggleBtn.getBoundingClientRect().top
+      let moved = false
+      let lastDraggedPx = ''
+      let finished = false
+      try {
+        toggleBtn.setPointerCapture(e.pointerId)
+      } catch {}
+
+      const onMove = (moveEvt) => {
+        const deltaY = moveEvt.clientY - startY
+        if (Math.abs(deltaY) > 4) moved = true
+        if (!moved) return
+        const maxTop = Math.max(48, window.innerHeight - 100)
+        const newTop = Math.min(Math.max(40, startTop + deltaY), maxTop)
+        lastDraggedPx = `${Math.round(newTop)}px`
+        toggleBtn.style.top = clampTopCss(lastDraggedPx)
+      }
+
+      const detach = () => {
+        toggleBtn.removeEventListener('pointermove', onMove)
+        toggleBtn.removeEventListener('pointerup', onUp)
+        toggleBtn.removeEventListener('pointercancel', onCancel)
+        window.removeEventListener('blur', onCancel)
+      }
+
+      const onUp = () => {
+        if (finished) return
+        finished = true
+        detach()
+        if (moved && lastDraggedPx) {
+          config.btnTop = lastDraggedPx
+          saveConfig()
+        } else {
+          suppressClickUntil = Date.now() + 400
+          openPanel()
+        }
+      }
+
+      const onCancel = () => {
+        if (finished) return
+        finished = true
+        detach()
+        if (moved && lastDraggedPx) {
+          config.btnTop = lastDraggedPx
+          saveConfig()
+        }
+      }
+
+      toggleBtn.addEventListener('pointermove', onMove)
+      toggleBtn.addEventListener('pointerup', onUp)
+      toggleBtn.addEventListener('pointercancel', onCancel)
+      window.addEventListener('blur', onCancel)
+    })
+
+    toggleBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      if (Date.now() < suppressClickUntil) return
+      openPanel()
+    })
+
+    closeBtn.addEventListener('click', closePanel)
+
+    extSelect.addEventListener('change', () => {
+      config.ext = extSelect.value
+      saveConfig()
+    })
+    autoCheckbox.addEventListener('change', () => {
+      config.autoIntercept = autoCheckbox.checked
+      saveConfig()
+    })
+    thresholdInput.addEventListener('change', () => {
+      const val = parseInt(thresholdInput.value, 10)
+      config.threshold = Number.isFinite(val)
+        ? Math.min(MAX_AUTO_THRESHOLD, Math.max(MIN_AUTO_THRESHOLD, val))
+        : defaultConfig.threshold
+      thresholdInput.value = String(config.threshold)
+      saveConfig()
+    })
+
+    textArea.addEventListener('input', updateMeta)
+
+    clearBtn.addEventListener('click', () => {
+      textArea.value = ''
+      fileNameInput.value = ''
+      computeMetaNow()
+      setStatus('')
+      textArea.focus()
+    })
+
+    async function handleManualSubmit() {
+      const content = textArea.value
+      if (!content.trim()) {
+        setStatus('请先在上方粘贴文本内容', true)
+        return
+      }
+      await attachTextAsFile(content, {
+        customName: fileNameInput.value,
+        onSuccess: (finalName) => {
+          setStatus(`已成功放入：${finalName}`)
+          textArea.value = ''
+          fileNameInput.value = ''
+          computeMetaNow()
+          clearAutoClose()
+          autoCloseTimer = setTimeout(closePanel, 550)
+        },
+        onFail: () => {
+          setStatus('未检测到附件挂载，内容已保留，请重试或切换投递模式', true)
+        }
+      })
+    }
+
+    dropBtn.addEventListener('click', handleManualSubmit)
+
+    clipBtn.addEventListener('click', () => {
+      triggerActivePasteAsFile(
+        fileNameInput.value,
+        (finalName) => {
+          setStatus(`已从剪贴板直传：${finalName}`)
+          fileNameInput.value = ''
+          clearAutoClose()
+          autoCloseTimer = setTimeout(closePanel, 550)
+        },
+        () => {
+          setStatus('未检测到附件挂载，请切换投递模式后重试', true)
+        }
+      )
+    })
+
+    panel.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault()
+        handleManualSubmit()
+      }
+    })
+
+    // 面板打开期间同步页面主题变化（不监听高频 style 属性，零性能损耗）
+    let themeObserver = null
+    let themeObserverActive = false
+    const refreshTheme = () => {
+      if (panel.style.display === 'none') return
+      if (lastAppliedDark !== null && isPageDark() === lastAppliedDark) return
+      applyTheme()
+    }
+
+    function startThemeWatch() {
+      if (themeObserverActive) return
+      if (!themeObserver) themeObserver = new MutationObserver(refreshTheme)
+      themeObserverActive = true
+      try {
+        themeObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['class', 'data-theme', 'data-color-scheme']
+        })
+        if (document.body) {
+          themeObserver.observe(document.body, {
+            attributes: true,
+            attributeFilter: ['class', 'data-theme', 'data-color-scheme']
+          })
+        }
+      } catch {}
+    }
+
+    function stopThemeWatch() {
+      if (!themeObserverActive) return
+      themeObserverActive = false
+      if (themeObserver) themeObserver.disconnect()
+    }
+
+    try {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)')
+      if (mq.addEventListener) mq.addEventListener('change', refreshTheme)
+      else if (mq.addListener) mq.addListener(refreshTheme)
+    } catch {}
+
+    startThemeWatch()
+
+    return {
+      openPanel,
+      closePanel,
+      isPanelOpen: () => panel.style.display !== 'none',
+      startThemeWatch,
+      stopThemeWatch
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 工具栏内嵌按钮挂载 + 浮动按钮兜底（📄 粘贴为文件）
+  // ------------------------------------------------------------------
+  function styleInline(btn) {
+    Object.assign(btn.style, {
+      display: 'inline-flex',
+      alignItems: 'center',
+      alignSelf: 'center',
+      gap: '4px',
+      height: '28px',
+      padding: '0 10px',
+      margin: '0 4px',
+      backgroundColor: 'rgba(128, 128, 128, 0.12)',
+      color: 'inherit',
+      border: '1px solid rgba(128, 128, 128, 0.28)',
+      borderRadius: '999px',
+      font: 'inherit',
+      fontSize: '12px',
+      fontWeight: '500',
+      cursor: 'pointer',
+      whiteSpace: 'nowrap',
+      lineHeight: '1',
+      flex: '0 0 auto',
+      transition: 'background-color 0.12s ease, opacity 0.12s ease, border-color 0.12s ease',
+      userSelect: 'none',
+      opacity: busy ? '0.5' : '0.88'
+    })
+
+    btn.onmouseenter = () => {
+      if (busy) return
+      btn.style.opacity = '1'
+      btn.style.backgroundColor = 'rgba(128, 128, 128, 0.22)'
+      btn.style.borderColor = 'rgba(128, 128, 128, 0.45)'
+    }
+    btn.onmouseleave = () => {
+      if (busy) return
+      btn.style.opacity = '0.88'
+      btn.style.backgroundColor = 'rgba(128, 128, 128, 0.12)'
+      btn.style.borderColor = 'rgba(128, 128, 128, 0.28)'
+    }
+  }
+
+  function styleFloating(btn) {
+    btn.onmouseenter = null
+    btn.onmouseleave = null
+    Object.assign(btn.style, {
+      position: 'fixed',
+      right: '24px',
+      bottom: '88px',
+      zIndex: '2147483645',
+      height: '34px',
+      padding: '0 14px',
+      backgroundColor: '#1e8e3e',
+      color: '#ffffff',
+      border: 'none',
+      borderRadius: '999px',
+      fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+      fontSize: '13px',
+      fontWeight: '600',
+      cursor: 'pointer',
+      boxShadow: '0 4px 14px rgba(0, 0, 0, 0.25)',
+      userSelect: 'none',
+      opacity: busy ? '0.5' : '1'
+    })
+  }
+
+  function createButton() {
+    const btn = h('button', {
+      id: BUTTON_ID,
+      type: 'button',
+      text: T.label,
+      title: T.tooltip
+    })
+    btn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      triggerActivePasteAsFile()
+    })
+    return btn
+  }
+
+  function usableSlot(editor) {
+    const slot = SITE.findSlot(editor)
+    if (!slot || !isVisibleOnce(slot.parent)) return null
+    if (failedSlotParent && failedSlotParent === slot.parent && failedSlotParent.isConnected) {
+      const cooldown = Math.min(
+        FAILED_SLOT_MAX_COOLDOWN_MS,
+        FAILED_SLOT_BASE_COOLDOWN_MS * 2 ** Math.min(Math.max(0, failedSlotCount - 1), 5)
+      )
+      if (Date.now() - failedSlotAt < cooldown) {
+        return null
+      }
+    } else if (failedSlotParent && failedSlotParent !== slot.parent) {
+      failedSlotParent = null
+      failedSlotAt = 0
+      failedSlotCount = 0
+    }
+    return slot
+  }
+
+  function ensureButton(verifyVisibility = false) {
+    const mountParent = document.body || document.documentElement
+    if (host && mountParent && !host.isConnected) {
+      mountParent.appendChild(host)
+    }
+
+    if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1') {
+      if (!verifyVisibility || isVisibleOnce(cachedBtn)) {
+        return 'inline'
+      }
+      cachedBtn.remove()
+      cachedBtn = null
+    }
+
+    const editor = SITE.findEditor()
+    if (!editor) {
+      if (cachedBtn && cachedBtn.dataset.floating === '1') {
+        cachedBtn.remove()
+        cachedBtn = null
+      }
+      return 'none'
+    }
+
+    const existing = cachedBtn?.isConnected ? cachedBtn : document.getElementById(BUTTON_ID)
+    let slot = null
+
+    if (existing) {
+      if (existing.dataset.floating === '1') {
+        slot = usableSlot(editor)
+        if (!slot) {
+          cachedBtn = existing
+          return 'floating'
+        }
+        // 先用探针试探内嵌，成功后再移除浮动按钮，避免失败时删建 document.body 节点引发抖动与互相唤醒
+        const probe = createButton()
+        const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
+        styleInline(probe)
+        try {
+          slot.parent.insertBefore(probe, before)
+        } catch {
+          try {
+            probe.remove()
+          } catch {}
+        }
+        if (probe.isConnected && isVisibleOnce(probe)) {
+          existing.remove()
+          failedSlotParent = null
+          failedSlotAt = 0
+          failedSlotCount = 0
+          cachedBtn = probe
+          return 'inline'
+        }
+        try {
+          probe.remove()
+        } catch {}
+        failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
+        failedSlotParent = slot.parent
+        failedSlotAt = Date.now()
+        cachedBtn = existing
+        return 'floating'
+      } else if (isVisibleOnce(existing)) {
+        cachedBtn = existing
+        return 'inline'
+      }
+      existing.remove()
+    }
+
+    if (!slot) slot = usableSlot(editor)
+    const btn = createButton()
+
+    if (slot) {
+      const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
+      styleInline(btn)
+      try {
+        slot.parent.insertBefore(btn, before)
+      } catch {
+        try {
+          btn.remove()
+        } catch {}
+      }
+      if (btn.isConnected && isVisibleOnce(btn)) {
+        failedSlotParent = null
+        failedSlotAt = 0
+        failedSlotCount = 0
+        cachedBtn = btn
+        return 'inline'
+      }
+      try {
+        btn.remove()
+      } catch {}
+      failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
+      failedSlotParent = slot.parent
+      failedSlotAt = Date.now()
+    }
+
+    styleFloating(btn)
+    btn.dataset.floating = '1'
+    if (mountParent) {
+      mountParent.appendChild(btn)
+      cachedBtn = btn
+    }
+    return 'floating'
+  }
+
+  // ------------------------------------------------------------------
+  // BlockClip 格式精准识别（与 BlockClip 侧保持同源围栏感知判定，避免双脚本互抢）
+  // ------------------------------------------------------------------
+  const BC_HEADER_RE = /^File:\s*(.+?)(?:\s*\((lines?\s*[\d\s,-]+)\))?\s*$/i
+  const BC_FENCE_START_RE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/
+
+  function matchFenceStart(line) {
+    if (!line) return null
+    const m = line.match(BC_FENCE_START_RE)
+    if (!m) return null
+    const fenceStr = m[1]
+    const infoStr = (m[2] || '').trim()
+    if (fenceStr[0] === '`' && infoStr.includes('`')) return null
+    return { fenceChar: fenceStr[0], fenceLen: fenceStr.length }
+  }
+
+  function looksLikeBlockClipText(text) {
+    if (!text || text.length < 32) return false
+    const sample = text.length > 65536 ? text.slice(0, 65536) : text
+    const clean = (sample.charCodeAt(0) === 0xfeff ? sample.slice(1) : sample).replace(/\r\n?/g, '\n')
+    if (!/file:/i.test(clean)) return false
+    if (!/^ {0,3}(`{3,}|~{3,})/m.test(clean)) return false
+
+    const lines = clean.split('\n')
+    let headerCount = 0
+    let fencedHeaderCount = 0
+    let hasPendingHeader = false
+    let inFence = false
+    let fenceEndRe = null
+    let firstNonEmptyLine = null
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      if (firstNonEmptyLine === null && line.trim() !== '') firstNonEmptyLine = line
+
+      if (inFence) {
+        if (fenceEndRe?.test(line)) {
+          inFence = false
+          fenceEndRe = null
+        }
+        continue
+      }
+
+      if (BC_HEADER_RE.test(line)) {
+        headerCount++
+        hasPendingHeader = true
+        continue
+      }
+
+      const fence = matchFenceStart(line)
+      if (fence) {
+        if (hasPendingHeader) {
+          fencedHeaderCount++
+          hasPendingHeader = false
+        }
+        inFence = true
+        fenceEndRe = new RegExp(`^ {0,3}${fence.fenceChar}{${fence.fenceLen},}\\s*$`)
+        continue
+      }
+
+      if (hasPendingHeader && line.trim() === '---') {
+        let upcoming = null
+        for (let j = i + 1; j < lines.length; j++) {
+          if (lines[j].trim() !== '') {
+            upcoming = lines[j]
+            break
+          }
+        }
+        if (!matchFenceStart(upcoming)) hasPendingHeader = false
+      }
+    }
+
+    if (headerCount >= 2 && fencedHeaderCount >= 1) return true
+    if (
+      headerCount === 1 &&
+      fencedHeaderCount === 1 &&
+      text.length >= 4096 &&
+      firstNonEmptyLine &&
+      BC_HEADER_RE.test(firstNonEmptyLine)
+    ) {
+      return true
+    }
+    return false
+  }
+
+  // ------------------------------------------------------------------
+  // 统一启动入口（容错隔离，保证任一模块异常不牵连核心功能）
+  // ------------------------------------------------------------------
+  let panelApi = null
+
+  function boot() {
+    try {
+      panelApi = buildSidePanel()
+    } catch (err) {
+      console.error('[PasteAsFile] 侧边悬浮面板构建失败:', err)
+    }
+
+    try {
+      let checkQueued = false
+      let domCheckTimer = null
+      let domCheckRafId = 0
+      let lastCheckTime = 0
+      let observerActive = false
+      let observerSleepTimer = null
+      let sweepTimer = null
+      let sweepTick = 0
+      let lastHref = location.href
+
+      function stopObserver() {
+        if (observerSleepTimer) {
+          clearTimeout(observerSleepTimer)
+          observerSleepTimer = null
+        }
+        if (observerActive) {
+          observer.disconnect()
+          observerActive = false
+        }
+        if (domCheckTimer) {
+          clearTimeout(domCheckTimer)
+          domCheckTimer = null
+        }
+        if (domCheckRafId) {
+          cancelAnimationFrame(domCheckRafId)
+          domCheckRafId = 0
+        }
+        checkQueued = false
+      }
+
+      function startWatchWindow(durationMs = OBSERVER_WINDOW_MS) {
+        if (document.visibilityState !== 'visible' || !document.body) return
+        if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1' && (!host || host.isConnected)) {
+          stopObserver()
+          return
+        }
+        if (!observerActive) {
+          observer.observe(document.body, { childList: true, subtree: true })
+          observerActive = true
+        }
+        if (observerSleepTimer) clearTimeout(observerSleepTimer)
+        observerSleepTimer = setTimeout(stopObserver, durationMs)
+      }
+
+      function runMountCheck(verifyVisibility = false) {
+        const state = ensureButton(verifyVisibility)
+        if (state === 'inline') {
+          stopObserver()
+        }
+        return state
+      }
+
+      // 仅在需要挂载/切换路由时短窗监听 DOM，挂载成功或超时即刻断开，避免长对话与流式输出时常驻全树监听拖慢页面
+      const observer = new MutationObserver(() => {
+        if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1' && (!host || host.isConnected)) {
+          stopObserver()
+          return
+        }
+        if (checkQueued) return
+        checkQueued = true
+
+        const elapsed = performance.now() - lastCheckTime
+        const delay = elapsed >= OBSERVER_THROTTLE_MS ? 0 : OBSERVER_THROTTLE_MS - elapsed
+
+        domCheckTimer = setTimeout(() => {
+          domCheckTimer = null
+          domCheckRafId = requestAnimationFrame(() => {
+            domCheckRafId = 0
+            checkQueued = false
+            lastCheckTime = performance.now()
+            const state = runMountCheck(false)
+            if (state === 'inline' || (state === 'floating' && failedSlotCount > 0)) {
+              stopObserver()
+            }
+          })
+        }, delay)
+      })
+
+      function onRouteOrWake(windowMs = OBSERVER_WINDOW_MS) {
+        if (location.href !== lastHref) {
+          failedSlotParent = null
+          failedSlotAt = 0
+          failedSlotCount = 0
+          lastHref = location.href
+        }
+        const state = runMountCheck(true)
+        if (state !== 'inline') {
+          startWatchWindow(windowMs)
+        }
+      }
+
+      function startSweep() {
+        if (sweepTimer) return
+        sweepTimer = setInterval(() => {
+          if (document.visibilityState !== 'visible') return
+          sweepTick += 1
+
+          if (location.href !== lastHref) {
+            onRouteOrWake(OBSERVER_WINDOW_MS)
+            return
+          }
+
+          if (host && !host.isConnected) {
+            runMountCheck(false)
+          }
+
+          // 内嵌稳态下优先只查零回流的 isConnected，降低强制重排频率
+          if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1') {
+            if (sweepTick % VISIBILITY_CHECK_EVERY === 0) {
+              const state = runMountCheck(true)
+              if (state !== 'inline') startWatchWindow(OBSERVER_WINDOW_MS)
+            }
+            return
+          }
+
+          runMountCheck(false)
+        }, SWEEP_MS)
+      }
+
+      function stopSweep() {
+        if (sweepTimer) {
+          clearInterval(sweepTimer)
+          sweepTimer = null
+        }
+      }
+
+      try {
+        const nav = rawWin?.navigation || window.navigation
+        if (nav && typeof nav.addEventListener === 'function') {
+          nav.addEventListener('navigatesuccess', () => onRouteOrWake(OBSERVER_WINDOW_MS))
+        }
+      } catch {}
+
+      for (const evtName of ['pagehide', 'beforeunload']) {
+        window.addEventListener(
+          evtName,
+          () => {
+            clearAllResiduals()
+            stopObserver()
+            stopSweep()
+            if (panelApi) panelApi.stopThemeWatch()
+          },
+          true
+        )
+      }
+
+      for (const evtName of ['pageshow', 'popstate', 'hashchange']) {
+        window.addEventListener(
+          evtName,
+          () => {
+            if (!busy) clearAllResiduals()
+            if (panelApi) panelApi.startThemeWatch()
+            startSweep()
+            onRouteOrWake(OBSERVER_WINDOW_MS)
+          },
+          true
+        )
+      }
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          if (!busy) clearAllResiduals()
+          if (panelApi) panelApi.startThemeWatch()
+          startSweep()
+          onRouteOrWake(OBSERVER_WINDOW_MS)
+        } else {
+          stopObserver()
+          stopSweep()
+          if (panelApi) panelApi.stopThemeWatch()
+        }
+      })
+
+      startSweep()
+      onRouteOrWake(8000)
+    } catch (err) {
+      console.error('[PasteAsFile] 按钮挂载器初始化失败:', err)
+    }
+
+    // ----------------------------------------------------------------
+    // 快捷键与原生 Paste 拦截通道
+    // ----------------------------------------------------------------
+    let nativePasteArmedUntil = 0
+    let swallowUntil = 0
+    let nativePasteFallbackTimer = null
+
+    function disarmNativePaste() {
+      nativePasteArmedUntil = 0
+      if (nativePasteFallbackTimer) {
+        clearTimeout(nativePasteFallbackTimer)
+        nativePasteFallbackTimer = null
+      }
+    }
+
+    function isEventFromHost(e) {
+      if (!host) return false
+      if (e.target === host || e.target === unwrap(host)) return true
+      try {
+        if (e.composedPath) {
+          const path = e.composedPath()
+          if (path.includes(host) || path.includes(unwrap(host))) return true
+        }
+      } catch {}
+      return isNode(e.target) && host.contains(e.target)
+    }
+
+    function isBlockClipInstalled() {
+      return Boolean(document.getElementById(BLOCKCLIP_HOST_ID))
+    }
+
+    function isEditableElement(el) {
+      if (!isElement(el)) return false
+      const tag = el.tagName
+      if (tag === 'TEXTAREA') return !el.disabled && !el.readOnly
+      if (tag === 'INPUT') {
+        const type = (el.type || 'text').toLowerCase()
+        return (
+          !el.disabled && !el.readOnly && ['text', 'search', 'url', 'tel', 'email', 'password', 'number'].includes(type)
+        )
+      }
+      return Boolean(el.isContentEditable)
+    }
+
+    function clipboardHasFile(cd) {
+      if (!cd) return false
+      try {
+        if (cd.files && cd.files.length > 0) return true
+        if (cd.items) {
+          for (const it of Array.from(cd.items)) {
+            if (it && it.kind === 'file') return true
+          }
+        }
+      } catch {}
+      return false
+    }
+
+    window.addEventListener('blur', disarmNativePaste, true)
+
+    window.addEventListener(
+      'paste',
+      (e) => {
+        if (isDispatchingSynthetic) return
+        if (isEventFromHost(e)) return
+
+        // 情况 0：已程序化处理，吞并迟到的原生 paste 避免重复粘进输入框
+        if (e.isTrusted && performance.now() < swallowUntil) {
+          if (clipboardHasFile(e.clipboardData)) {
+            swallowUntil = 0
+            return
+          }
+          swallowUntil = 0
+          e.preventDefault()
+          e.stopPropagation()
+          e.stopImmediatePropagation()
+          return
+        }
+
+        // 情况 1：Ctrl+Shift+V 借道原生 Paste 免弹窗秒传
+        if (e.isTrusted && performance.now() < nativePasteArmedUntil) {
+          disarmNativePaste()
+          const cd = e.clipboardData
+          if (clipboardHasFile(cd)) return
+
+          e.preventDefault()
+          e.stopPropagation()
+          e.stopImmediatePropagation()
+
+          const text = cd ? cd.getData('text/plain') : ''
+          attachTextAsFile(text)
+          return
+        }
+
+        // 情况 2：网页原生粘贴超长文本自动转附件（严格限定仅当焦点在主对话编辑器内时生效）
+        if (!config.autoIntercept || !e.isTrusted) return
+        const cd = e.clipboardData
+        if (!cd || clipboardHasFile(cd)) return
+
+        const text = cd.getData('text/plain')
+        if (!text || text.length < config.threshold) return
+
+        // 若页面同时安装了 BlockClip 脚本且粘贴内容为 BlockClip 代码格式，自动放行避免冲突
+        if (isBlockClipInstalled() && looksLikeBlockClipText(text)) return
+
+        const editor = SITE.findEditor()
+        if (!editor) return
+
+        const active = document.activeElement
+        const target = e.target
+        const inEditor =
+          editor === active ||
+          editor === target ||
+          (active && editor.contains(active)) ||
+          (isNode(target) && editor.contains(target))
+        if (!inEditor) return
+
+        // 正忙时不拦截，避免 preventDefault 后吞掉用户粘贴
+        if (busy) return
+
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+
+        attachTextAsFile(text, {
+          editorOverride: editor,
+          silent: true,
+          onSuccess: (finalName) => {
+            notify(`⚡ 已自动将 ${text.length.toLocaleString()} 字长文转为附件：${finalName}`)
+          }
+        })
+      },
+      true
+    )
+
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.repeat) return
+        if (e.isComposing || e.keyCode === 229) return
+
+        // Alt + T：开关右侧 TXT 助手面板（全局随时可用）
+        if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyT') {
+          if (!panelApi) return
+          e.preventDefault()
+          e.stopPropagation()
+          if (panelApi.isPanelOpen()) panelApi.closePanel()
+          else panelApi.openPanel()
+          return
+        }
+
+        // 面板打开时，支持全局按 Escape 关闭面板（下拉框展开时不抢）
+        if (e.key === 'Escape' && panelApi && panelApi.isPanelOpen()) {
+          const active = deepActiveElement()
+          if (isElement(active) && active.tagName === 'SELECT') return
+          e.preventDefault()
+          e.stopPropagation()
+          panelApi.closePanel()
+          return
+        }
+
+        // 若当前键盘事件源自右侧 TXT 助手面板内部，放行面板自身快捷键（如粘贴/全选）
+        if (isEventFromHost(e)) return
+
+        const isV = (e.key && e.key.toLowerCase() === 'v') || e.code === 'KeyV'
+        if (!isV) return
+
+        // 先校验修饰键组合，避免普通输入字母 v 时触发全页 DOM 扫描与强制重排
+        const isTriggerCombo = IS_MAC
+          ? (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey
+          : e.ctrlKey && !e.metaKey && e.shiftKey && !e.altKey
+        const isAltShiftV = e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey
+        if (!isTriggerCombo && !isAltShiftV) return
+
+        const editor = SITE.findEditor()
+        if (!editor) return
+
+        // 若焦点正在页面其他输入框（如 System Instructions、搜索框、重命名框），不劫持快捷键
+        const active = document.activeElement
+        if (
+          active &&
+          active !== document.body &&
+          active !== editor &&
+          !editor.contains(active) &&
+          isEditableElement(active)
+        ) {
+          return
+        }
+
+        if (isTriggerCombo) {
+          if (IS_MAC) {
+            e.preventDefault()
+            e.stopPropagation()
+            e.stopImmediatePropagation()
+            triggerActivePasteAsFile()
+            return
+          }
+          if (document.activeElement !== editor) {
+            try {
+              editor.focus({ preventScroll: true })
+            } catch {}
+          }
+          e.stopPropagation()
+          e.stopImmediatePropagation()
+
+          disarmNativePaste()
+          nativePasteArmedUntil = performance.now() + 250
+          nativePasteFallbackTimer = setTimeout(() => {
+            if (nativePasteArmedUntil > 0) {
+              disarmNativePaste()
+              swallowUntil = performance.now() + 400
+              triggerActivePasteAsFile()
+            }
+          }, 120)
+          return
+        }
+
+        // Alt+Shift+V：主动读取剪贴板
+        if (isAltShiftV) {
+          e.preventDefault()
+          e.stopPropagation()
+          triggerActivePasteAsFile()
+        }
+      },
+      true
+    )
+  }
+
+  if (document.body) {
+    boot()
+  } else {
+    document.addEventListener('DOMContentLoaded', boot, { once: true })
+  }
+})()

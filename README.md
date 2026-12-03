@@ -6,7 +6,7 @@
 
 无论是向 AI 助手提问（如 ChatGPT、Claude、DeepSeek）、编写技术文档，还是与团队同事分享代码，都能完整保留上下文与结构。
 
-> 💡 **配套油猴脚本**：在浏览器端配合 **Google Gemini**、**Google AI Studio** 或 **ChatGPT 网页版** 使用时，可配合 [userscript 油猴脚本](./userscript/README.md) 实现一键将 BlockClip 格式文本还原为代码目录树，自动打包为 ZIP 附件或单文件 Markdown 秒传注入对话框！
+> 💡 **配套油猴脚本集**：在浏览器端配合 **Google Gemini**、**Google AI Studio** 或 **ChatGPT 网页版** 使用时，可搭配 [userscript 四套油猴脚本](./userscript/README.md)（包含 **BlockClip to ZIP 代码树还原打包** 与 **剪贴板/长文本一键转文件粘贴助手**，双平台完整覆盖、同页双开零卡顿零冲突）！
 
 ---
 
@@ -76,12 +76,16 @@
 5. 选择 **Install Plugin from Disk...（从磁盘安装插件...）**；
 6. 选中下载的 `.zip` 压缩包并确认，即可立即启用！
 
-### 3. 油猴脚本 (Tampermonkey Userscript)
+### 3. 配套油猴脚本集 (Tampermonkey Userscripts)
 
-用于在浏览器中配合主流 AI 网页端自动还原文件树、原生流式打包 ZIP / 单文件 Markdown 并秒传注入附件（两套脚本完全隔离，可同时安装）：
-- **Google Gemini / Google AI Studio 专属脚本**：[`userscript/blockclip-to-zip.user.js`](./userscript/blockclip-to-zip.user.js)
-- **ChatGPT 网页版（`chatgpt.com` / `chat.openai.com`）专属脚本**：[`userscript/blockclip-to-zip-chatgpt.user.js`](./userscript/blockclip-to-zip-chatgpt.user.js)
-- 安装指南：确保已安装 Tampermonkey、Violentmonkey 或 ScriptCat，具体请参阅 [userscript 详细说明文档](./userscript/README.md)。
+提供 **四套独立油猴脚本**，分别覆盖 **Google Gemini / Google AI Studio** 与 **ChatGPT 网页版**，支持同平台双脚本同时开启且零卡顿、零冲突协同工作：
+- **BlockClip to ZIP（代码目录树还原打包 ZIP / 单文件 .md 秒传）**：
+  - Google Gemini / Google AI Studio：[`userscript/blockclip-to-zip.user.js`](./userscript/blockclip-to-zip.user.js)（`v3.1.3`）
+  - ChatGPT 网页版（`chatgpt.com` / `chat.openai.com`）：[`userscript/blockclip-to-zip-chatgpt.user.js`](./userscript/blockclip-to-zip-chatgpt.user.js)（`v1.1.0`）
+- **剪贴板/长文本转文件粘贴助手（超长普通文本一键转附件）**：
+  - Google Gemini / Google AI Studio：[`userscript/paste-as-file-gemini.user.js`](./userscript/paste-as-file-gemini.user.js)（`v8.3.3`）
+  - ChatGPT 网页版（`chatgpt.com` / `chat.openai.com`）：[`userscript/paste-as-file-chatgpt.user.js`](./userscript/paste-as-file-chatgpt.user.js)（`v1.2.0`）
+- 安装指南与协同特性详见 [userscript 详细说明文档](./userscript/README.md)。
 
 ---
 

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BlockClip to ZIP for Gemini & AI Studio (丝滑无闪烁 Pro)
 // @namespace    https://github.com/symudo/block-clip
-// @version      3.1.2
-// @description  将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置原生流式 DEFLATE 压缩引擎(零CDN/彻底修复沙箱卡死)，融合【工具栏内嵌秒传】+【全程可视化进度 HUD】+【粘贴无闪烁/原生Input/自动兜底】+【聊天框自动转附件】+【侧边栏与面板上下自由拖动】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
+// @version      3.1.3
+// @description  将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置原生流式 DEFLATE 压缩引擎(零CDN/彻底修复沙箱卡死)，融合【工具栏内嵌秒传】+【全程可视化进度 HUD】+【粘贴无闪烁/原生Input/自动兜底】+【聊天框自动转附件】+【侧边栏与面板上下自由拖动】+【双脚本防卡顿协同】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
 // @author       六月的雨
 // @license      MIT
 // @match        *://gemini.google.com/*
@@ -23,6 +23,8 @@
 
   const HOST_ID = 'blockclip-to-zip-root'
   const INLINE_BTN_ID = 'blockclip-paste-as-zip-btn'
+  const TXT_HELPER_HOST_ID = 'gemini-txt-helper-host'
+  const TXT_HELPER_BTN_ID = 'gemini-paste-as-file-btn'
   if (document.getElementById(HOST_ID)) return
 
   const STORAGE_KEY = 'blockclip_to_zip_prefs_v3'
@@ -33,8 +35,10 @@
   const PRIMARY_TIMEOUT_MS = 1200
   const FALLBACK_TIMEOUT_MS = 650
   const POST_INJECT_CLEANUP_MS = 800
-  const SWEEP_MS = 2500
-  const OBSERVER_THROTTLE_MS = 250
+  const SWEEP_MS = 3500
+  const VISIBILITY_CHECK_EVERY = 3
+  const OBSERVER_THROTTLE_MS = 350
+  const OBSERVER_WINDOW_MS = 5000
   const FAILED_SLOT_BASE_COOLDOWN_MS = 3000
   const FAILED_SLOT_MAX_COOLDOWN_MS = 60000
   const DRAG_THRESHOLD_PX = 5
@@ -239,15 +243,17 @@
     return null
   }
 
-  function querySelectorAllDeep(selector, root = document, results = []) {
+  function querySelectorAllDeep(selector, root = document, results = [], budget = { remaining: 4000 }) {
+    if (!root || budget.remaining <= 0) return results
     try {
       const matched = root.querySelectorAll(selector)
       for (const node of matched) results.push(node)
     } catch {}
     const all = root.querySelectorAll('*')
     for (const el of all) {
-      if (el.id === HOST_ID) continue
-      if (el.shadowRoot) querySelectorAllDeep(selector, el.shadowRoot, results)
+      if (--budget.remaining <= 0) break
+      if (el.id === HOST_ID || el.id === TXT_HELPER_HOST_ID) continue
+      if (el.shadowRoot) querySelectorAllDeep(selector, el.shadowRoot, results, budget)
     }
     return results
   }
@@ -310,8 +316,15 @@
         }
         return lastVisible(selectors, 'ms-system-instructions')
       },
-      findSlot: () => {
-        const root = firstVisible(['ms-prompt-box', 'ms-prompt-input-wrapper']) || document
+      findSlot: (editor) => {
+        const scopedRoot =
+          (editor &&
+            (editor.closest('ms-prompt-box') ||
+              editor.closest('ms-prompt-input-wrapper') ||
+              editor.closest('ms-chunk-input') ||
+              editor.closest('footer'))) ||
+          firstVisible(['ms-prompt-box', 'ms-prompt-input-wrapper'])
+        const root = scopedRoot || document
         const runBtn = firstVisible(['ms-run-button', 'button.run-button[aria-label="Run"]'], null, root)
         if (runBtn) {
           const runWrapper = runBtn.closest('.button-wrapper') || runBtn
@@ -326,12 +339,14 @@
             return { parent: addWrapper.parentElement, before: addWrapper }
           }
         }
-        const fallbackBar = firstVisible(
-          ['.actions-wrapper', '.right-side', '.prompt-input-wrapper-container'],
-          null,
-          root
-        )
-        if (fallbackBar) return { parent: fallbackBar, before: fallbackBar.lastElementChild }
+        if (scopedRoot) {
+          const fallbackBar = firstVisible(
+            ['.actions-wrapper', '.right-side', '.prompt-input-wrapper-container'],
+            null,
+            scopedRoot
+          )
+          if (fallbackBar) return { parent: fallbackBar, before: fallbackBar.lastElementChild }
+        }
         return null
       },
       findUploadScope: (editor) =>
@@ -464,8 +479,11 @@
   }
 
   function estimateBlockClipForChat(text) {
-    if (!text || text.length < 24 || !/file:/i.test(text)) return { match: false, estimatedFiles: 0 }
-    const clean = (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).replace(/\r\n?/g, '\n')
+    if (!text || text.length < 24) return { match: false, estimatedFiles: 0 }
+    // 仅截取前 64KB 做围栏感知预检，避免粘贴数 MB 普通文本时阻塞主线程
+    const sample = text.length > 65536 ? text.slice(0, 65536) : text
+    const clean = (sample.charCodeAt(0) === 0xfeff ? sample.slice(1) : sample).replace(/\r\n?/g, '\n')
+    if (!/file:/i.test(clean)) return { match: false, estimatedFiles: 0 }
     if (!/^ {0,3}(`{3,}|~{3,})/m.test(clean)) return { match: false, estimatedFiles: 0 }
 
     const lines = clean.split('\n')
@@ -529,7 +547,7 @@
       headerCount === 1 &&
       uniquePaths.size === 1 &&
       fencedHeaderCount === 1 &&
-      clean.length >= SINGLE_FILE_INTERCEPT_MIN_CHARS &&
+      text.length >= SINGLE_FILE_INTERCEPT_MIN_CHARS &&
       firstNonEmptyLine &&
       FILE_HEADER_REGEX.test(firstNonEmptyLine)
     ) {
@@ -623,12 +641,14 @@
         const strayFence = matchFenceStart(line)
         if (strayFence) {
           const endRe = buildFenceEndRegex(strayFence.fenceChar, strayFence.fenceLen)
+          let closedAt = lines.length - 1
           for (let j = i + 1; j < lines.length; j++) {
             if (endRe.test(lines[j])) {
-              i = j
+              closedAt = j
               break
             }
           }
+          i = closedAt
         }
       }
     }
@@ -1385,10 +1405,10 @@
       return matched
     }
 
-    // 优先轻量直查 document，仅当未命中时再穿透 Shadow DOM，避免长对话页面全量遍历
+    // 优先轻量直查 document，仅当未命中时再受限穿透 Shadow DOM，避免长对话页面全量遍历假死
     let fallbackInputs = collectFallback(document.querySelectorAll('input[type="file"]'))
     if (fallbackInputs.length === 0) {
-      fallbackInputs = collectFallback(querySelectorAllDeep('input[type="file"]', document))
+      fallbackInputs = collectFallback(querySelectorAllDeep('input[type="file"]', document, [], { remaining: 4000 }))
     }
     fallbackInputs.sort((a, b) => (a.getAttribute('accept') ? 0 : 1) - (b.getAttribute('accept') ? 0 : 1))
     return fallbackInputs
@@ -1449,34 +1469,101 @@
     return parts.join(', ')
   }
 
-  function countPreviewNodes(root) {
-    if (!root?.querySelectorAll) return 0
+  function countSelectorNodes(root, selector, isIgnoredFn) {
+    if (!root?.querySelectorAll || !selector) return 0
+    let count = 0
     try {
-      return root.querySelectorAll(PREVIEW_SEL).length
+      for (const el of root.querySelectorAll(selector)) {
+        if (!isIgnoredFn?.(el)) count++
+      }
     } catch {
       return 0
     }
+    return count
   }
 
-  function isFileRenderedInDom(scope, fileName, timeStem) {
-    const effectiveStem = timeStem && fileName && fileName.includes(timeStem) ? timeStem : ''
-    const sText = scope ? scope.textContent || '' : ''
-    if ((fileName && sText.includes(fileName)) || (effectiveStem && sText.includes(effectiveStem))) return true
-    const sel = buildFileAttrSelector(fileName, effectiveStem)
-    if (!sel) return false
-    const searchRoot = scope || document
+  function countNameHits(root, matchesTextFn, isIgnoredFn) {
+    if (!root) return 0
+    let count = 0
     try {
-      return Boolean(searchRoot.querySelector(sel))
-    } catch {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          if (isIgnoredFn?.(node)) return NodeFilter.FILTER_SKIP
+          const v = node.nodeValue || ''
+          if (!v || v.length > 200) return NodeFilter.FILTER_SKIP
+          return matchesTextFn(v) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP
+        }
+      })
+      while (walker.nextNode()) count++
+    } catch {}
+    return count
+  }
+
+  function createAttachmentWatcher(scope, fileName, timeStem, timeoutMs, hostEl, editor = null) {
+    const observeRoot = scope?.isConnected ? scope : document.body
+    const effectiveStem = timeStem && fileName && fileName.includes(timeStem) ? timeStem : ''
+    const attrSel = buildFileAttrSelector(fileName, effectiveStem)
+    const selfInlineBtn = document.getElementById(INLINE_BTN_ID)
+    const txtHelperHost = document.getElementById(TXT_HELPER_HOST_ID)
+    const txtHelperBtn = document.getElementById(TXT_HELPER_BTN_ID)
+
+    const isNodeSafe = (n) => Boolean(n) && typeof n.nodeType === 'number'
+    const isInsideIgnored = (node) =>
+      Boolean(
+        node &&
+          ((hostEl && (node === hostEl || (isNodeSafe(node) && hostEl.contains(node)))) ||
+            (selfInlineBtn && (node === selfInlineBtn || (isNodeSafe(node) && selfInlineBtn.contains(node)))) ||
+            (txtHelperHost && (node === txtHelperHost || (isNodeSafe(node) && txtHelperHost.contains(node)))) ||
+            (txtHelperBtn && (node === txtHelperBtn || (isNodeSafe(node) && txtHelperBtn.contains(node)))) ||
+            (editor && (node === editor || (isNodeSafe(node) && editor.contains(node)))))
+      )
+
+    const isInsideScope = (node) => Boolean(!scope || (isNodeSafe(node) && scope.contains(node)))
+    const matchesText = (txt) =>
+      Boolean(txt && ((fileName && txt.includes(fileName)) || (effectiveStem && txt.includes(effectiveStem))))
+
+    const beforePreviewCount = countSelectorNodes(observeRoot, PREVIEW_SEL, isInsideIgnored)
+    const beforeAttrCount = countSelectorNodes(observeRoot, attrSel, isInsideIgnored)
+    const beforeNameHits = countNameHits(observeRoot, matchesText, isInsideIgnored)
+    const nameExistedBefore = beforeNameHits > 0
+
+    // 基线芯片快照：防止框架重渲染旧预览芯片时误判为本次新上传
+    const baselineChips = new WeakSet()
+    const snapshotChips = (sel) => {
+      if (!sel || !observeRoot?.querySelectorAll) return
+      try {
+        for (const el of observeRoot.querySelectorAll(sel)) {
+          if (!isInsideIgnored(el)) baselineChips.add(el)
+        }
+      } catch {}
+    }
+    snapshotChips(PREVIEW_SEL)
+    snapshotChips(attrSel)
+
+    const hasNewChip = (el) => {
+      if (!el || el.nodeType !== 1 || !el.querySelectorAll) return false
+      try {
+        for (const chip of el.querySelectorAll(PREVIEW_SEL)) {
+          if (!isInsideIgnored(chip) && !baselineChips.has(chip)) return true
+        }
+        if (attrSel) {
+          for (const chip of el.querySelectorAll(attrSel)) {
+            if (!isInsideIgnored(chip) && !baselineChips.has(chip)) return true
+          }
+        }
+      } catch {}
       return false
     }
-  }
 
-  function createAttachmentWatcher(scope, fileName, timeStem, timeoutMs, hostEl) {
-    const effectiveStem = timeStem && fileName && fileName.includes(timeStem) ? timeStem : ''
-    const existedBeforeDispatch = isFileRenderedInDom(scope, fileName, effectiveStem)
-    const beforePreviewCount = countPreviewNodes(scope || document.body)
-    const attrSel = buildFileAttrSelector(fileName, effectiveStem)
+    const previewIncreased = () => countSelectorNodes(observeRoot, PREVIEW_SEL, isInsideIgnored) > beforePreviewCount
+    const attrIncreased = () => countSelectorNodes(observeRoot, attrSel, isInsideIgnored) > beforeAttrCount
+    let lastNameCheckAt = 0
+    const nameIncreased = (force = false) => {
+      const now = performance.now()
+      if (!force && now - lastNameCheckAt < 120) return false
+      lastNameCheckAt = now
+      return countNameHits(observeRoot, matchesText, isInsideIgnored) > beforeNameHits
+    }
 
     let settled = false
     let obs = null
@@ -1497,41 +1584,42 @@
       if (resolveFn) resolveFn(ok)
     }
 
-    const isInsideHost = (node) =>
-      Boolean(hostEl && node && (node === hostEl || (node instanceof Node && hostEl.contains(node))))
-    const isInsideScope = (node) => Boolean(!scope || (node instanceof Node && scope.contains(node)))
-    const matchesText = (txt) =>
-      Boolean(txt && ((fileName && txt.includes(fileName)) || (effectiveStem && txt.includes(effectiveStem))))
-
     const matchesAddedNode = (node) => {
-      if (!node || isInsideHost(node)) return false
-      if (node.nodeType === 3) return isInsideScope(node) && matchesText(node.nodeValue)
+      if (!node || isInsideIgnored(node)) return false
+      if (node.nodeType === 3) return !nameExistedBefore && isInsideScope(node) && matchesText(node.nodeValue)
       if (node.nodeType !== 1) return false
+      if (baselineChips.has(node)) return false
 
       const inScope = isInsideScope(node)
       const title = node.getAttribute?.('title') || ''
       const label = node.getAttribute?.('aria-label') || ''
-      if (matchesText(title) || matchesText(label)) return true
+      if ((matchesText(title) || matchesText(label)) && (!nameExistedBefore || attrIncreased())) return true
       if (attrSel) {
         try {
-          if (node.matches?.(attrSel) || node.querySelector?.(attrSel)) return true
+          if (node.matches?.(attrSel) && (!nameExistedBefore || attrIncreased())) return true
         } catch {}
       }
 
       if (inScope) {
-        if (node.matches?.(PREVIEW_SEL) || node.querySelector?.(PREVIEW_SEL)) return true
-        if (node !== document.body && node.tagName !== 'MAIN' && matchesText(node.textContent)) return true
+        try {
+          if (node.matches?.(PREVIEW_SEL) && previewIncreased()) return true
+          if (hasNewChip(node) && (previewIncreased() || attrIncreased())) return true
+        } catch {}
+        if (!nameExistedBefore && node !== document.body && node.tagName !== 'MAIN') {
+          const txt = node.textContent || ''
+          if (txt.length <= 4000 && matchesText(txt)) return true
+        }
       }
       return false
     }
 
     const matchesMutatedTarget = (node) => {
-      if (!node || isInsideHost(node)) return false
-      if (node.nodeType === 3) return isInsideScope(node) && matchesText(node.nodeValue)
-      if (node.nodeType !== 1) return false
+      if (!node || isInsideIgnored(node)) return false
+      if (node.nodeType === 3) return !nameExistedBefore && isInsideScope(node) && matchesText(node.nodeValue)
+      if (node.nodeType !== 1 || baselineChips.has(node)) return false
       const title = node.getAttribute?.('title') || ''
       const label = node.getAttribute?.('aria-label') || ''
-      return matchesText(title) || matchesText(label)
+      return (matchesText(title) || matchesText(label)) && (!nameExistedBefore || attrIncreased())
     }
 
     const promise = new Promise((resolve) => {
@@ -1539,7 +1627,7 @@
 
       obs = new MutationObserver((mutations) => {
         for (const m of mutations) {
-          if (isInsideHost(m.target)) continue
+          if (isInsideIgnored(m.target)) continue
           if (m.type === 'characterData' || m.type === 'attributes') {
             if (matchesMutatedTarget(m.target)) return finish(true)
           } else {
@@ -1548,9 +1636,11 @@
             }
           }
         }
+        if (previewIncreased() || attrIncreased() || nameIncreased(false)) finish(true)
       })
 
-      obs.observe(document.body, {
+      // 优先仅监听输入/上传局部容器，避免 AI Studio / Gemini 长对话历史 DOM 变更拖慢主线程
+      obs.observe(observeRoot, {
         childList: true,
         subtree: true,
         characterData: true,
@@ -1559,9 +1649,7 @@
       })
 
       timer = setTimeout(() => {
-        const previewIncreased = countPreviewNodes(scope || document.body) > beforePreviewCount
-        const renderedNow = !existedBeforeDispatch && isFileRenderedInDom(scope, fileName, effectiveStem)
-        finish(previewIncreased || renderedNow)
+        finish(previewIncreased() || attrIncreased() || nameIncreased(true))
       }, timeoutMs)
     })
 
@@ -1620,12 +1708,16 @@
       position: fixed; top: 18px; left: 50%; transform: translate(-50%, -18px);
       width: min(410px, calc(100vw - 28px)); background: var(--bc-bg); color: var(--bc-text);
       border: 1px solid var(--bc-border); border-radius: 12px; padding: 10px 14px;
-      box-shadow: var(--bc-shadow); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+      box-shadow: var(--bc-shadow);
+      backdrop-filter: none; -webkit-backdrop-filter: none;
       opacity: 0; visibility: hidden; pointer-events: none;
       transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.16, 1, 0.3, 1), visibility 0.2s;
       z-index: 2147483647; display: flex; flex-direction: column; gap: 6px;
     }
-    .bc-hud.show { opacity: 1; visibility: visible; transform: translate(-50%, 0); }
+    .bc-hud.show {
+      opacity: 1; visibility: visible; transform: translate(-50%, 0);
+      backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    }
     .bc-hud[data-state="success"] { border-color: rgba(16, 185, 129, 0.5); }
     .bc-hud[data-state="error"] { border-color: rgba(239, 68, 68, 0.55); }
     .bc-hud[data-state="warn"] { border-color: rgba(245, 158, 11, 0.55); }
@@ -1652,12 +1744,15 @@
     .bc-paste-pill {
       position: fixed; bottom: 24px; left: 50%; transform: translate(-50%, 16px);
       background: var(--bc-bg); color: var(--bc-text); border: 1px solid var(--bc-border);
-      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border-radius: 999px;
+      backdrop-filter: none; -webkit-backdrop-filter: none; border-radius: 999px;
       padding: 7px 10px 7px 14px; box-shadow: var(--bc-shadow); display: flex; align-items: center;
       gap: 10px; font-size: 12px; opacity: 0; visibility: hidden; pointer-events: none;
       transition: opacity 0.2s ease, transform 0.22s ease, visibility 0.2s; z-index: 2147483646;
     }
-    .bc-paste-pill.show { opacity: 1; visibility: visible; pointer-events: auto; transform: translate(-50%, 0); }
+    .bc-paste-pill.show {
+      opacity: 1; visibility: visible; pointer-events: auto; transform: translate(-50%, 0);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    }
     .bc-pill-btn { border: none; border-radius: 999px; padding: 4px 10px; background: var(--bc-primary); color: #fff; font-size: 11px; font-weight: 600; cursor: pointer; }
     .bc-pill-btn:hover { background: var(--bc-primary-hover); }
     .bc-pill-close { border: none; background: transparent; color: var(--bc-text-dim); cursor: pointer; padding: 2px 6px; font-size: 13px; border-radius: 50%; }
@@ -1687,7 +1782,10 @@
       z-index: 2147483644;
     }
     .bc-panel.dragging { transition: none; }
-    .bc-panel.hidden { opacity: 0; visibility: hidden; transform: translateY(-50%) scale(0.95); pointer-events: none; }
+    .bc-panel.hidden {
+      opacity: 0; visibility: hidden; transform: translateY(-50%) scale(0.95); pointer-events: none;
+      backdrop-filter: none; -webkit-backdrop-filter: none;
+    }
     .bc-header {
       display: flex; align-items: center; justify-content: space-between;
       padding: 11px 14px; border-bottom: 1px solid var(--bc-border); background: rgba(128, 128, 128, 0.05); flex-shrink: 0;
@@ -2074,6 +2172,7 @@
       try {
         if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
           const val = target.value || ''
+          if (!val.trim()) return true
           const normalizedPasted = pastedText.replace(/\r\n?/g, '\n')
           let idx = val.lastIndexOf(pastedText)
           let matchLen = pastedText.length
@@ -2093,10 +2192,11 @@
           (target.isContentEditable ? target : null)
         if (editable) {
           const curNorm = (editable.innerText || editable.textContent || '').replace(/\r\n?/g, '\n').trim()
+          if (!curNorm) return true
           const pastedNorm = pastedText.replace(/\r\n?/g, '\n').trim()
           const curCompact = curNorm.replace(/\s+/g, '')
           const pastedCompact = pastedNorm.replace(/\s+/g, '')
-          if (curNorm && (curNorm === pastedNorm || (curCompact && curCompact === pastedCompact))) {
+          if (curNorm === pastedNorm || (curCompact && curCompact === pastedCompact)) {
             editable.focus({ preventScroll: true })
             const sel = window.getSelection()
             if (sel) {
@@ -2105,8 +2205,10 @@
               sel.removeAllRanges()
               sel.addRange(range)
             }
-            if (!document.execCommand?.('delete')) {
-              editable.textContent = ''
+            const deleted = Boolean(document.execCommand?.('delete'))
+            const remaining = (editable.innerText || editable.textContent || '').trim()
+            if (!deleted || remaining) {
+              editable.replaceChildren()
               dispatchInputEventSafe(editable)
             }
             return true
@@ -2133,7 +2235,7 @@
 
       const runPaste = async (timeoutMs) => {
         showProgress('正在粘贴注入附件...', 90, `${artifact.name} (${formatBytes(artifact.blob.size)}) · 粘贴模式`)
-        const watcher = createAttachmentWatcher(scope, artifact.name, artifact.timeStem, timeoutMs, hostEl)
+        const watcher = createAttachmentWatcher(scope, artifact.name, artifact.timeStem, timeoutMs, hostEl, editor)
         if (!dispatchPasteEvent(editor, prepared)) {
           watcher.cancel()
           return false
@@ -2146,7 +2248,7 @@
         if (inputs.length === 0) return false
         showProgress('正在通过文件域上传...', 92, `${artifact.name} (${formatBytes(artifact.blob.size)}) · 原生 Input`)
         for (const inp of inputs) {
-          const watcher = createAttachmentWatcher(scope, artifact.name, artifact.timeStem, timeoutMs, hostEl)
+          const watcher = createAttachmentWatcher(scope, artifact.name, artifact.timeStem, timeoutMs, hostEl, editor)
           if (!dispatchNativeFileInput(inp, prepared)) {
             watcher.cancel()
             continue
@@ -2824,6 +2926,10 @@
         summaryTextEl.textContent = '未勾选任何文件'
         statBadgeEl.textContent = '0 B'
         fileCard.classList.add('dimmed')
+        if (parsedFiles.length > 0) {
+          resultContainer.style.display = 'flex'
+          requestAnimationFrame(() => applyVerticalCenterPosition(panelEl, prefs.panelTopPct, 14))
+        }
         if (!keepBusyOuter) {
           innerBusy = false
           updateBusyUI()
@@ -3031,7 +3137,7 @@
         safeEl('span', { className: 'bc-drag-hint' }, '⋮⋮'),
         safeEl('span', { className: 'bc-title' }, '📦 BlockClip to ZIP'),
         safeEl('span', { className: 'bc-tag' }, IS_AISTUDIO ? 'AI Studio' : 'Gemini'),
-        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.1')
+        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.3')
       ),
       safeEl('div', { className: 'bc-actions' }, settingsBtn, clearBtn, closeBtn)
     )
@@ -3197,13 +3303,13 @@
       return btn
     }
 
-    function usableSlot() {
-      const slot = SITE.findSlot()
+    function usableSlot(editor) {
+      const slot = SITE.findSlot(editor)
       if (!slot || !isVisibleOnce(slot.parent)) return null
       if (failedSlotParent && failedSlotParent === slot.parent && failedSlotParent.isConnected) {
         const cooldown = Math.min(
           FAILED_SLOT_MAX_COOLDOWN_MS,
-          FAILED_SLOT_BASE_COOLDOWN_MS * 2 ** Math.min(failedSlotCount - 1, 5)
+          FAILED_SLOT_BASE_COOLDOWN_MS * 2 ** Math.min(Math.max(0, failedSlotCount - 1), 5)
         )
         if (Date.now() - failedSlotAt < cooldown) return null
       } else if (failedSlotParent && failedSlotParent !== slot.parent) {
@@ -3219,7 +3325,7 @@
       if (hostEl && mountParent && !hostEl.isConnected) mountParent.appendChild(hostEl)
 
       if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1') {
-        if (!verifyVisibility || isVisibleOnce(cachedInlineBtn)) return
+        if (!verifyVisibility || isVisibleOnce(cachedInlineBtn)) return 'inline'
         cachedInlineBtn.remove()
         cachedInlineBtn = null
       }
@@ -3230,7 +3336,7 @@
           cachedInlineBtn.remove()
           cachedInlineBtn = null
         }
-        return
+        return 'none'
       }
 
       const existing = cachedInlineBtn?.isConnected ? cachedInlineBtn : document.getElementById(INLINE_BTN_ID)
@@ -3238,51 +3344,67 @@
 
       if (existing) {
         if (existing.dataset.floating === '1') {
-          slot = usableSlot()
+          slot = usableSlot(editor)
           if (!slot) {
             cachedInlineBtn = existing
-            return
+            return 'floating'
           }
           const probe = createInlineButton()
           const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
           styleInlineBtn(probe)
-          slot.parent.insertBefore(probe, before)
-          if (isVisibleOnce(probe)) {
+          try {
+            slot.parent.insertBefore(probe, before)
+          } catch {
+            try {
+              probe.remove()
+            } catch {}
+          }
+          if (probe.isConnected && isVisibleOnce(probe)) {
             existing.remove()
             failedSlotParent = null
             failedSlotAt = 0
             failedSlotCount = 0
             cachedInlineBtn = probe
-            return
+            return 'inline'
           }
-          probe.remove()
+          try {
+            probe.remove()
+          } catch {}
+          failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
           failedSlotParent = slot.parent
           failedSlotAt = Date.now()
-          failedSlotCount += 1
           cachedInlineBtn = existing
-          return
+          return 'floating'
         } else if (isVisibleOnce(existing)) {
           cachedInlineBtn = existing
-          return
+          return 'inline'
         }
         existing.remove()
       }
 
-      if (!slot) slot = usableSlot()
+      if (!slot) slot = usableSlot(editor)
 
       if (slot) {
         const btn = createInlineButton()
         const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
         styleInlineBtn(btn)
-        slot.parent.insertBefore(btn, before)
-        if (isVisibleOnce(btn)) {
+        try {
+          slot.parent.insertBefore(btn, before)
+        } catch {
+          try {
+            btn.remove()
+          } catch {}
+        }
+        if (btn.isConnected && isVisibleOnce(btn)) {
           failedSlotParent = null
           failedSlotAt = 0
           failedSlotCount = 0
           cachedInlineBtn = btn
-          return
+          return 'inline'
         }
-        btn.remove()
+        try {
+          btn.remove()
+        } catch {}
         failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
         failedSlotParent = slot.parent
         failedSlotAt = Date.now()
@@ -3296,6 +3418,7 @@
         applyVerticalCenterPosition(floatBtn, prefs.floatingBtnTopPct, 14)
         cachedInlineBtn = floatBtn
       }
+      return 'floating'
     }
 
     function isEventFromHost(e) {
@@ -3342,7 +3465,11 @@
       (e) => {
         if (isDispatchingSynthetic || !e.isTrusted || isEventFromHost(e)) return
         const cd = e.clipboardData
-        if (!cd || (cd.files && cd.files.length > 0)) return
+        const hasNativeFile =
+          !cd ||
+          Boolean(cd.files && cd.files.length > 0) ||
+          Boolean(cd.items && Array.from(cd.items).some((it) => it && it.kind === 'file'))
+        if (hasNativeFile) return
         const text = cd.getData('text/plain')
         const probe = estimateBlockClipForChat(text)
         if (!probe.match) return
@@ -3359,6 +3486,7 @@
         if (!inEditor) return
 
         if (prefs.autoInterceptChatPaste) {
+          if (busy) return
           e.preventDefault()
           e.stopPropagation()
           e.stopImmediatePropagation()
@@ -3386,10 +3514,59 @@
     let domCheckTimer = null
     let domCheckRafId = 0
     let lastCheckTime = 0
-    let observersActive = false
+    let domObserverActive = false
+    let domObserverSleepTimer = null
+    let themeObserverActive = false
+    let sweepTimer = null
+    let sweepTick = 0
+    let lastHref = location.href
 
+    function stopDomObserver() {
+      if (domObserverSleepTimer) {
+        clearTimeout(domObserverSleepTimer)
+        domObserverSleepTimer = null
+      }
+      if (domObserverActive) {
+        domObserver.disconnect()
+        domObserverActive = false
+      }
+      if (domCheckTimer) {
+        clearTimeout(domCheckTimer)
+        domCheckTimer = null
+      }
+      if (domCheckRafId) {
+        cancelAnimationFrame(domCheckRafId)
+        domCheckRafId = 0
+      }
+      checkQueued = false
+    }
+
+    function startWatchWindow(durationMs = OBSERVER_WINDOW_MS) {
+      if (document.visibilityState !== 'visible' || !document.body) return
+      if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1' && hostEl.isConnected) {
+        stopDomObserver()
+        return
+      }
+      if (!domObserverActive) {
+        domObserver.observe(document.body, { childList: true, subtree: true })
+        domObserverActive = true
+      }
+      if (domObserverSleepTimer) clearTimeout(domObserverSleepTimer)
+      domObserverSleepTimer = setTimeout(stopDomObserver, durationMs)
+    }
+
+    function runMountCheck(verifyVisibility = false) {
+      const state = ensureMounts(verifyVisibility)
+      if (state === 'inline') stopDomObserver()
+      return state
+    }
+
+    // 仅在需要挂载/切换路由时短窗监听 DOM，挂载成功或进入冷却即刻断开，避免长对话与流式输出时常驻全树监听拖慢页面
     const domObserver = new MutationObserver(() => {
-      if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1' && hostEl.isConnected) return
+      if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1' && hostEl.isConnected) {
+        stopDomObserver()
+        return
+      }
       if (checkQueued) return
       checkQueued = true
       const elapsed = performance.now() - lastCheckTime
@@ -3400,7 +3577,10 @@
           domCheckRafId = 0
           checkQueued = false
           lastCheckTime = performance.now()
-          ensureMounts(false)
+          const state = runMountCheck(false)
+          if (state === 'inline' || (state === 'floating' && failedSlotCount > 0)) {
+            stopDomObserver()
+          }
         })
       }, delay)
     })
@@ -3412,42 +3592,62 @@
     const colorSchemeMedia = window.matchMedia?.('(prefers-color-scheme: dark)')
     colorSchemeMedia?.addEventListener?.('change', scheduleSyncTheme)
 
-    let sweepTimer = null
+    function onRouteOrWake(windowMs = OBSERVER_WINDOW_MS) {
+      if (location.href !== lastHref) {
+        failedSlotParent = null
+        failedSlotAt = 0
+        failedSlotCount = 0
+        lastHref = location.href
+      }
+      const state = runMountCheck(true)
+      if (state !== 'inline') startWatchWindow(windowMs)
+    }
 
     function startObservers() {
-      if (observersActive) return
-      observersActive = true
-      if (document.body) {
-        domObserver.observe(document.body, { childList: true, subtree: true })
-        themeObserver.observe(document.body, {
+      if (!themeObserverActive) {
+        themeObserverActive = true
+        // 移除高频触发的 style 属性监听，仅监听实际主题 class / data-theme 变更
+        if (document.body) {
+          themeObserver.observe(document.body, {
+            attributes: true,
+            attributeFilter: ['class', 'data-theme', 'data-color-scheme']
+          })
+        }
+        themeObserver.observe(document.documentElement, {
           attributes: true,
-          attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme']
+          attributeFilter: ['class', 'data-theme', 'data-color-scheme']
         })
       }
-      themeObserver.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ['class', 'style', 'data-theme', 'data-color-scheme']
-      })
       if (!sweepTimer) {
         sweepTimer = setInterval(() => {
-          if (document.visibilityState === 'visible') ensureMounts(true)
+          if (document.visibilityState !== 'visible') return
+          sweepTick += 1
+          if (location.href !== lastHref) {
+            onRouteOrWake(OBSERVER_WINDOW_MS)
+            return
+          }
+          if (hostEl && !hostEl.isConnected) {
+            runMountCheck(false)
+          }
+          // 内嵌稳态下优先只查零回流的 isConnected，降低强制重排频率
+          if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1') {
+            if (sweepTick % VISIBILITY_CHECK_EVERY === 0) {
+              const state = runMountCheck(true)
+              if (state !== 'inline') startWatchWindow(OBSERVER_WINDOW_MS)
+            }
+            return
+          }
+          runMountCheck(false)
         }, SWEEP_MS)
       }
     }
 
     function stopObservers() {
-      observersActive = false
-      domObserver.disconnect()
-      themeObserver.disconnect()
-      if (domCheckTimer) {
-        clearTimeout(domCheckTimer)
-        domCheckTimer = null
+      stopDomObserver()
+      if (themeObserverActive) {
+        themeObserverActive = false
+        themeObserver.disconnect()
       }
-      if (domCheckRafId) {
-        cancelAnimationFrame(domCheckRafId)
-        domCheckRafId = 0
-      }
-      checkQueued = false
       if (themeRafId) {
         cancelAnimationFrame(themeRafId)
         themeRafId = 0
@@ -3457,6 +3657,13 @@
         sweepTimer = null
       }
     }
+
+    try {
+      const nav = rawWin?.navigation || window.navigation
+      if (nav && typeof nav.addEventListener === 'function') {
+        nav.addEventListener('navigatesuccess', () => onRouteOrWake(OBSERVER_WINDOW_MS))
+      }
+    } catch {}
 
     startObservers()
 
@@ -3472,36 +3679,49 @@
     )
 
     window.addEventListener(
-      'pageshow',
+      'beforeunload',
       () => {
-        if (!busy) clearAllResiduals()
-        startObservers()
-        syncTheme()
-        ensureMounts(true)
-        syncAllVerticalPositions()
+        clearAllResiduals()
+        stopObservers()
       },
       true
     )
 
     window.addEventListener(
-      'popstate',
+      'pageshow',
       () => {
-        if (!busy) {
-          clearAllResiduals()
-          hidePastePill()
-        }
-        ensureMounts(true)
+        if (!busy) clearAllResiduals()
+        startObservers()
+        syncTheme()
+        onRouteOrWake(OBSERVER_WINDOW_MS)
+        syncAllVerticalPositions()
       },
       true
     )
+
+    for (const evtName of ['popstate', 'hashchange']) {
+      window.addEventListener(
+        evtName,
+        () => {
+          if (!busy) {
+            clearAllResiduals()
+            hidePastePill()
+          }
+          onRouteOrWake(OBSERVER_WINDOW_MS)
+        },
+        true
+      )
+    }
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         if (!busy) clearAllResiduals()
         startObservers()
         syncTheme()
-        ensureMounts(true)
+        onRouteOrWake(OBSERVER_WINDOW_MS)
         syncAllVerticalPositions()
+      } else {
+        stopObservers()
       }
     })
 
@@ -3511,7 +3731,7 @@
     shadow.appendChild(sideTabBtn)
 
     syncModeUI()
-    ensureMounts(true)
+    onRouteOrWake(8000)
     requestAnimationFrame(syncAllVerticalPositions)
   }
 

@@ -1,43 +1,53 @@
-# BlockClip to ZIP 油猴脚本 (Tampermonkey Userscript)
+# BlockClip 配套油猴脚本集 (Tampermonkey Userscripts)
 
-专为 AI 网页对话端深度定制的代码还原、原生流式压缩打包与无闪烁秒传增强脚本，现已提供 **两套独立脚本**（各自拥有独立 DOM 宿主与偏好存储键，可按需同时安装、互不干扰）：
+专为 AI 网页对话端深度定制的 **四套独立油猴脚本**，覆盖 **Google Gemini / Google AI Studio** 与 **ChatGPT 网页版** 两大平台，支持「**BlockClip 代码目录树还原打包 ZIP/MD**」与「**剪贴板/长文本一键转文件秒传**」两类高频场景，且**同平台双脚本可同时开启、零冲突、零卡顿协同工作**。
 
-| 脚本文件 | 适配平台 | 版本 | 默认投递策略 |
-| :--- | :--- | :--- | :--- |
-| [`blockclip-to-zip.user.js`](./blockclip-to-zip.user.js) | **Google Gemini** (`gemini.google.com`) & **Google AI Studio** (`aistudio.google.com` / `ai.dev`) | `v3.1.2` | 粘贴优先（支持 粘贴 / 原生上传 / 自动兜底） |
-| [`blockclip-to-zip-chatgpt.user.js`](./blockclip-to-zip-chatgpt.user.js) | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.0.0` | **自动兜底**（按 粘贴 → 原生上传 → 拖放 三通道自动回退并记忆成功通道） |
+| 脚本文件 | 类型 | 适配平台 | 版本 | 默认投递策略 | 一键安装 / 源码 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| [`blockclip-to-zip.user.js`](./blockclip-to-zip.user.js) | **BlockClip to ZIP** | **Google Gemini** (`gemini.google.com`) & **Google AI Studio** (`aistudio.google.com` / `ai.dev`) | `v3.1.3` | 粘贴优先（支持 粘贴 / 原生上传 / 自动兜底） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/blockclip-to-zip.user.js) |
+| [`blockclip-to-zip-chatgpt.user.js`](./blockclip-to-zip-chatgpt.user.js) | **BlockClip to ZIP** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.1.0` | **自动兜底**（按 粘贴 → 原生上传 → 拖放 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/blockclip-to-zip-chatgpt.user.js) |
+| [`paste-as-file-gemini.user.js`](./paste-as-file-gemini.user.js) | **长文本转文件助手** | **Google Gemini** (`gemini.google.com`) & **Google AI Studio** (`aistudio.google.com` / `ai.dev`) | `v8.3.3` | 粘贴优先（支持 粘贴 / 拖拽 / 自动兜底） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/paste-as-file-gemini.user.js) |
+| [`paste-as-file-chatgpt.user.js`](./paste-as-file-chatgpt.user.js) | **长文本转文件助手** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.2.0` | **自动兜底**（按 文件框 → 粘贴 → 拖拽 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/paste-as-file-chatgpt.user.js) |
 
 ---
 
-## 🌟 核心特性
+## 🤝 同页双脚本零卡顿 & 零冲突协同架构
 
-### 1. 📂 目录层级还原与零 CDN 原生流式压缩引擎
-- **零外部依赖原生 DEFLATE 压缩**：内置浏览器原生 `CompressionStream('deflate-raw')` 流式压缩引擎（自动计算标准 CRC32 与 PKZIP 帧头，带 7-bit DOS 年份钳制与 4GB / 65535 文件上限校验），彻底摆脱第三方 CDN 依赖与沙箱卡死；不支持环境自动平滑降级为 `Native STORE`。
-- **智能 Markdown 切割与切片合并**：围栏感知解析器精准提取 `File: path/to/file.ext` 及其自适应反引号/波浪线围栏（忽略代码块内部的 `File:` 字样），自动净化路径穿越、还原深层目录结构，并将同一文件的多个片段（如 `lines 10-25`、`lines 50-80`）附带对应语言注释分隔合并入同一文件。
-- **双导出模式随心切换**：
-  - **📦 ZIP 压缩包模式**：自动还原完整目录树，适合 AI 理解项目工程结构。
-  - **📄 单文件 .md 模式**：自动构建带 ASCII 目录树与自适应围栏的代码合集包（Gemini 场景下可绕过单次 ZIP 文件数限制）。
+在同一个网页中同时启用「**BlockClip to ZIP**」与「**长文本转文件助手**」时，四套脚本均内置以下深度优化，彻底杜绝长对话流式输出时的页面卡顿与事件互抢：
 
-### 2. ⚡ 工具栏内嵌秒传 & 全程可视化进度 HUD
-- **工具栏原生内嵌按钮**：直接在聊天输入框底部工具栏内嵌 **`📦 粘贴为ZIP`** / **`📄 粘贴为MD`** 按钮（若插槽不可用或 React 重绘遮挡，自动平滑降级为可上下拖动的悬浮按钮，SPA 切对话自动重挂载）。
-- **多通道无闪烁附件投递**：
-  - **Gemini & AI Studio 版**：支持 **⚡ 粘贴（默认，零闪烁）** / **📂 原生上传** / **🔄 自动兜底**。
-  - **ChatGPT 专属版**：深度适配 React + ProseMirror 架构（`#prompt-textarea` `contenteditable` 与 `textarea` 回退），支持 **🔄 自动（默认，粘贴 → 原生上传 → 拖放三通道自动回退并记忆成功通道）**、**⚡ 粘贴**、**📂 原生上传**（兼容 React 原生 `HTMLInputElement.prototype.files` setter）、**🧲 拖放**（合成 `dragenter`/`dragover`/`drop` 并在失败时补发 `dragleave` 清理蒙层），且附件渲染校验严格排除输入框正文与自身 Shadow DOM，杜绝假阳性。
-- **全程可视化进度 HUD**：解析、压缩、上传每一阶段均有顶部毛玻璃进度条与百分比反馈，并自动跟随页面深浅色主题切换。
+1. **按需短窗 DOM 监听（告别常驻全树扫描）**：
+   - 不再在 `document.body` 上常驻全树 `MutationObserver`；仅在页面初始化、SPA 路由跳转（`navigatesuccess` / `popstate` / `hashchange`）或按钮失效时开启 5 秒短窗监听，工具栏内嵌按钮挂载稳定后立即 `disconnect()`。
+   - 巡检间隔收敛至 `3.5s`，内嵌稳态下仅执行零回流的 `isConnected` 检查，每 3 轮才执行一次可见性校验；标签页切到后台（`visibilitychange`）时自动暂停观察者与定时器。
+   - 主题监听器彻底移除高频触发的 `style` 属性监听（仅监听 `class` / `data-theme` / `data-color-scheme`），隐藏态关闭 `backdrop-filter` 避免额外合成层开销。
+2. **宿主隔离与附件检测互认（零假阳性）**：
+   - **Gemini / AI Studio 组**：`blockclip-to-zip-root` ↔ `gemini-txt-helper-host` 双向互认忽略；
+   - **ChatGPT 组**：`blockclip-to-zip-chatgpt-root` ↔ `chatgpt-txt-helper-host` 双向互认忽略；
+   - 附件挂载观察者优先锁定输入区局部容器，并严格排除自身宿主、对方脚本宿主与主输入框正文，避免把对方的 HUD 提示或粘贴正文误判为附件上传成功。
+3. **粘贴拦截智能分工**：
+   - 在对话框粘贴 **BlockClip 代码格式**（多文件 `File:` 或大体积单文件代码块）时，长文本助手自动识别并**放行**给 BlockClip 脚本打包还原目录树；
+   - 粘贴 **普通超长文本**（日志、报错堆栈、长文章等）时，BlockClip 脚本自动放行给长文本助手转为 `.txt`/`.md` 附件。
+4. **UI 位置与快捷键零冲突**：
+   - 侧边标签默认位置上下错开：`TXT 助手` 位于 `42%`，`ZIP 助手` 位于 `56%`（均可自由上下拖动记忆）；
+   - 快捷键完全错开：
+     - **BlockClip to ZIP**：`Alt + B`（开关面板）、`Alt + Shift + Z`（剪贴板一键打包秒传）
+     - **长文本转文件助手**：`Alt + T`（开关面板）、`Ctrl + Shift + V`（macOS 支持 `Cmd/Ctrl + Shift + V`）/ `Alt + Shift + V`（剪贴板一键转文件秒传）
 
-### 3. 🚀 极速直通、聊天框智能感知与自由拖动
-- **全键盘闭环**：
-  - **`Alt + Shift + Z`**：无需展开面板，直接读取剪贴板 -> 解析打包 -> 秒传附件（与 IDE 插件 `Alt+Shift+S` / `Alt+Shift+X` 无缝衔接）。
-  - **`Alt + B`**：一键展开 / 收起右侧 `ZIP 助手` 面板。
-  - **`Esc`**：快速收起面板（重命名输入框内按 `Esc` 仅取消重命名，兼容中文输入法组合态）。
-- **聊天框粘贴自动感知**：在对话框中直接粘贴多文件或大体积单文件 BlockClip 代码时，底部浮现 **`[ ⚡ 转为附件秒传 ]`** 胶囊（也可在偏好设置中开启“聊天框粘贴 BlockClip 自动转附件”，在 ChatGPT 中可抢先接管并避免自动转成普通 `pasted.txt`）。
-- **侧边标签与面板上下自由拖动**：按住右侧 `ZIP 助手` 侧边标签或面板标题栏可任意上下拖动并持久化记忆位置；卡片文件名支持瞬时重命名；面板内隔离 `Ctrl/Cmd+Enter` 防止误发对话消息。
+---
 
-### 4. 🛡️ 跨浏览器兼容与极致安全防线
-- **100% 兼容 Chrome / Edge / Firefox**：通过 `@grant unsafeWindow` 与 `cloneInto` 穿透 Firefox Xray Vision 沙箱。
-- **大文本内存直通**：文本超过 250 KB 自动走内存直通区，文本框仅渲染前 2400 字符预览，杜绝大文本 DOM 卡顿。
-- **敏感文件识别与一键排除**：自动标出 `.env`、私钥、证书文件（保留 `.env.example` 等安全模板），支持一键排除并立即锁态防抖重打包，杜绝误发敏感文件。
-- **100% 免疫 Trusted Types**：全量采用原生 DOM API 构建，零 `innerHTML`。
+## 🌟 核心特性一览
+
+### A. BlockClip to ZIP 系列（`blockclip-to-zip*.user.js`）
+- **零 CDN 原生流式 DEFLATE 压缩**：内置浏览器原生 `CompressionStream('deflate-raw')` 压缩引擎（标准 CRC32 / PKZIP 帧头 / 7-bit DOS 年份钳制 / 4GB 与 65535 文件上限校验），无外部依赖，不支持环境自动平滑降级为 `Native STORE`。
+- **围栏感知解析与切片合并**：精准识别 `File: path/to/file.ext` 与自适应反引号/波浪线围栏（忽略代码块内假 `File:` 与未闭合游离围栏），自动净化路径穿越、按目录层级还原，并自动合并同文件多个行号切片。
+- **双导出模式**：支持 **📦 ZIP 压缩包** 与 **📄 单文件 .md**（附带 ASCII 目录树与自适应反引号围栏，适合绕过平台单次文件数限制）。
+- **大文本内存直通 & 敏感文件防护**：超 250 KB 自动内存直通不阻塞文本框渲染；自动标出 `.env`、私钥、证书并支持一键排除重打包；64 KB 极速预检杜绝数 MB 普通文本粘贴卡顿。
+
+### B. 剪贴板/长文本转文件粘贴助手系列（`paste-as-file-*.user.js`）
+- **工具栏内嵌秒传 + 侧边悬浮面板**：在输入栏内嵌 **`📄 粘贴为文件`**（ChatGPT 版为 **`📄 文件`**）按钮，并配备右侧可拖动 `TXT 助手` 面板，支持自定义文件名与扩展名（`.txt` / `.md` / `.json` / `.csv` / `.py` / `.log`）。
+- **超长原生粘贴自动拦截**：在聊天框直接 `Ctrl+V` 超过阈值字数的普通文本时，自动拦截并转为文件附件（可自由配置字数阈值，范围 `200 ~ 200000`）。
+- **智能首行命名 & 安全清洗**：自动截取前 1024 字符首行生成安全文件名（Unicode 码点安全截断不劈断 Emoji，支持纯扩展名如 `.md` 快捷指定后缀）。
+- **多通道投递与防丢失校验**：粘贴 / 拖拽 / 原生文件框 / 自动兜底，并带附件挂载校验，杜绝静默失败丢失文本。
+- **100% 兼容 Trusted Types / 严格 CSP**：全原生 DOM + `adoptedStyleSheets` 构建，零 `innerHTML` / `eval` / 外部 CDN。
 
 ---
 
@@ -45,19 +55,7 @@
 
 1. **准备浏览器脚本管理器**：
    确保浏览器已安装 [Tampermonkey](https://www.tampermonkey.net/)、[Violentmonkey](https://violentmonkey.github.io/) 或 [ScriptCat](https://scriptcat.org/)。
-2. **按需安装对应平台脚本**：
-   - 打开脚本管理器控制面板，点击 **“新建脚本”**；
-   - **Gemini / AI Studio 用户**：复制 [`blockclip-to-zip.user.js`](./blockclip-to-zip.user.js) 的全部代码并粘贴保存；
-   - **ChatGPT 网页版用户**：复制 [`blockclip-to-zip-chatgpt.user.js`](./blockclip-to-zip-chatgpt.user.js) 的全部代码并粘贴保存。
-   - 两份脚本可同时安装，互不冲突。
-
----
-
-## 💡 使用指南
-
-| 场景 | 推荐操作 |
-| :--- | :--- |
-| **极速秒传（最推荐）** | 在 IDE 用 BlockClip 复制好代码后，切到 Gemini / AI Studio / ChatGPT，直接点击输入框旁的 **`📦 粘贴为ZIP`** 按钮或按 **`Alt + Shift + Z`**。 |
-| **精细筛选与重命名** | 点击屏幕右侧 **`ZIP 助手`** 标签（或按 **`Alt + B`**）展开面板，勾选/排除文件、修改附件文件名，再点 **“⚡ 一键添加到附件”** 或 **“💾 下载”**。 |
-| **聊天框直接 Ctrl+V** | 直接在对话框按 `Ctrl+V` 粘贴代码，点击底部弹出的 **`[ ⚡ 转为附件秒传 ]`** 胶囊（或在设置开启自动拦截转换）。 |
-| **绕过 ZIP 文件数限制** | 文件数量较多时，在面板顶部切换为 **`📄 单文件 .md`** 模式后秒传。 |
+2. **按需点击上方表格中的 Raw 直链安装**（或新建脚本复制对应 `.user.js` 源码保存）：
+   - **Gemini / AI Studio 常用组合**：`blockclip-to-zip.user.js` + `paste-as-file-gemini.user.js`
+   - **ChatGPT 网页版常用组合**：`blockclip-to-zip-chatgpt.user.js` + `paste-as-file-chatgpt.user.js`
+   - 四份脚本可全部同时安装，各自按域名隔离运行，互不冲突。
