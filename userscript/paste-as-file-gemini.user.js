@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         剪贴板/长文本转文件粘贴助手 (Gemini & AI Studio 全浏览器丝滑终极版 Pro)
 // @namespace    https://serdarvural.dev/userscripts
-// @version      8.3.3
+// @version      8.3.4
 // @description  全原生 DOM 构建(100% 兼容 TrustedHTML CSP)：融合【内嵌一键秒传】+【右侧悬浮面板】+【原生超长粘贴自动转附件】+【与 BlockClip 双脚本防卡顿协同】，支持粘贴模式(零遮罩闪烁)/拖拽模式/自动兜底切换与防丢失挂载校验。
 // @author       Serdar Vural / 六月的雨
 // @license      MIT
@@ -48,7 +48,7 @@
   const MAX_AUTO_THRESHOLD = 200000
 
   const defaultConfig = {
-    uploadMode: 'paste', // 'paste' (粘贴模式，零闪烁) | 'drop' (拖拽模式) | 'auto' (自动检测兜底)
+    uploadMode: 'auto', // 'paste' (粘贴模式，零闪烁) | 'drop' (拖拽模式) | 'auto' (首选粘贴并自动兜底)
     lastStrategy: 'paste', // 自动模式下记住上次成功通道
     autoIntercept: true, // 是否开启原生 Ctrl+V 超长文本自动转文件
     threshold: 4000, // 自动转文件字数阈值
@@ -102,15 +102,15 @@
       '💡 提示：Firefox 下按 Ctrl+Shift+V 可免点第二次直接秒传；或在 about:config 将 dom.events.testing.asyncClipboard 设为 true 永久解锁鼠标一键秒传。'
   }
 
-  const SINGLE_MODE_VERIFY_MS = 850
-  const PRIMARY_TIMEOUT_MS = 1200
-  const FALLBACK_TIMEOUT_MS = 600
-  const SWEEP_MS = 3500
-  const VISIBILITY_CHECK_EVERY = 3
-  const OBSERVER_THROTTLE_MS = 350
-  const OBSERVER_WINDOW_MS = 5000
-  const FAILED_SLOT_BASE_COOLDOWN_MS = 3000
-  const FAILED_SLOT_MAX_COOLDOWN_MS = 60000
+  const SINGLE_MODE_VERIFY_MS = 1200
+  const PRIMARY_TIMEOUT_MS = 1300
+  const FALLBACK_TIMEOUT_MS = 650
+  const SWEEP_MS = 1200
+  const VISIBILITY_CHECK_EVERY = 5
+  const OBSERVER_THROTTLE_MS = 250
+  const OBSERVER_WINDOW_MS = 4000
+  const FAILED_SLOT_BASE_COOLDOWN_MS = 2000
+  const FAILED_SLOT_MAX_COOLDOWN_MS = 6000
 
   let ffTipShown = false
   let busy = false
@@ -286,7 +286,10 @@
 
       findUploadScope: (editor) => {
         const explicit =
-          editor.closest('input-container') || editor.closest('.input-area-container') || editor.closest('form')
+          editor.closest('input-container') ||
+          editor.closest('fieldset') ||
+          editor.closest('form') ||
+          editor.closest('.input-area-container')
         if (explicit) return explicit
 
         let el = editor
@@ -797,7 +800,9 @@
   // ------------------------------------------------------------------
   const PREVIEW_SEL = [
     'uploader-file-preview',
+    'file-preview',
     '[data-test-id*="file-preview"]',
+    '[data-test-id*="attachment"]',
     'ms-prompt-media',
     'ms-file-chip',
     'ms-media-chip',
@@ -1358,7 +1363,7 @@
       },
       [
         'Gemini / AI Studio 转文件助手',
-        h('small', { text: 'v8.3.3', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+        h('small', { text: 'v8.3.4', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
       ]
     )
 
@@ -1755,69 +1760,65 @@
       })
     })
 
-    // PointerEvent + setPointerCapture：支持触摸、失焦清理与键盘可达性
+    // PointerEvent + setPointerCapture：拖动松手严格抑制后续 click，单点/键盘统一走 click 打开面板
     let suppressClickUntil = 0
     toggleBtn.addEventListener('pointerdown', (e) => {
       if (e.pointerType === 'mouse' && e.button !== 0) return
-      e.preventDefault()
+      const pointerId = e.pointerId
       const startY = e.clientY
       const startTop = toggleBtn.getBoundingClientRect().top
       let moved = false
       let lastDraggedPx = ''
       let finished = false
       try {
-        toggleBtn.setPointerCapture(e.pointerId)
+        toggleBtn.setPointerCapture(pointerId)
       } catch {}
 
       const onMove = (moveEvt) => {
+        if (moveEvt.pointerId !== pointerId) return
         const deltaY = moveEvt.clientY - startY
-        if (Math.abs(deltaY) > 4) moved = true
+        if (!moved && Math.abs(deltaY) > 4) moved = true
         if (!moved) return
-        const maxTop = Math.max(48, window.innerHeight - 100)
+        moveEvt.preventDefault()
+        const maxTop = Math.max(40, window.innerHeight - (toggleBtn.offsetHeight || 84) - 16)
         const newTop = Math.min(Math.max(40, startTop + deltaY), maxTop)
         lastDraggedPx = `${Math.round(newTop)}px`
         toggleBtn.style.top = clampTopCss(lastDraggedPx)
       }
 
-      const detach = () => {
+      const finish = () => {
+        if (finished) return
+        finished = true
         toggleBtn.removeEventListener('pointermove', onMove)
-        toggleBtn.removeEventListener('pointerup', onUp)
-        toggleBtn.removeEventListener('pointercancel', onCancel)
-        window.removeEventListener('blur', onCancel)
-      }
-
-      const onUp = () => {
-        if (finished) return
-        finished = true
-        detach()
-        if (moved && lastDraggedPx) {
-          config.btnTop = lastDraggedPx
-          saveConfig()
-        } else {
-          suppressClickUntil = Date.now() + 400
-          openPanel()
-        }
-      }
-
-      const onCancel = () => {
-        if (finished) return
-        finished = true
-        detach()
-        if (moved && lastDraggedPx) {
-          config.btnTop = lastDraggedPx
-          saveConfig()
+        toggleBtn.removeEventListener('pointerup', finish)
+        toggleBtn.removeEventListener('pointercancel', finish)
+        toggleBtn.removeEventListener('lostpointercapture', finish)
+        window.removeEventListener('blur', finish)
+        try {
+          if (toggleBtn.hasPointerCapture?.(pointerId)) toggleBtn.releasePointerCapture(pointerId)
+        } catch {}
+        if (moved) {
+          suppressClickUntil = performance.now() + 400
+          if (lastDraggedPx) {
+            config.btnTop = lastDraggedPx
+            saveConfig()
+          }
         }
       }
 
       toggleBtn.addEventListener('pointermove', onMove)
-      toggleBtn.addEventListener('pointerup', onUp)
-      toggleBtn.addEventListener('pointercancel', onCancel)
-      window.addEventListener('blur', onCancel)
+      toggleBtn.addEventListener('pointerup', finish)
+      toggleBtn.addEventListener('pointercancel', finish)
+      toggleBtn.addEventListener('lostpointercapture', finish)
+      window.addEventListener('blur', finish)
     })
 
     toggleBtn.addEventListener('click', (e) => {
       e.preventDefault()
-      if (Date.now() < suppressClickUntil) return
+      if (performance.now() < suppressClickUntil) {
+        suppressClickUntil = 0
+        return
+      }
       openPanel()
     })
 
@@ -2046,6 +2047,35 @@
     return slot
   }
 
+  function tryMountInline(slot, existingFloatBtn = null) {
+    if (!slot) return false
+    const btn = createButton()
+    const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
+    styleInline(btn)
+    try {
+      slot.parent.insertBefore(btn, before)
+    } catch {
+      try {
+        btn.remove()
+      } catch {}
+    }
+    if (btn.isConnected && isVisibleOnce(btn)) {
+      if (existingFloatBtn) existingFloatBtn.remove()
+      failedSlotParent = null
+      failedSlotAt = 0
+      failedSlotCount = 0
+      cachedBtn = btn
+      return true
+    }
+    try {
+      btn.remove()
+    } catch {}
+    failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
+    failedSlotParent = slot.parent
+    failedSlotAt = Date.now()
+    return false
+  }
+
   function ensureButton(verifyVisibility = false) {
     const mountParent = document.body || document.documentElement
     if (host && mountParent && !host.isConnected) {
@@ -2053,9 +2083,7 @@
     }
 
     if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1') {
-      if (!verifyVisibility || isVisibleOnce(cachedBtn)) {
-        return 'inline'
-      }
+      if (!verifyVisibility || isVisibleOnce(cachedBtn)) return 'inline'
       cachedBtn.remove()
       cachedBtn = null
     }
@@ -2070,82 +2098,28 @@
     }
 
     const existing = cachedBtn?.isConnected ? cachedBtn : document.getElementById(BUTTON_ID)
-    let slot = null
-
     if (existing) {
       if (existing.dataset.floating === '1') {
-        slot = usableSlot(editor)
-        if (!slot) {
-          cachedBtn = existing
-          return 'floating'
-        }
-        // 先用探针试探内嵌，成功后再移除浮动按钮，避免失败时删建 document.body 节点引发抖动与互相唤醒
-        const probe = createButton()
-        const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
-        styleInline(probe)
-        try {
-          slot.parent.insertBefore(probe, before)
-        } catch {
-          try {
-            probe.remove()
-          } catch {}
-        }
-        if (probe.isConnected && isVisibleOnce(probe)) {
-          existing.remove()
-          failedSlotParent = null
-          failedSlotAt = 0
-          failedSlotCount = 0
-          cachedBtn = probe
-          return 'inline'
-        }
-        try {
-          probe.remove()
-        } catch {}
-        failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
-        failedSlotParent = slot.parent
-        failedSlotAt = Date.now()
+        const slot = usableSlot(editor)
+        if (slot && tryMountInline(slot, existing)) return 'inline'
         cachedBtn = existing
         return 'floating'
-      } else if (isVisibleOnce(existing)) {
+      }
+      if (isVisibleOnce(existing)) {
         cachedBtn = existing
         return 'inline'
       }
       existing.remove()
     }
 
-    if (!slot) slot = usableSlot(editor)
-    const btn = createButton()
+    if (tryMountInline(usableSlot(editor))) return 'inline'
 
-    if (slot) {
-      const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
-      styleInline(btn)
-      try {
-        slot.parent.insertBefore(btn, before)
-      } catch {
-        try {
-          btn.remove()
-        } catch {}
-      }
-      if (btn.isConnected && isVisibleOnce(btn)) {
-        failedSlotParent = null
-        failedSlotAt = 0
-        failedSlotCount = 0
-        cachedBtn = btn
-        return 'inline'
-      }
-      try {
-        btn.remove()
-      } catch {}
-      failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
-      failedSlotParent = slot.parent
-      failedSlotAt = Date.now()
-    }
-
-    styleFloating(btn)
-    btn.dataset.floating = '1'
+    const floatBtn = createButton()
+    styleFloating(floatBtn)
+    floatBtn.dataset.floating = '1'
     if (mountParent) {
-      mountParent.appendChild(btn)
-      cachedBtn = btn
+      mountParent.appendChild(floatBtn)
+      cachedBtn = floatBtn
     }
     return 'floating'
   }
@@ -2254,6 +2228,8 @@
       let lastCheckTime = 0
       let observerActive = false
       let observerSleepTimer = null
+      let routeClickTimer = null
+      let forceWatchUntil = 0
       let sweepTimer = null
       let sweepTick = 0
       let lastHref = location.href
@@ -2263,6 +2239,11 @@
           clearTimeout(observerSleepTimer)
           observerSleepTimer = null
         }
+        if (routeClickTimer) {
+          clearTimeout(routeClickTimer)
+          routeClickTimer = null
+        }
+        forceWatchUntil = 0
         if (observerActive) {
           observer.disconnect()
           observerActive = false
@@ -2278,9 +2259,14 @@
         checkQueued = false
       }
 
-      function startWatchWindow(durationMs = OBSERVER_WINDOW_MS) {
+      function isInlineHealthy() {
+        return Boolean(cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1' && (!host || host.isConnected))
+      }
+
+      function startWatchWindow(durationMs = OBSERVER_WINDOW_MS, force = false) {
         if (document.visibilityState !== 'visible' || !document.body) return
-        if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1' && (!host || host.isConnected)) {
+        if (force) forceWatchUntil = Math.max(forceWatchUntil, performance.now() + durationMs)
+        if (!force && performance.now() >= forceWatchUntil && isInlineHealthy()) {
           stopObserver()
           return
         }
@@ -2294,16 +2280,17 @@
 
       function runMountCheck(verifyVisibility = false) {
         const state = ensureButton(verifyVisibility)
-        if (state === 'inline') {
+        if (state === 'inline' && performance.now() >= forceWatchUntil) {
           stopObserver()
         }
         return state
       }
 
-      // 仅在需要挂载/切换路由时短窗监听 DOM，挂载成功或超时即刻断开，避免长对话与流式输出时常驻全树监听拖慢页面
+      // 仅在需要挂载/切换路由时短窗监听 DOM，切页强守窗内若按钮被框架卸载则毫秒级重挂
       const observer = new MutationObserver(() => {
-        if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1' && (!host || host.isConnected)) {
-          stopObserver()
+        const inForceWindow = performance.now() < forceWatchUntil
+        if (isInlineHealthy()) {
+          if (!inForceWindow) stopObserver()
           return
         }
         if (checkQueued) return
@@ -2319,23 +2306,28 @@
             checkQueued = false
             lastCheckTime = performance.now()
             const state = runMountCheck(false)
-            if (state === 'inline' || (state === 'floating' && failedSlotCount > 0)) {
+            if (
+              performance.now() >= forceWatchUntil &&
+              (state === 'inline' || (state === 'floating' && failedSlotCount > 0))
+            ) {
               stopObserver()
             }
           })
         }, delay)
       })
 
-      function onRouteOrWake(windowMs = OBSERVER_WINDOW_MS) {
-        if (location.href !== lastHref) {
+      function onRouteOrWake(windowMs = OBSERVER_WINDOW_MS, force = false) {
+        const hrefChanged = location.href !== lastHref
+        if (hrefChanged) {
           failedSlotParent = null
           failedSlotAt = 0
           failedSlotCount = 0
           lastHref = location.href
         }
+        const needForce = force || hrefChanged
         const state = runMountCheck(true)
-        if (state !== 'inline') {
-          startWatchWindow(windowMs)
+        if (needForce || state !== 'inline') {
+          startWatchWindow(windowMs, needForce)
         }
       }
 
@@ -2346,7 +2338,7 @@
           sweepTick += 1
 
           if (location.href !== lastHref) {
-            onRouteOrWake(OBSERVER_WINDOW_MS)
+            onRouteOrWake(OBSERVER_WINDOW_MS, true)
             return
           }
 
@@ -2358,12 +2350,15 @@
           if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1') {
             if (sweepTick % VISIBILITY_CHECK_EVERY === 0) {
               const state = runMountCheck(true)
-              if (state !== 'inline') startWatchWindow(OBSERVER_WINDOW_MS)
+              if (state !== 'inline') startWatchWindow(OBSERVER_WINDOW_MS, false)
             }
             return
           }
 
-          runMountCheck(false)
+          const state = runMountCheck(false)
+          if (state !== 'inline' && failedSlotCount === 0) {
+            startWatchWindow(OBSERVER_WINDOW_MS, false)
+          }
         }, SWEEP_MS)
       }
 
@@ -2377,9 +2372,24 @@
       try {
         const nav = rawWin?.navigation || window.navigation
         if (nav && typeof nav.addEventListener === 'function') {
-          nav.addEventListener('navigatesuccess', () => onRouteOrWake(OBSERVER_WINDOW_MS))
+          nav.addEventListener('navigatesuccess', () => onRouteOrWake(OBSERVER_WINDOW_MS, true))
         }
       } catch {}
+
+      document.addEventListener(
+        'click',
+        (e) => {
+          const target = e.target
+          if (!isElement(target) || isEventFromHost(e)) return
+          if (!target.closest('a[href], [role="link"], nav button, aside button')) return
+          if (routeClickTimer) clearTimeout(routeClickTimer)
+          routeClickTimer = setTimeout(() => {
+            routeClickTimer = null
+            onRouteOrWake(OBSERVER_WINDOW_MS, true)
+          }, 160)
+        },
+        true
+      )
 
       for (const evtName of ['pagehide', 'beforeunload']) {
         window.addEventListener(
@@ -2453,8 +2463,10 @@
       return isNode(e.target) && host.contains(e.target)
     }
 
-    function isBlockClipInstalled() {
-      return Boolean(document.getElementById(BLOCKCLIP_HOST_ID))
+    // 仅当 BlockClip 宿主存在且明确开启了「聊天框粘贴自动转附件」时，才将 BlockClip 文本交由其自动接管
+    function isBlockClipAutoInterceptEnabled() {
+      const bcHost = document.getElementById(BLOCKCLIP_HOST_ID)
+      return Boolean(bcHost && bcHost.dataset.bcAutoIntercept === '1')
     }
 
     function isEditableElement(el) {
@@ -2508,13 +2520,13 @@
         if (e.isTrusted && performance.now() < nativePasteArmedUntil) {
           disarmNativePaste()
           const cd = e.clipboardData
-          if (clipboardHasFile(cd)) return
+          const text = cd ? cd.getData('text/plain') : ''
+          if (clipboardHasFile(cd) && !text.trim()) return
 
           e.preventDefault()
           e.stopPropagation()
           e.stopImmediatePropagation()
 
-          const text = cd ? cd.getData('text/plain') : ''
           attachTextAsFile(text)
           return
         }
@@ -2522,22 +2534,28 @@
         // 情况 2：网页原生粘贴超长文本自动转附件（严格限定仅当焦点在主对话编辑器内时生效）
         if (!config.autoIntercept || !e.isTrusted) return
         const cd = e.clipboardData
-        if (!cd || clipboardHasFile(cd)) return
+        if (!cd) return
 
         const text = cd.getData('text/plain')
+        // 仅当纯文本未达阈值时放行文件/截图；若纯文本本身超长（如 Word/WPS/网页附带预览图），仍应转为文件附件
         if (!text || text.length < config.threshold) return
 
-        // 若页面同时安装了 BlockClip 脚本且粘贴内容为 BlockClip 代码格式，自动放行避免冲突
-        if (isBlockClipInstalled() && looksLikeBlockClipText(text)) return
+        // 仅当 BlockClip 已开启「聊天框粘贴自动转附件」且文本为 BlockClip 格式时放行，避免双放行导致长文糊进输入框
+        if (isBlockClipAutoInterceptEnabled() && looksLikeBlockClipText(text)) return
 
         const editor = SITE.findEditor()
         if (!editor) return
 
         const active = document.activeElement
         const target = e.target
+        let inPath = false
+        try {
+          inPath = Boolean(e.composedPath?.().includes(editor))
+        } catch {}
         const inEditor =
           editor === active ||
           editor === target ||
+          inPath ||
           (active && editor.contains(active)) ||
           (isNode(target) && editor.contains(target))
         if (!inEditor) return

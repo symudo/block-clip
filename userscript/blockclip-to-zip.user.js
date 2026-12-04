@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BlockClip to ZIP for Gemini & AI Studio (丝滑无闪烁 Pro)
 // @namespace    https://github.com/symudo/block-clip
-// @version      3.1.3
+// @version      3.1.4
 // @description  将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置原生流式 DEFLATE 压缩引擎(零CDN/彻底修复沙箱卡死)，融合【工具栏内嵌秒传】+【全程可视化进度 HUD】+【粘贴无闪烁/原生Input/自动兜底】+【聊天框自动转附件】+【侧边栏与面板上下自由拖动】+【双脚本防卡顿协同】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
 // @author       六月的雨
 // @license      MIT
@@ -31,16 +31,16 @@
   const LARGE_TEXT_THRESHOLD = 250 * 1024
   const SINGLE_FILE_INTERCEPT_MIN_CHARS = 4096
   const PREVIEW_CHAR_LIMIT = 2400
-  const SINGLE_MODE_VERIFY_MS = 850
-  const PRIMARY_TIMEOUT_MS = 1200
+  const SINGLE_MODE_VERIFY_MS = 1200
+  const PRIMARY_TIMEOUT_MS = 1300
   const FALLBACK_TIMEOUT_MS = 650
   const POST_INJECT_CLEANUP_MS = 800
-  const SWEEP_MS = 3500
-  const VISIBILITY_CHECK_EVERY = 3
-  const OBSERVER_THROTTLE_MS = 350
-  const OBSERVER_WINDOW_MS = 5000
-  const FAILED_SLOT_BASE_COOLDOWN_MS = 3000
-  const FAILED_SLOT_MAX_COOLDOWN_MS = 60000
+  const SWEEP_MS = 1200
+  const VISIBILITY_CHECK_EVERY = 5
+  const OBSERVER_THROTTLE_MS = 250
+  const OBSERVER_WINDOW_MS = 4000
+  const FAILED_SLOT_BASE_COOLDOWN_MS = 2000
+  const FAILED_SLOT_MAX_COOLDOWN_MS = 6000
   const DRAG_THRESHOLD_PX = 5
   const ZIP_MAX_ENTRIES = 65535
   const ZIP_MAX_UINT32 = 0xffffffff
@@ -54,6 +54,8 @@
     window.wrappedJSObject ||
     window
   const unwrap = (el) => (el?.wrappedJSObject ? el.wrappedJSObject : el)
+  const isNode = (n) => Boolean(n) && typeof n.nodeType === 'number'
+  const isElement = (n) => isNode(n) && n.nodeType === 1
   const SHARED_ENCODER = new TextEncoder()
 
   const VALID_UPLOAD_MODES = new Set(['paste', 'input', 'auto'])
@@ -142,11 +144,11 @@
       if (child === undefined || child === null || child === false) continue
       if (typeof child === 'string' || typeof child === 'number') {
         el.appendChild(document.createTextNode(String(child)))
-      } else if (child instanceof Node) {
+      } else if (isNode(child)) {
         el.appendChild(child)
       } else if (Array.isArray(child)) {
         for (const item of child) {
-          if (item instanceof Node) el.appendChild(item)
+          if (isNode(item)) el.appendChild(item)
           else if (item !== undefined && item !== null && item !== false) {
             el.appendChild(document.createTextNode(String(item)))
           }
@@ -1507,18 +1509,17 @@
     const txtHelperHost = document.getElementById(TXT_HELPER_HOST_ID)
     const txtHelperBtn = document.getElementById(TXT_HELPER_BTN_ID)
 
-    const isNodeSafe = (n) => Boolean(n) && typeof n.nodeType === 'number'
     const isInsideIgnored = (node) =>
       Boolean(
         node &&
-          ((hostEl && (node === hostEl || (isNodeSafe(node) && hostEl.contains(node)))) ||
-            (selfInlineBtn && (node === selfInlineBtn || (isNodeSafe(node) && selfInlineBtn.contains(node)))) ||
-            (txtHelperHost && (node === txtHelperHost || (isNodeSafe(node) && txtHelperHost.contains(node)))) ||
-            (txtHelperBtn && (node === txtHelperBtn || (isNodeSafe(node) && txtHelperBtn.contains(node)))) ||
-            (editor && (node === editor || (isNodeSafe(node) && editor.contains(node)))))
+          ((hostEl && (node === hostEl || (isNode(node) && hostEl.contains(node)))) ||
+            (selfInlineBtn && (node === selfInlineBtn || (isNode(node) && selfInlineBtn.contains(node)))) ||
+            (txtHelperHost && (node === txtHelperHost || (isNode(node) && txtHelperHost.contains(node)))) ||
+            (txtHelperBtn && (node === txtHelperBtn || (isNode(node) && txtHelperBtn.contains(node)))) ||
+            (editor && (node === editor || (isNode(node) && editor.contains(node)))))
       )
 
-    const isInsideScope = (node) => Boolean(!scope || (isNodeSafe(node) && scope.contains(node)))
+    const isInsideScope = (node) => Boolean(!scope || (isNode(node) && scope.contains(node)))
     const matchesText = (txt) =>
       Boolean(txt && ((fileName && txt.includes(fileName)) || (effectiveStem && txt.includes(effectiveStem))))
 
@@ -1908,9 +1909,14 @@
         syncTheme()
       })
     }
+    function syncAutoInterceptAttr() {
+      hostEl.dataset.bcAutoIntercept = prefs.autoInterceptChatPaste ? '1' : '0'
+    }
     syncTheme()
+    syncAutoInterceptAttr()
 
     let isOpen = false
+    let autoCloseTimer = null
     let isTreeExpanded = false
     let rawTextMemory = null
     let parsedFiles = []
@@ -1957,6 +1963,7 @@
       let startY = 0
       let startCenterY = 0
       let dragged = false
+      let suppressClickUntil = 0
 
       handleEl.addEventListener('pointerdown', (e) => {
         if (e.button !== 0 && e.pointerType === 'mouse') return
@@ -2000,10 +2007,8 @@
         pointerId = null
         if (dragged) {
           targetEl.classList.remove('dragging')
+          suppressClickUntil = performance.now() + 350
           handleEl.dataset.bcSuppressClick = '1'
-          setTimeout(() => {
-            delete handleEl.dataset.bcSuppressClick
-          }, 0)
           savePrefs(prefs)
           if (typeof onDragEnd === 'function') onDragEnd()
         }
@@ -2016,11 +2021,12 @@
       handleEl.addEventListener(
         'click',
         (e) => {
-          if (handleEl.dataset.bcSuppressClick === '1') {
+          if (performance.now() < suppressClickUntil || handleEl.dataset.bcSuppressClick === '1') {
+            suppressClickUntil = 0
+            delete handleEl.dataset.bcSuppressClick
             e.preventDefault()
             e.stopPropagation()
             e.stopImmediatePropagation()
-            delete handleEl.dataset.bcSuppressClick
           }
         },
         true
@@ -2439,7 +2445,8 @@
       makeSettingToggle('注入附件成功后自动收起面板', 'autoCloseAfterInject'),
       makeSettingToggle(
         IS_FIREFOX ? '聊天框粘贴 BlockClip 自动转附件（Firefox 推荐）' : '聊天框粘贴 BlockClip 自动转附件',
-        'autoInterceptChatPaste'
+        'autoInterceptChatPaste',
+        () => syncAutoInterceptAttr()
       )
     )
 
@@ -2718,7 +2725,9 @@
           2400
         )
         if (prefs.autoCloseAfterInject && isOpen) {
-          setTimeout(() => {
+          if (autoCloseTimer) clearTimeout(autoCloseTimer)
+          autoCloseTimer = setTimeout(() => {
+            autoCloseTimer = null
             setPanelOpen(false)
             const editor = SITE.findEditor()
             if (editor) {
@@ -3137,7 +3146,7 @@
         safeEl('span', { className: 'bc-drag-hint' }, '⋮⋮'),
         safeEl('span', { className: 'bc-title' }, '📦 BlockClip to ZIP'),
         safeEl('span', { className: 'bc-tag' }, IS_AISTUDIO ? 'AI Studio' : 'Gemini'),
-        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.3')
+        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.4')
       ),
       safeEl('div', { className: 'bc-actions' }, settingsBtn, clearBtn, closeBtn)
     )
@@ -3205,6 +3214,10 @@
     }
 
     function setPanelOpen(nextOpen) {
+      if (autoCloseTimer) {
+        clearTimeout(autoCloseTimer)
+        autoCloseTimer = null
+      }
       isOpen = Boolean(nextOpen)
       if (isOpen) {
         syncTheme()
@@ -3320,6 +3333,35 @@
       return slot
     }
 
+    function tryMountInline(slot, existingFloatBtn = null) {
+      if (!slot) return false
+      const btn = createInlineButton()
+      const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
+      styleInlineBtn(btn)
+      try {
+        slot.parent.insertBefore(btn, before)
+      } catch {
+        try {
+          btn.remove()
+        } catch {}
+      }
+      if (btn.isConnected && isVisibleOnce(btn)) {
+        if (existingFloatBtn) existingFloatBtn.remove()
+        failedSlotParent = null
+        failedSlotAt = 0
+        failedSlotCount = 0
+        cachedInlineBtn = btn
+        return true
+      }
+      try {
+        btn.remove()
+      } catch {}
+      failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
+      failedSlotParent = slot.parent
+      failedSlotAt = Date.now()
+      return false
+    }
+
     function ensureMounts(verifyVisibility = false) {
       const mountParent = document.body || document.documentElement
       if (hostEl && mountParent && !hostEl.isConnected) mountParent.appendChild(hostEl)
@@ -3340,75 +3382,21 @@
       }
 
       const existing = cachedInlineBtn?.isConnected ? cachedInlineBtn : document.getElementById(INLINE_BTN_ID)
-      let slot = null
-
       if (existing) {
         if (existing.dataset.floating === '1') {
-          slot = usableSlot(editor)
-          if (!slot) {
-            cachedInlineBtn = existing
-            return 'floating'
-          }
-          const probe = createInlineButton()
-          const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
-          styleInlineBtn(probe)
-          try {
-            slot.parent.insertBefore(probe, before)
-          } catch {
-            try {
-              probe.remove()
-            } catch {}
-          }
-          if (probe.isConnected && isVisibleOnce(probe)) {
-            existing.remove()
-            failedSlotParent = null
-            failedSlotAt = 0
-            failedSlotCount = 0
-            cachedInlineBtn = probe
-            return 'inline'
-          }
-          try {
-            probe.remove()
-          } catch {}
-          failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
-          failedSlotParent = slot.parent
-          failedSlotAt = Date.now()
+          const slot = usableSlot(editor)
+          if (slot && tryMountInline(slot, existing)) return 'inline'
           cachedInlineBtn = existing
           return 'floating'
-        } else if (isVisibleOnce(existing)) {
+        }
+        if (isVisibleOnce(existing)) {
           cachedInlineBtn = existing
           return 'inline'
         }
         existing.remove()
       }
 
-      if (!slot) slot = usableSlot(editor)
-
-      if (slot) {
-        const btn = createInlineButton()
-        const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
-        styleInlineBtn(btn)
-        try {
-          slot.parent.insertBefore(btn, before)
-        } catch {
-          try {
-            btn.remove()
-          } catch {}
-        }
-        if (btn.isConnected && isVisibleOnce(btn)) {
-          failedSlotParent = null
-          failedSlotAt = 0
-          failedSlotCount = 0
-          cachedInlineBtn = btn
-          return 'inline'
-        }
-        try {
-          btn.remove()
-        } catch {}
-        failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
-        failedSlotParent = slot.parent
-        failedSlotAt = Date.now()
-      }
+      if (tryMountInline(usableSlot(editor))) return 'inline'
 
       const floatBtn = createInlineButton()
       styleFloatingBtn(floatBtn)
@@ -3430,7 +3418,7 @@
           if (path.includes(hostEl) || path.includes(unwrap(hostEl))) return true
         }
       } catch {}
-      return e.target instanceof Node && hostEl.contains(e.target)
+      return isNode(e.target) && hostEl.contains(e.target)
     }
 
     window.addEventListener(
@@ -3465,11 +3453,7 @@
       (e) => {
         if (isDispatchingSynthetic || !e.isTrusted || isEventFromHost(e)) return
         const cd = e.clipboardData
-        const hasNativeFile =
-          !cd ||
-          Boolean(cd.files && cd.files.length > 0) ||
-          Boolean(cd.items && Array.from(cd.items).some((it) => it && it.kind === 'file'))
-        if (hasNativeFile) return
+        if (!cd) return
         const text = cd.getData('text/plain')
         const probe = estimateBlockClipForChat(text)
         if (!probe.match) return
@@ -3478,11 +3462,16 @@
         if (!editor) return
         const active = document.activeElement
         const target = e.target
+        let inPath = false
+        try {
+          inPath = Boolean(e.composedPath?.().includes(editor))
+        } catch {}
         const inEditor =
           editor === active ||
           editor === target ||
+          inPath ||
           (active && editor.contains(active)) ||
-          (target instanceof Node && editor.contains(target))
+          (isNode(target) && editor.contains(target))
         if (!inEditor) return
 
         if (prefs.autoInterceptChatPaste) {
@@ -3516,6 +3505,8 @@
     let lastCheckTime = 0
     let domObserverActive = false
     let domObserverSleepTimer = null
+    let routeClickTimer = null
+    let forceWatchUntil = 0
     let themeObserverActive = false
     let sweepTimer = null
     let sweepTick = 0
@@ -3526,6 +3517,11 @@
         clearTimeout(domObserverSleepTimer)
         domObserverSleepTimer = null
       }
+      if (routeClickTimer) {
+        clearTimeout(routeClickTimer)
+        routeClickTimer = null
+      }
+      forceWatchUntil = 0
       if (domObserverActive) {
         domObserver.disconnect()
         domObserverActive = false
@@ -3541,9 +3537,14 @@
       checkQueued = false
     }
 
-    function startWatchWindow(durationMs = OBSERVER_WINDOW_MS) {
+    function isInlineHealthy() {
+      return Boolean(cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1' && hostEl.isConnected)
+    }
+
+    function startWatchWindow(durationMs = OBSERVER_WINDOW_MS, force = false) {
       if (document.visibilityState !== 'visible' || !document.body) return
-      if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1' && hostEl.isConnected) {
+      if (force) forceWatchUntil = Math.max(forceWatchUntil, performance.now() + durationMs)
+      if (!force && performance.now() >= forceWatchUntil && isInlineHealthy()) {
         stopDomObserver()
         return
       }
@@ -3557,14 +3558,15 @@
 
     function runMountCheck(verifyVisibility = false) {
       const state = ensureMounts(verifyVisibility)
-      if (state === 'inline') stopDomObserver()
+      if (state === 'inline' && performance.now() >= forceWatchUntil) stopDomObserver()
       return state
     }
 
-    // 仅在需要挂载/切换路由时短窗监听 DOM，挂载成功或进入冷却即刻断开，避免长对话与流式输出时常驻全树监听拖慢页面
+    // 仅在需要挂载/切换路由时短窗监听 DOM，切页强守窗内若按钮被框架卸载则毫秒级重挂
     const domObserver = new MutationObserver(() => {
-      if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1' && hostEl.isConnected) {
-        stopDomObserver()
+      const inForceWindow = performance.now() < forceWatchUntil
+      if (isInlineHealthy()) {
+        if (!inForceWindow) stopDomObserver()
         return
       }
       if (checkQueued) return
@@ -3578,7 +3580,10 @@
           checkQueued = false
           lastCheckTime = performance.now()
           const state = runMountCheck(false)
-          if (state === 'inline' || (state === 'floating' && failedSlotCount > 0)) {
+          if (
+            performance.now() >= forceWatchUntil &&
+            (state === 'inline' || (state === 'floating' && failedSlotCount > 0))
+          ) {
             stopDomObserver()
           }
         })
@@ -3592,15 +3597,17 @@
     const colorSchemeMedia = window.matchMedia?.('(prefers-color-scheme: dark)')
     colorSchemeMedia?.addEventListener?.('change', scheduleSyncTheme)
 
-    function onRouteOrWake(windowMs = OBSERVER_WINDOW_MS) {
-      if (location.href !== lastHref) {
+    function onRouteOrWake(windowMs = OBSERVER_WINDOW_MS, force = false) {
+      const hrefChanged = location.href !== lastHref
+      if (hrefChanged) {
         failedSlotParent = null
         failedSlotAt = 0
         failedSlotCount = 0
         lastHref = location.href
       }
+      const needForce = force || hrefChanged
       const state = runMountCheck(true)
-      if (state !== 'inline') startWatchWindow(windowMs)
+      if (needForce || state !== 'inline') startWatchWindow(windowMs, needForce)
     }
 
     function startObservers() {
@@ -3623,7 +3630,7 @@
           if (document.visibilityState !== 'visible') return
           sweepTick += 1
           if (location.href !== lastHref) {
-            onRouteOrWake(OBSERVER_WINDOW_MS)
+            onRouteOrWake(OBSERVER_WINDOW_MS, true)
             return
           }
           if (hostEl && !hostEl.isConnected) {
@@ -3633,11 +3640,14 @@
           if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1') {
             if (sweepTick % VISIBILITY_CHECK_EVERY === 0) {
               const state = runMountCheck(true)
-              if (state !== 'inline') startWatchWindow(OBSERVER_WINDOW_MS)
+              if (state !== 'inline') startWatchWindow(OBSERVER_WINDOW_MS, false)
             }
             return
           }
-          runMountCheck(false)
+          const state = runMountCheck(false)
+          if (state !== 'inline' && failedSlotCount === 0) {
+            startWatchWindow(OBSERVER_WINDOW_MS, false)
+          }
         }, SWEEP_MS)
       }
     }
@@ -3661,15 +3671,34 @@
     try {
       const nav = rawWin?.navigation || window.navigation
       if (nav && typeof nav.addEventListener === 'function') {
-        nav.addEventListener('navigatesuccess', () => onRouteOrWake(OBSERVER_WINDOW_MS))
+        nav.addEventListener('navigatesuccess', () => onRouteOrWake(OBSERVER_WINDOW_MS, true))
       }
     } catch {}
+
+    document.addEventListener(
+      'click',
+      (e) => {
+        const target = e.target
+        if (!isElement(target) || isEventFromHost(e)) return
+        if (!target.closest('a[href], [role="link"], nav button, aside button')) return
+        if (routeClickTimer) clearTimeout(routeClickTimer)
+        routeClickTimer = setTimeout(() => {
+          routeClickTimer = null
+          onRouteOrWake(OBSERVER_WINDOW_MS, true)
+        }, 160)
+      },
+      true
+    )
 
     startObservers()
 
     window.addEventListener(
       'pagehide',
       (e) => {
+        if (autoCloseTimer) {
+          clearTimeout(autoCloseTimer)
+          autoCloseTimer = null
+        }
         clearAllResiduals()
         hidePastePill()
         stopObservers()

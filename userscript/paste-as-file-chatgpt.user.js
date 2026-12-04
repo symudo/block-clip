@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         剪贴板/长文本转文件粘贴助手 (ChatGPT 网页版 Pro)
 // @namespace    https://chatgpt.com/userscripts
-// @version      1.2.0
+// @version      1.2.1
 // @description  把剪贴板或长文本一键变成文件附件塞进 ChatGPT 输入框：内嵌一键秒传 + 右侧悬浮面板 + 原生超长粘贴自动转附件 + 双脚本协同防卡顿。纯原生 DOM 构建，兼容 Trusted Types / 严格 CSP；支持 粘贴 / 拖拽 / 文件框 / 自动兜底 四种投递模式与防丢失挂载校验。
 // @author       Serdar Vural / 六月的雨
 // @license      MIT
@@ -17,106 +17,14 @@
 // ==/UserScript==
 
 /*
- * ─────────────────────────────────────────────────────────────────────────────
- * 快捷键
- *   Ctrl/Cmd + Shift + V   把剪贴板文本直接转成文件附件塞进输入框（无需点第二次）
- *                          ⚠️ macOS 上 Cmd+Shift+V 系统默认是「粘贴并匹配样式」，
- *                          本脚本会把它接管为「转文件」；想保留系统行为请用
- *                          Ctrl+Shift+V 或 Alt+Shift+V，或直接点面板按钮。
- *   Alt + Shift + V        主动读取剪贴板（剪贴板 API 通道，绕过原生粘贴事件）
- *   Alt + T                打开 / 关闭右侧「TXT 助手」面板
- *   Ctrl/Cmd + Enter       面板内：把面板里的文本转成文件
- *   Esc                    关闭面板
+ * 快捷键：
+ *   Ctrl/Cmd + Shift + V  将剪贴板文本转为文件附件上传
+ *   Alt + Shift + V       主动读取剪贴板并上传
+ *   Alt + T               打开 / 关闭右侧「TXT 助手」面板
+ *   Ctrl/Cmd + Enter      面板内直接转换并上传
+ *   Esc                   关闭面板
  *
- * 投递模式（面板内可切换，选择会持久化到 localStorage）
- *   ⚡ 粘贴   向编辑器派发带 File 的 paste 事件（零遮罩闪烁，最快）
- *   🖱️ 拖拽   向 composer 派发 dragenter/dragover/drop 事件
- *   📎 文件框 直接给 ChatGPT 的 input[type=file] 赋值并触发 change（最稳）
- *   🔄 自动   按 文件框 → 粘贴 → 拖拽 顺序尝试，成功一次后记住顺序
- *
- * ── v1.1.0 修复清单（对应代码内 [FIX-xx] 标记）────────────────────────────────
- *  [FIX-01] waitForAttachment 改为「附件数量快照 + 名字令牌」双判据，修掉假阳性与
- *           同名重传必失败（假阴性 → 重复上传）；监听范围收缩到 composer，另设
- *           一个只认结构特征的轻量全局观察者。
- *  [FIX-02] 派发器统一返回 { ok, release }，派发失败立刻 cancel() 观察者，不再干等；
- *           清理改为「每次投递独立定时器 + 统一 flush」，消除 cleanupTimer 互相覆盖。
- *  [FIX-03] pickFileInput 过滤 disabled / 仅媒体类型，并加最低分门槛。
- *  [FIX-04] busy 锁前移到读剪贴板之前，堵住授权弹窗期间的并发空窗。
- *  [FIX-05] macOS 不再走「借道原生 paste」（Ctrl+Shift+V 在 mac 上不产生 paste 事件），
- *           直接走剪贴板 API；Windows/Linux 增加迟到事件吞并窗口，修 120ms 竞态漏字。
- *  [FIX-06] 样式注入改用 adoptedStyleSheets，真正兼容严格 style-src。
- *  [FIX-07] 超长粘贴拦截补 cd.items 文件检查；busy 时不再 preventDefault 吞掉粘贴。
- *  [FIX-08] ensureButton 正常使用 verifyVisibility、删除死代码、插入包 try/catch。
- *  [FIX-09] 文件名清洗（自定义名同样过非法字符）、扩展名正则要求含字母、按码点截断。
- *  [FIX-10] findSlot / findDropTarget 改为以当前 editor 为锚点查找。
- *  [FIX-11] Esc 忽略输入法组合态与 <select>，删除面板内重复的 Esc 死代码。
- *  [FIX-12] drop 派发拆分构造与派发，失败不重投；异常统一收敛为 false。
- *  [FIX-13] 面板自动关闭定时器可取消，快速重开不会被误关。
- *  [FIX-14] localStorage 配置逐字段白名单归一化；阈值下限与 min 属性统一为 200。
- *  [FIX-15] 跨 realm 判定改用 nodeType，不再依赖 instanceof Node。
- *  [FIX-16] 悬浮标签改用 PointerEvent + setPointerCapture，补键盘可达性与失焦清理。
- *  [FIX-17] formatBytes 改纯码点循环，零内存分配；watchUploadIdle 增加出现宽限期。
- *  [FIX-18] 面板补 colorScheme，暗色下原生下拉/滚动条同步；切主题自动重绘。
- *  [FIX-19] GM 剪贴板通道失败时降级到 navigator.clipboard。
- *  [FIX-20] rAF 与 setTimeout 竞速，后台标签页不会长期占用 busy 锁。
- *
- * ── v1.1.1 修复清单（针对 v1.1.0 的回归与遗留）────────────────────────────────
- *  [FIX-21] 通道记忆真正落地：lastStrategy 写入配置，auto 模式优先复用它。
- *  [FIX-22] Shadow DOM 内聚焦时 document.activeElement 只返回宿主，Esc 的
- *           <select> 判定失效；改用穿透 shadowRoot.activeElement 的 deepActiveElement()。
- *  [FIX-23] 补回 ClipboardEvent 忽略 opts.clipboardData 时的 items.add(file) 兜底。
- *  [FIX-24] 恢复 isDispatchingSynthetic 同步防重入锁（重构时被删成死变量）。
- *  [FIX-25] 派发回退前先释放上一次创建的 DataTransfer，修 payload 泄漏。
- *  [FIX-26] drop 只在 drop 事件真的派发成功时才置 dispatched。
- *  [FIX-27] 文件框模式把「files 赋值成功」与「change 派发成功」分开判定。
- *  [FIX-28] waitForAttachment：补 attributes 变更分支；排除输入框内部文本变更
- *           （智能命名取正文首行，误粘贴会 100% 命中 nameToken 造成假阳性）。
- *  [FIX-29] 超时兜底改用「属性命中数量 > 基线」，同名旧芯片不再误报成功。
- *  [FIX-30] waiter.cancel() 走 finish(false)，promise 不再永久 pending。
- *  [FIX-31] 纯扩展名输入（.md）在清洗前判定，直接作为目标扩展名；名字按码点截断。
- *  [FIX-32] 补主题变更监听，面板打开期间切主题会实时重绘（兑现 FIX-18 的承诺）。
- *  [FIX-33] 收紧 swallowUntil：情况 1 不再设窗口、情况 0 吞一次即清零、带文件永不吞、
- *           窗口从 900ms 收到 400ms。
- *  [FIX-34] 非 macOS 只认 Ctrl，避免把 Win+Shift+V 当触发键。
- *  [FIX-35] 读剪贴板前先校验输入框，非对话页不再先弹授权再报错；读取期间按钮置灰。
- *  [FIX-36] ensureButton 去掉重复 remove 与冗余 current 分支。
- *  [FIX-37] findSlot 的全局兜底限定为同一表单，避免跨表单取按钮。
- *  [FIX-38] GM 剪贴板返回空串时不再无谓降级（否则会被误报为「被拒绝」）。
- *
- * ── v1.1.2 修复清单（第三轮审查：残留小 bug + 细节打磨）────────────────────────
- *  [FIX-39] FIX-35 的回归：读剪贴板拿到空串时 attachTextAsFile 在 try 之前就 return，
- *           按钮永久卡在 opacity 0.5。抽 setBtnBusy()，前置校验移入 try，统一走 finally。
- *  [FIX-40] DataTransfer 残留：paste 通道里引擎自建的 clipboardData 未纳入 release()；
- *           且 paste/drop 两次 attempt 全失败时调用方不释放 payload。两处都补齐。
- *  [FIX-41] waitForAttachment：旧芯片被 React 重新挂载（节点身份不变）会命中 attrSel
- *           判成功。改为「基线芯片 WeakSet 快照」，只认快照之外的新芯片；容器级文本
- *           命中也必须伴随新芯片。
- *  [FIX-42] PURE_EXT_RE 允许纯数字后缀，与 hasRealExtension 对齐为「字母开头」。
- *  [FIX-43] 面板手动切模式时同步写回 config.lastStrategy，切回 auto 刷新后不跳通道。
- *  [FIX-44] 主题监听按 lastAppliedDark 去重：body 的无关 style 变动不再触发重绘。
- *
- * ── v1.1.3 修复清单（第四轮审查：FIX-41 收紧过度导致的假阴性）──────────────────
- *  [FIX-45] FIX-41 把判据收得太狠：附件卡片若只是一组 Tailwind div（无 data-testid、
- *           无 title/aria-label，只有文件名文本），结构判据全为 false → 直接 return false，
- *           文本判据永远走不到。auto 模式于是连投三次并报「未检测到附件挂载」。
- *           改为：派发前先用 TreeWalker 数一遍「命中文件名的文本节点」得到基线，
- *           ① 基线为 0（首次上传）时，新节点里出现文件名即算成功，不要求任何选择器；
- *           ② 基线 > 0（同名重传）时，只认文本节点数量增长，旧卡片重挂载不会误判；
- *           ③ 全局观察者收窄为「名字对得上的芯片」，不再认全页面无名字的附件样式节点。
- *  [FIX-46] dispatchDropEvent 的 window 回退写在了 catch 里，但 attempt 内部已把
- *           DragEvent 构造/派发异常吃掉，不会抛出来 → 回退永不触发。改为按 dispatched
- *           标志在 try/catch 外回退。
- *
- * ── v1.2.0 修复与性能协同升级清单 ────────────────────────────────────────────
- *  [FIX-47] 双脚本防卡顿架构：常驻全树 MutationObserver 改为 5s 短窗按需监听，
- *           稳态仅查零回流 isConnected，SWEEP_MS=3500 + VISIBILITY_CHECK_EVERY=3，
- *           指数退避冷却与探针式内嵌升级，切后台/卸载时暂停全部观察者与定时器。
- *  [FIX-48] 与 BlockClip ChatGPT 版双向零冲突：互认 blockclip-to-zip-chatgpt-root，
- *           附件检测严格排除自身与 BlockClip 宿主节点；原生超长粘贴自动放行 BlockClip 文本。
- *  [FIX-49] 移除 themeObserver 对高频 body.style 的监听；keydown 修饰键判定提前到
- *           SITE.findEditor() 之前避免普通打字字母 v 触发重排；修复 defaultConfig 引用污染、
- *           浮动按钮残留 inline hover 回调以及引号属性选择器转义边界。
- * ─────────────────────────────────────────────────────────────────────────────
+ * 投递模式：⚡ 粘贴 | 🖱️ 拖拽 | 📎 文件框 | 🔄 自动（默认，文件框 → 粘贴 → 拖拽）
  */
 
 ;(() => {
@@ -207,15 +115,15 @@
       '💡 提示：Firefox 下按 Ctrl+Shift+V 可免点第二次直接秒传；或在 about:config 将 dom.events.testing.asyncClipboard 设为 true 永久解锁鼠标一键秒传。'
   }
 
-  const SINGLE_MODE_VERIFY_MS = 900
+  const SINGLE_MODE_VERIFY_MS = 1200
   const PRIMARY_TIMEOUT_MS = 1400
   const FALLBACK_TIMEOUT_MS = 700
-  const SWEEP_MS = 3500
-  const VISIBILITY_CHECK_EVERY = 3
-  const OBSERVER_THROTTLE_MS = 350
-  const OBSERVER_WINDOW_MS = 5000
-  const FAILED_SLOT_BASE_COOLDOWN_MS = 3000
-  const FAILED_SLOT_MAX_COOLDOWN_MS = 60000
+  const SWEEP_MS = 1200
+  const VISIBILITY_CHECK_EVERY = 5
+  const OBSERVER_THROTTLE_MS = 250
+  const OBSERVER_WINDOW_MS = 4000
+  const FAILED_SLOT_BASE_COOLDOWN_MS = 2000
+  const FAILED_SLOT_MAX_COOLDOWN_MS = 6000
   const MIN_AUTO_THRESHOLD = 200
   const MAX_AUTO_THRESHOLD = 200000
 
@@ -392,7 +300,7 @@
         return lastVisible(EDITOR_SELECTORS, '[role="search"]')
       },
 
-      // [FIX-10] 以当前 editor 为锚点定位插槽，避免多表单场景下按钮错位
+      // 优先锚定稳定容器（不随空框/有字或切对话卸载），回退到按钮父级
       findSlot: (editor) => {
         const scope =
           composerScopeOf(editor) ||
@@ -400,6 +308,32 @@
           document.querySelector('main form') ||
           document.body
         const excludeSelfSel = `#${BUTTON_ID}, #${BLOCKCLIP_BTN_ID}`
+        const validParent = (parent) =>
+          Boolean(parent && isVisibleOnce(parent) && parent !== editor && !editor?.contains(parent))
+
+        const footerActions = firstVisible(['[data-testid="composer-footer-actions"]'], excludeSelfSel, scope)
+        if (footerActions && validParent(footerActions)) {
+          return { parent: footerActions, before: null }
+        }
+
+        const trailingActions = firstVisible(['[data-testid="composer-trailing-actions"]'], excludeSelfSel, scope)
+        if (trailingActions && validParent(trailingActions)) {
+          return { parent: trailingActions, before: trailingActions.firstElementChild }
+        }
+
+        const plusBtn = firstVisible(
+          [
+            '#composer-plus-btn',
+            'button[data-testid="composer-plus-btn"]',
+            'button[aria-label="Add photos and files"]',
+            'button[aria-label="添加照片和文件"]'
+          ],
+          excludeSelfSel,
+          scope
+        )
+        if (plusBtn && validParent(plusBtn.parentElement)) {
+          return { parent: plusBtn.parentElement, before: plusBtn.nextElementSibling }
+        }
 
         const groups = [
           [
@@ -413,16 +347,9 @@
             'button[data-testid="composer-speech-button"]',
             'button[aria-label="Start dictation"]',
             'button[aria-label="开始听写"]'
-          ],
-          [
-            'button[data-testid="composer-plus-btn"]',
-            'button[aria-label="Add photos and files"]',
-            'button[aria-label="添加照片和文件"]'
           ]
         ]
 
-        // [FIX-37] 作用域内找不到时才退回全局，且必须属于同一个表单，
-        // 避免多表单/弹窗场景下把别处的按钮当成插槽
         const editorForm = editor ? editor.closest('form') : null
         const globalFallback = (sels) => {
           for (const sel of sels) {
@@ -438,7 +365,7 @@
 
         for (const sels of groups) {
           const el = firstVisible(sels, excludeSelfSel, scope) || globalFallback(sels)
-          if (el?.parentElement && isVisibleOnce(el.parentElement)) {
+          if (el && validParent(el.parentElement)) {
             return { parent: el.parentElement, before: el }
           }
         }
@@ -1270,8 +1197,17 @@
     }
   }
 
-  // 上传进度跟踪（[FIX-17] 给进度条 1.5s 出现宽限，且只看 scope 内部）
+  // 上传进度跟踪（可取消，避免切页/卸载/连续上传后定时器残留）
+  let uploadIdleTimer = null
+  function cancelUploadIdle() {
+    if (uploadIdleTimer) {
+      clearTimeout(uploadIdleTimer)
+      uploadIdleTimer = null
+    }
+  }
+
   function watchUploadIdle(scope, fileName) {
+    cancelUploadIdle()
     if (!scope || !scope.isConnected) return
     const started = performance.now()
     const hasProgress = () => {
@@ -1285,6 +1221,7 @@
 
     let seenProgress = false
     const tick = () => {
+      uploadIdleTimer = null
       if (!scope.isConnected) return
       const elapsed = performance.now() - started
       if (hasProgress()) {
@@ -1293,12 +1230,11 @@
         notify(`✅ 上传完成：${fileName}`, 'info', 1500)
         return
       }
-      // 1.5s 内始终没有进度条：说明上传极快或该站点不暴露进度，静默退出
       if (!seenProgress && elapsed > 1500) return
       if (elapsed > 30000) return
-      setTimeout(tick, 350)
+      uploadIdleTimer = setTimeout(tick, 350)
     }
-    setTimeout(tick, 300)
+    uploadIdleTimer = setTimeout(tick, 300)
   }
 
   // ------------------------------------------------------------------
@@ -1654,7 +1590,7 @@
       },
       [
         'ChatGPT 转文件助手',
-        h('small', { text: 'v1.2.0', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+        h('small', { text: 'v1.2.1', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
       ]
     )
 
@@ -2064,13 +2000,12 @@
       })
     })
 
-    // [FIX-16] PointerEvent + setPointerCapture：支持触摸、失焦可清理、键盘可达
+    // PointerEvent + setPointerCapture：拖动松手严格抑制后续 click，单点/键盘统一走 click 打开面板
     let suppressClickUntil = 0
 
     toggleBtn.addEventListener('pointerdown', (e) => {
       if (e.pointerType === 'mouse' && e.button !== 0) return
-      e.preventDefault()
-
+      const pointerId = e.pointerId
       const startY = e.clientY
       const startTop = toggleBtn.getBoundingClientRect().top
       let moved = false
@@ -2078,60 +2013,55 @@
       let finished = false
 
       try {
-        toggleBtn.setPointerCapture(e.pointerId)
+        toggleBtn.setPointerCapture(pointerId)
       } catch {}
 
       const onMove = (moveEvt) => {
+        if (moveEvt.pointerId !== pointerId) return
         const deltaY = moveEvt.clientY - startY
-        if (Math.abs(deltaY) > 4) moved = true
+        if (!moved && Math.abs(deltaY) > 4) moved = true
         if (!moved) return
-        // 视口过矮时也不会算出负数把按钮顶出屏幕
-        const maxTop = Math.max(48, window.innerHeight - 100)
+        moveEvt.preventDefault()
+        const maxTop = Math.max(40, window.innerHeight - (toggleBtn.offsetHeight || 84) - 16)
         const newTop = Math.min(Math.max(40, startTop + deltaY), maxTop)
         lastDraggedPx = `${Math.round(newTop)}px`
         toggleBtn.style.top = clampTopCss(lastDraggedPx)
       }
 
-      const detach = () => {
+      const finish = () => {
+        if (finished) return
+        finished = true
         toggleBtn.removeEventListener('pointermove', onMove)
-        toggleBtn.removeEventListener('pointerup', onUp)
-        toggleBtn.removeEventListener('pointercancel', onCancel)
-        window.removeEventListener('blur', onCancel)
-      }
-
-      const onUp = () => {
-        if (finished) return
-        finished = true
-        detach()
-        if (moved && lastDraggedPx) {
-          config.btnTop = lastDraggedPx
-          saveConfig()
-        } else {
-          suppressClickUntil = Date.now() + 400
-          openPanel()
-        }
-      }
-
-      const onCancel = () => {
-        if (finished) return
-        finished = true
-        detach()
-        if (moved && lastDraggedPx) {
-          config.btnTop = lastDraggedPx
-          saveConfig()
+        toggleBtn.removeEventListener('pointerup', finish)
+        toggleBtn.removeEventListener('pointercancel', finish)
+        toggleBtn.removeEventListener('lostpointercapture', finish)
+        window.removeEventListener('blur', finish)
+        try {
+          if (toggleBtn.hasPointerCapture?.(pointerId)) toggleBtn.releasePointerCapture(pointerId)
+        } catch {}
+        if (moved) {
+          suppressClickUntil = performance.now() + 400
+          if (lastDraggedPx) {
+            config.btnTop = lastDraggedPx
+            saveConfig()
+          }
         }
       }
 
       toggleBtn.addEventListener('pointermove', onMove)
-      toggleBtn.addEventListener('pointerup', onUp)
-      toggleBtn.addEventListener('pointercancel', onCancel)
-      window.addEventListener('blur', onCancel)
+      toggleBtn.addEventListener('pointerup', finish)
+      toggleBtn.addEventListener('pointercancel', finish)
+      toggleBtn.addEventListener('lostpointercapture', finish)
+      window.addEventListener('blur', finish)
     })
 
-    // 键盘 Tab 聚焦后 Enter / Space 也能打开
+    // 鼠标单点、触摸轻点、键盘 Tab + Enter/Space 统一由此打开
     toggleBtn.addEventListener('click', (e) => {
       e.preventDefault()
-      if (Date.now() < suppressClickUntil) return
+      if (performance.now() < suppressClickUntil) {
+        suppressClickUntil = 0
+        return
+      }
       openPanel()
     })
 
@@ -2361,7 +2291,36 @@
     return slot
   }
 
-  // [FIX-08][FIX-36][FIX-47] 稳态零回流短路 + 探针式内嵌升级（不抖动 document.body）+ 同表单校验
+  function tryMountInline(slot, existingFloatBtn = null) {
+    if (!slot) return false
+    const btn = createButton()
+    const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
+    styleInline(btn)
+    try {
+      slot.parent.insertBefore(btn, before)
+    } catch {
+      try {
+        btn.remove()
+      } catch {}
+    }
+    if (btn.isConnected && isVisibleOnce(btn)) {
+      if (existingFloatBtn) existingFloatBtn.remove()
+      failedSlotParent = null
+      failedSlotAt = 0
+      failedSlotCount = 0
+      cachedBtn = btn
+      return true
+    }
+    try {
+      btn.remove()
+    } catch {}
+    failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
+    failedSlotParent = slot.parent
+    failedSlotAt = Date.now()
+    return false
+  }
+
+  // 稳态零回流短路 + 探针式内嵌升级 + 同表单校验
   function ensureButton(verifyVisibility = false) {
     const mountParent = document.body || document.documentElement
     if (host && mountParent && !host.isConnected) {
@@ -2376,7 +2335,6 @@
     const editorForm = editor ? editor.closest('form') : null
     let existing = cachedBtn?.isConnected ? cachedBtn : document.getElementById(BUTTON_ID)
 
-    // 编辑器不存在（非对话页 / 组件重渲染中）时清掉可能残留的按钮
     if (!editor) {
       if (existing) {
         existing.remove()
@@ -2385,7 +2343,6 @@
       return 'none'
     }
 
-    // 内嵌按钮仍然在位：巡检模式校验同表单与可见性，避免旧表单残留
     if (existing && existing.dataset.floating !== '1') {
       const sameForm = !editorForm || existing.closest('form') === editorForm
       if (sameForm && (!verifyVisibility || isVisibleOnce(existing))) {
@@ -2397,77 +2354,21 @@
       cachedBtn = null
     }
 
-    let slot = null
-
     if (existing) {
-      // 浮动按钮：先用探针试探内嵌，成功后再移除浮动按钮，避免失败时删建 document.body 节点引发双脚本互相唤醒
-      slot = usableSlot(editor)
-      if (!slot) {
-        cachedBtn = existing
-        return 'floating'
-      }
-      const probe = createButton()
-      const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
-      styleInline(probe)
-      try {
-        slot.parent.insertBefore(probe, before)
-      } catch {
-        try {
-          probe.remove()
-        } catch {}
-      }
-      if (probe.isConnected && isVisibleOnce(probe)) {
-        existing.remove()
-        failedSlotParent = null
-        failedSlotAt = 0
-        failedSlotCount = 0
-        cachedBtn = probe
-        return 'inline'
-      }
-      try {
-        probe.remove()
-      } catch {}
-      failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
-      failedSlotParent = slot.parent
-      failedSlotAt = Date.now()
+      const slot = usableSlot(editor)
+      if (slot && tryMountInline(slot, existing)) return 'inline'
       cachedBtn = existing
       return 'floating'
     }
 
-    if (!slot) slot = usableSlot(editor)
-    const btn = createButton()
+    if (tryMountInline(usableSlot(editor))) return 'inline'
 
-    if (slot) {
-      const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
-      styleInline(btn)
-      try {
-        slot.parent.insertBefore(btn, before)
-      } catch {
-        // React 正在 reconcile 时插入可能抛错，退回浮动按钮
-        try {
-          btn.remove()
-        } catch {}
-      }
-      if (btn.isConnected && isVisibleOnce(btn)) {
-        failedSlotParent = null
-        failedSlotAt = 0
-        failedSlotCount = 0
-        cachedBtn = btn
-        return 'inline'
-      }
-      try {
-        btn.remove()
-      } catch {}
-      failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
-      failedSlotParent = slot.parent
-      failedSlotAt = Date.now()
-    }
-
-    styleFloating(btn)
-    btn.dataset.floating = '1'
+    const floatBtn = createButton()
+    styleFloating(floatBtn)
+    floatBtn.dataset.floating = '1'
     if (mountParent) {
-      mountParent.appendChild(btn)
-      cachedBtn = btn
+      mountParent.appendChild(floatBtn)
+      cachedBtn = floatBtn
     }
     return 'floating'
   }
@@ -2491,6 +2392,8 @@
       let lastCheckTime = 0
       let observerActive = false
       let observerSleepTimer = null
+      let routeClickTimer = null
+      let forceWatchUntil = 0
       let sweepTimer = null
       let sweepTick = 0
       let lastHref = location.href
@@ -2512,6 +2415,11 @@
           clearTimeout(observerSleepTimer)
           observerSleepTimer = null
         }
+        if (routeClickTimer) {
+          clearTimeout(routeClickTimer)
+          routeClickTimer = null
+        }
+        forceWatchUntil = 0
         clearPendingCheck()
         if (observerActive) {
           observer.disconnect()
@@ -2519,9 +2427,14 @@
         }
       }
 
-      function startWatchWindow(durationMs = OBSERVER_WINDOW_MS) {
+      function isInlineHealthy() {
+        return Boolean(cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1' && (!host || host.isConnected))
+      }
+
+      function startWatchWindow(durationMs = OBSERVER_WINDOW_MS, force = false) {
         if (document.visibilityState !== 'visible' || !document.body) return
-        if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1' && (!host || host.isConnected)) {
+        if (force) forceWatchUntil = Math.max(forceWatchUntil, performance.now() + durationMs)
+        if (!force && performance.now() >= forceWatchUntil && isInlineHealthy()) {
           stopObserver()
           return
         }
@@ -2535,14 +2448,15 @@
 
       function runMountCheck(verifyVisibility = false) {
         const state = ensureButton(verifyVisibility)
-        if (state === 'inline') stopObserver()
+        if (state === 'inline' && performance.now() >= forceWatchUntil) stopObserver()
         return state
       }
 
-      // 仅在需要挂载/切换路由时短窗监听 DOM，挂载成功或进入冷却即刻断开，避免长对话与流式输出时常驻全树监听拖慢页面
+      // 仅在需要挂载/切对话时短窗监听 DOM；切对话强守窗内若 React 卸载旧按钮则毫秒级重挂
       const observer = new MutationObserver(() => {
-        if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1' && (!host || host.isConnected)) {
-          stopObserver()
+        const inForceWindow = performance.now() < forceWatchUntil
+        if (isInlineHealthy()) {
+          if (!inForceWindow) stopObserver()
           return
         }
         if (checkQueued) return
@@ -2558,22 +2472,28 @@
             checkQueued = false
             lastCheckTime = performance.now()
             const state = runMountCheck(false)
-            if (state === 'inline' || (state === 'floating' && failedSlotCount > 0)) {
+            if (
+              performance.now() >= forceWatchUntil &&
+              (state === 'inline' || (state === 'floating' && failedSlotCount > 0))
+            ) {
               stopObserver()
             }
           })
         }, delay)
       })
 
-      function onRouteOrWake(windowMs = OBSERVER_WINDOW_MS) {
-        if (location.href !== lastHref) {
+      function onRouteOrWake(windowMs = OBSERVER_WINDOW_MS, force = false) {
+        const hrefChanged = location.href !== lastHref
+        if (hrefChanged) {
           lastHref = location.href
           failedSlotParent = null
           failedSlotAt = 0
           failedSlotCount = 0
+          cancelUploadIdle()
         }
+        const needForce = force || hrefChanged
         const state = runMountCheck(true)
-        if (state !== 'inline') startWatchWindow(windowMs)
+        if (needForce || state !== 'inline') startWatchWindow(windowMs, needForce)
       }
 
       function startSweep() {
@@ -2582,7 +2502,7 @@
           if (document.visibilityState !== 'visible') return
           sweepTick += 1
           if (location.href !== lastHref) {
-            onRouteOrWake(OBSERVER_WINDOW_MS)
+            onRouteOrWake(OBSERVER_WINDOW_MS, true)
             return
           }
           if (host && !host.isConnected) {
@@ -2592,13 +2512,13 @@
           if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1') {
             if (sweepTick % VISIBILITY_CHECK_EVERY === 0) {
               const state = runMountCheck(true)
-              if (state !== 'inline') startWatchWindow(OBSERVER_WINDOW_MS)
+              if (state !== 'inline') startWatchWindow(OBSERVER_WINDOW_MS, false)
             }
             return
           }
           const state = runMountCheck(false)
           if (state !== 'inline' && failedSlotCount === 0) {
-            startWatchWindow(OBSERVER_WINDOW_MS)
+            startWatchWindow(OBSERVER_WINDOW_MS, false)
           }
         }, SWEEP_MS)
       }
@@ -2613,14 +2533,30 @@
       try {
         const nav = rawWin?.navigation || window.navigation
         if (nav && typeof nav.addEventListener === 'function') {
-          nav.addEventListener('navigatesuccess', () => onRouteOrWake(OBSERVER_WINDOW_MS))
+          nav.addEventListener('navigatesuccess', () => onRouteOrWake(OBSERVER_WINDOW_MS, true))
         }
       } catch {}
+
+      document.addEventListener(
+        'click',
+        (e) => {
+          const target = e.target
+          if (!isElement(target) || isEventFromHost(e)) return
+          if (!target.closest('a[href], [role="link"], nav button, aside button')) return
+          if (routeClickTimer) clearTimeout(routeClickTimer)
+          routeClickTimer = setTimeout(() => {
+            routeClickTimer = null
+            onRouteOrWake(OBSERVER_WINDOW_MS, true)
+          }, 160)
+        },
+        true
+      )
 
       for (const evtName of ['pagehide', 'beforeunload']) {
         window.addEventListener(
           evtName,
           () => {
+            cancelUploadIdle()
             clearAllResiduals()
             stopObserver()
             stopSweep()
@@ -2691,8 +2627,10 @@
       return isNode(e.target) && host.contains(e.target)
     }
 
-    function isBlockClipInstalled() {
-      return Boolean(document.getElementById(BLOCKCLIP_HOST_ID))
+    // 仅当 BlockClip 宿主存在且明确开启了「聊天框粘贴自动转附件」时，才将 BlockClip 文本交由其自动接管
+    function isBlockClipAutoInterceptEnabled() {
+      const bcHost = document.getElementById(BLOCKCLIP_HOST_ID)
+      return Boolean(bcHost && bcHost.dataset.bcAutoIntercept === '1')
     }
 
     const BLOCKCLIP_FILE_HEADER_RE = /^File:\s*(.+?)(?:\s*\((lines?\s*[\d\s,-]+)\))?\s*$/i
@@ -2867,14 +2805,13 @@
         if (e.isTrusted && performance.now() < armUntil) {
           disarmNativePaste()
           const cd = e.clipboardData
-          if (clipboardHasFile(cd)) return // 截图 / 本地文件放行
+          const text = cd ? cd.getData('text/plain') : ''
+          if (clipboardHasFile(cd) && !text.trim()) return // 纯截图 / 本地文件放行
 
           e.preventDefault()
           e.stopPropagation()
           e.stopImmediatePropagation()
 
-          const text = cd ? cd.getData('text/plain') : ''
-          // [FIX-33] 事件已被消费，不再设吞并窗口，否则 400ms 内用户正常 Ctrl+V 会被吃掉
           attachTextAsFile(text)
           return
         }
@@ -2882,23 +2819,27 @@
         // 情况 2：原生粘贴超长文本自动转附件（仅当焦点在主输入框内）
         if (!config.autoIntercept || !e.isTrusted) return
         const cd = e.clipboardData
-        // [FIX-07] 补齐 cd.items 的文件检查，避免复制带图内容时误拦
-        if (!cd || clipboardHasFile(cd)) return
+        if (!cd) return
 
         const text = cd.getData('text/plain')
         if (!text || text.length < config.threshold) return
 
-        // [FIX-48] 若页面同时安装了 BlockClip ChatGPT 脚本且粘贴内容为 BlockClip 代码格式，自动放行避免冲突
-        if (isBlockClipInstalled() && looksLikeBlockClipText(text)) return
+        // 仅当 BlockClip 已开启「聊天框粘贴自动转附件」且文本为 BlockClip 格式时放行，避免双放行导致长文糊进输入框
+        if (isBlockClipAutoInterceptEnabled() && looksLikeBlockClipText(text)) return
 
         const editor = SITE.findEditor()
         if (!editor) return
 
         const active = document.activeElement
         const target = e.target
+        let inPath = false
+        try {
+          inPath = Boolean(e.composedPath?.().includes(editor))
+        } catch {}
         const inEditor =
           editor === active ||
           editor === target ||
+          inPath ||
           (active && editor.contains(active)) ||
           (isNode(target) && editor.contains(target))
         if (!inEditor) return

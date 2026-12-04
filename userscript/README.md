@@ -4,10 +4,10 @@
 
 | 脚本文件 | 类型 | 适配平台 | 版本 | 默认投递策略 | 一键安装 / 源码 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [`blockclip-to-zip.user.js`](./blockclip-to-zip.user.js) | **BlockClip to ZIP** | **Google Gemini** (`gemini.google.com`) & **Google AI Studio** (`aistudio.google.com` / `ai.dev`) | `v3.1.3` | 粘贴优先（支持 粘贴 / 原生上传 / 自动兜底） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/blockclip-to-zip.user.js) |
-| [`blockclip-to-zip-chatgpt.user.js`](./blockclip-to-zip-chatgpt.user.js) | **BlockClip to ZIP** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.1.0` | **自动兜底**（按 粘贴 → 原生上传 → 拖放 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/blockclip-to-zip-chatgpt.user.js) |
-| [`paste-as-file-gemini.user.js`](./paste-as-file-gemini.user.js) | **长文本转文件助手** | **Google Gemini** (`gemini.google.com`) & **Google AI Studio** (`aistudio.google.com` / `ai.dev`) | `v8.3.3` | 粘贴优先（支持 粘贴 / 拖拽 / 自动兜底） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/paste-as-file-gemini.user.js) |
-| [`paste-as-file-chatgpt.user.js`](./paste-as-file-chatgpt.user.js) | **长文本转文件助手** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.2.0` | **自动兜底**（按 文件框 → 粘贴 → 拖拽 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/paste-as-file-chatgpt.user.js) |
+| [`blockclip-to-zip.user.js`](./blockclip-to-zip.user.js) | **BlockClip to ZIP** | **Google Gemini** (`gemini.google.com`) & **Google AI Studio** (`aistudio.google.com` / `ai.dev`) | `v3.1.4` | 粘贴优先（支持 粘贴 / 原生上传 / 自动兜底） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/blockclip-to-zip.user.js) |
+| [`blockclip-to-zip-chatgpt.user.js`](./blockclip-to-zip-chatgpt.user.js) | **BlockClip to ZIP** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.1.1` | **自动兜底**（按 粘贴 → 原生上传 → 拖放 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/blockclip-to-zip-chatgpt.user.js) |
+| [`paste-as-file-gemini.user.js`](./paste-as-file-gemini.user.js) | **长文本转文件助手** | **Google Gemini** (`gemini.google.com`) & **Google AI Studio** (`aistudio.google.com` / `ai.dev`) | `v8.3.4` | **自动兜底**（首选粘贴零闪烁，失败自动兜底拖拽/文件框） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/paste-as-file-gemini.user.js) |
+| [`paste-as-file-chatgpt.user.js`](./paste-as-file-chatgpt.user.js) | **长文本转文件助手** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.2.1` | **自动兜底**（按 文件框 → 粘贴 → 拖拽 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/paste-as-file-chatgpt.user.js) |
 
 ---
 
@@ -15,17 +15,17 @@
 
 在同一个网页中同时启用「**BlockClip to ZIP**」与「**长文本转文件助手**」时，四套脚本均内置以下深度优化，彻底杜绝长对话流式输出时的页面卡顿与事件互抢：
 
-1. **按需短窗 DOM 监听（告别常驻全树扫描）**：
-   - 不再在 `document.body` 上常驻全树 `MutationObserver`；仅在页面初始化、SPA 路由跳转（`navigatesuccess` / `popstate` / `hashchange`）或按钮失效时开启 5 秒短窗监听，工具栏内嵌按钮挂载稳定后立即 `disconnect()`。
-   - 巡检间隔收敛至 `3.5s`，内嵌稳态下仅执行零回流的 `isConnected` 检查，每 3 轮才执行一次可见性校验；标签页切到后台（`visibilitychange`）时自动暂停观察者与定时器。
+1. **按需短窗 DOM 监听 + 切页强守窗（告别卡顿与切对话丢按钮）**：
+   - 不再在 `document.body` 上常驻全树 `MutationObserver`；仅在页面初始化、SPA 路由跳转（`navigatesuccess` / `popstate` / `hashchange` / 侧边栏导航点击）或按钮失效时开启 4 秒短窗强守监听，避免 React/Angular 异步重建 composer 后内嵌按钮消失；挂载稳态后立即 `disconnect()`。
+   - 稳态下以 `1.2s` 仅执行纳秒级零回流的 `isConnected` 检查，每 5 轮（6 秒）执行一次可见性校验；标签页切到后台（`visibilitychange`）时自动暂停观察者与定时器。
    - 主题监听器彻底移除高频触发的 `style` 属性监听（仅监听 `class` / `data-theme` / `data-color-scheme`），隐藏态关闭 `backdrop-filter` 避免额外合成层开销。
 2. **宿主隔离与附件检测互认（零假阳性）**：
    - **Gemini / AI Studio 组**：`blockclip-to-zip-root` ↔ `gemini-txt-helper-host` 双向互认忽略；
    - **ChatGPT 组**：`blockclip-to-zip-chatgpt-root` ↔ `chatgpt-txt-helper-host` 双向互认忽略；
    - 附件挂载观察者优先锁定输入区局部容器，并严格排除自身宿主、对方脚本宿主与主输入框正文，避免把对方的 HUD 提示或粘贴正文误判为附件上传成功。
-3. **粘贴拦截智能分工**：
-   - 在对话框粘贴 **BlockClip 代码格式**（多文件 `File:` 或大体积单文件代码块）时，长文本助手自动识别并**放行**给 BlockClip 脚本打包还原目录树；
-   - 粘贴 **普通超长文本**（日志、报错堆栈、长文章等）时，BlockClip 脚本自动放行给长文本助手转为 `.txt`/`.md` 附件。
+3. **粘贴拦截智能分工（`data-bc-auto-intercept` 实时协议）**：
+   - BlockClip 在宿主节点实时暴露 `data-bc-auto-intercept="1"|"0"` 开关状态：仅当 BlockClip **开启**「聊天框粘贴自动转附件」且粘贴内容为 **BlockClip 代码格式**时，长文本助手自动放行由 BlockClip 打包 ZIP/MD 秒传；若 BlockClip 未开启该开关，超长文本仍由长文本助手兜底转为文件附件，彻底杜绝双放行导致长文直接糊进输入框。
+   - 粘贴 **普通超长文本**（包括从 Word/WPS/网页复制时伴生预览图项的长文本）时，均由长文本助手自动转为 `.txt`/`.md` 附件；纯截图与本地文件依然 100% 放行给站点原生上传。
 4. **UI 位置与快捷键零冲突**：
    - 侧边标签默认位置上下错开：`TXT 助手` 位于 `42%`，`ZIP 助手` 位于 `56%`（均可自由上下拖动记忆）；
    - 快捷键完全错开：
