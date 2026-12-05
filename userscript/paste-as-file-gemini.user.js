@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         剪贴板/长文本转文件粘贴助手 (Gemini & AI Studio 全浏览器丝滑终极版 Pro)
 // @namespace    https://serdarvural.dev/userscripts
-// @version      8.3.4
+// @version      8.3.5
 // @description  全原生 DOM 构建(100% 兼容 TrustedHTML CSP)：融合【内嵌一键秒传】+【右侧悬浮面板】+【原生超长粘贴自动转附件】+【与 BlockClip 双脚本防卡顿协同】，支持粘贴模式(零遮罩闪烁)/拖拽模式/自动兜底切换与防丢失挂载校验。
 // @author       Serdar Vural / 六月的雨
 // @license      MIT
@@ -44,6 +44,7 @@
   const MODES = ['paste', 'drop', 'auto']
   const STRATEGIES = ['paste', 'drop', 'input']
   const EXTS = ['.txt', '.md', '.json', '.csv', '.py', '.log']
+  const VALID_EDGES = ['left', 'right', 'top', 'bottom']
   const MIN_AUTO_THRESHOLD = 200
   const MAX_AUTO_THRESHOLD = 200000
 
@@ -54,7 +55,27 @@
     threshold: 4000, // 自动转文件字数阈值
     smartName: true, // 是否提取首行作为文件名
     ext: '.txt', // 默认文件扩展名
-    btnTop: '42%' // 右侧悬浮按钮位置（与 BlockClip 56% 错开）
+    btnEdge: 'right', // 吸附边缘：left | right | top | bottom
+    btnPosPct: 42 // 沿吸附边缘的位置百分比（与 BlockClip 54% 错开）
+  }
+
+  function clampPct(val, fallback) {
+    const n = Number(val)
+    if (!Number.isFinite(n)) return fallback
+    return Number(Math.min(95, Math.max(5, n)).toFixed(2))
+  }
+
+  function migrateLegacyBtnTop(rawTop, fallback) {
+    if (typeof rawTop !== 'string') return fallback
+    const s = rawTop.trim()
+    const pctMatch = s.match(/^(\d{1,3}(?:\.\d+)?)%$/)
+    if (pctMatch) return clampPct(pctMatch[1], fallback)
+    const pxMatch = s.match(/^(\d{1,4}(?:\.\d+)?)px$/)
+    if (pxMatch) {
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800
+      return clampPct((Number(pxMatch[1]) / vh) * 100, fallback)
+    }
+    return fallback
   }
 
   function normalizeConfig(raw) {
@@ -67,8 +88,11 @@
     if (EXTS.includes(raw.ext)) cfg.ext = raw.ext
     const th = Number(raw.threshold)
     if (Number.isFinite(th)) cfg.threshold = Math.min(MAX_AUTO_THRESHOLD, Math.max(MIN_AUTO_THRESHOLD, Math.round(th)))
-    if (typeof raw.btnTop === 'string' && /^(\d{1,3}%|\d{1,4}px)$/.test(raw.btnTop.trim())) {
-      cfg.btnTop = raw.btnTop.trim()
+    if (VALID_EDGES.includes(raw.btnEdge)) cfg.btnEdge = raw.btnEdge
+    if (raw.btnPosPct !== undefined) {
+      cfg.btnPosPct = clampPct(raw.btnPosPct, defaultConfig.btnPosPct)
+    } else if (raw.btnTop !== undefined) {
+      cfg.btnPosPct = migrateLegacyBtnTop(raw.btnTop, defaultConfig.btnPosPct)
     }
     return cfg
   }
@@ -231,11 +255,6 @@
     if (bytes < 1024) return `${bytes} B`
     if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`
     return `${(bytes / 1048576).toFixed(2)} MB`
-  }
-
-  function clampTopCss(rawTop) {
-    const val = String(rawTop || '42%').trim()
-    return `clamp(40px, ${val}, calc(100vh - 100px))`
   }
 
   function nextFrame() {
@@ -1310,7 +1329,18 @@
     const cssText = [
       '* { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }',
       'button { transition: opacity 0.15s ease, background-color 0.15s ease; }',
-      'button:hover { opacity: 0.9; }'
+      'button:hover { opacity: 0.92; }',
+      '.txt-dock-tab { position: fixed; margin: 0; background: #1e8e3e; color: #ffffff; border: 1px solid rgba(255,255,255,0.24); font-size: 11px; font-weight: 700; letter-spacing: 1px; line-height: 1; cursor: grab; user-select: none; touch-action: none; opacity: 0.72; box-shadow: 0 2px 10px rgba(0,0,0,0.24); transition: transform 0.14s ease, opacity 0.14s ease, border-radius 0.14s ease; }',
+      '.txt-dock-tab:hover, .txt-dock-tab:focus-visible { opacity: 1; outline: none; }',
+      '.txt-dock-tab[data-edge="right"] { writing-mode: vertical-rl; padding: 7px 4px; border-right: none; border-radius: 6px 0 0 6px; transform: translate(calc(100% - 7px), -50%); }',
+      '.txt-dock-tab[data-edge="right"]:hover, .txt-dock-tab[data-edge="right"]:focus-visible { transform: translate(0, -50%); }',
+      '.txt-dock-tab[data-edge="left"] { writing-mode: vertical-rl; padding: 7px 4px; border-left: none; border-radius: 0 6px 6px 0; transform: translate(calc(-100% + 7px), -50%); }',
+      '.txt-dock-tab[data-edge="left"]:hover, .txt-dock-tab[data-edge="left"]:focus-visible { transform: translate(0, -50%); }',
+      '.txt-dock-tab[data-edge="top"] { writing-mode: horizontal-tb; padding: 4px 8px; border-top: none; border-radius: 0 0 6px 6px; transform: translate(-50%, calc(-100% + 7px)); }',
+      '.txt-dock-tab[data-edge="top"]:hover, .txt-dock-tab[data-edge="top"]:focus-visible { transform: translate(-50%, 0); }',
+      '.txt-dock-tab[data-edge="bottom"] { writing-mode: horizontal-tb; padding: 4px 8px; border-bottom: none; border-radius: 6px 6px 0 0; transform: translate(-50%, calc(100% - 7px)); }',
+      '.txt-dock-tab[data-edge="bottom"]:hover, .txt-dock-tab[data-edge="bottom"]:focus-visible { transform: translate(-50%, 0); }',
+      '.txt-dock-tab.dragging { cursor: grabbing; opacity: 1; transition: none; border: 1px solid rgba(255,255,255,0.34); border-radius: 6px; transform: translate(-50%, -50%) !important; }'
     ].join('\n')
     let styleInjected = false
     try {
@@ -1331,29 +1361,10 @@
 
     toggleBtn = h('button', {
       type: 'button',
-      text: 'TXT 助手',
-      title: '点击打开面板 (Alt+T) / 上下拖动调整位置',
-      style: {
-        position: 'fixed',
-        right: '0',
-        top: clampTopCss(config.btnTop),
-        writingMode: 'vertical-rl',
-        padding: '12px 7px',
-        backgroundColor: '#1e8e3e',
-        color: '#ffffff',
-        border: '1px solid rgba(255,255,255,0.22)',
-        borderRight: 'none',
-        borderRadius: '8px 0 0 8px',
-        cursor: 'pointer',
-        fontSize: '13px',
-        fontWeight: '600',
-        letterSpacing: '2px',
-        boxShadow: '-2px 4px 12px rgba(0, 0, 0, 0.22)',
-        userSelect: 'none',
-        margin: '0',
-        lineHeight: '1.2',
-        touchAction: 'none'
-      }
+      className: 'txt-dock-tab',
+      text: 'TXT',
+      title: '点击打开 TXT 助手面板 (Alt+T) / 自由拖动吸附上下左右四边',
+      dataset: { edge: config.btnEdge }
     })
 
     const titleText = h(
@@ -1363,7 +1374,7 @@
       },
       [
         'Gemini / AI Studio 转文件助手',
-        h('small', { text: 'v8.3.4', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+        h('small', { text: 'v8.3.5', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
       ]
     )
 
@@ -1726,12 +1737,70 @@
       }
     }
 
+    function applyDockTabPosition(edge, posPct, marginPx = 12) {
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800
+      toggleBtn.dataset.edge = edge
+      toggleBtn.style.left = 'auto'
+      toggleBtn.style.right = 'auto'
+      toggleBtn.style.top = 'auto'
+      toggleBtn.style.bottom = 'auto'
+      if (edge === 'left' || edge === 'right') {
+        const halfH = (toggleBtn.offsetHeight || 44) / 2
+        const minY = Math.min(vh / 2, halfH + marginPx)
+        const maxY = Math.max(vh / 2, vh - halfH - marginPx)
+        const y = Math.min(maxY, Math.max(minY, (posPct / 100) * vh))
+        toggleBtn.style.top = `${Math.round(y)}px`
+        toggleBtn.style[edge] = '0'
+      } else {
+        const halfW = (toggleBtn.offsetWidth || 44) / 2
+        const minX = Math.min(vw / 2, halfW + marginPx)
+        const maxX = Math.max(vw / 2, vw - halfW - marginPx)
+        const x = Math.min(maxX, Math.max(minX, (posPct / 100) * vw))
+        toggleBtn.style.left = `${Math.round(x)}px`
+        toggleBtn.style[edge] = '0'
+      }
+    }
+
+    function positionPanelNearDock(marginPx = 14) {
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800
+      const rect = panel.getBoundingClientRect()
+      const w = panel.offsetWidth || rect.width || 390
+      const h = panel.offsetHeight || rect.height || 360
+      const edge = config.btnEdge
+      const pct = config.btnPosPct
+      let left
+      let top
+      if (edge === 'left') {
+        left = marginPx
+        top = (pct / 100) * vh - h / 2
+      } else if (edge === 'right') {
+        left = vw - w - marginPx
+        top = (pct / 100) * vh - h / 2
+      } else if (edge === 'top') {
+        left = (pct / 100) * vw - w / 2
+        top = marginPx
+      } else {
+        left = (pct / 100) * vw - w / 2
+        top = vh - h - marginPx
+      }
+      const clampedLeft = Math.min(Math.max(marginPx, left), Math.max(marginPx, vw - w - marginPx))
+      const clampedTop = Math.min(Math.max(marginPx, top), Math.max(marginPx, vh - h - marginPx))
+      panel.style.left = `${Math.round(clampedLeft)}px`
+      panel.style.top = `${Math.round(clampedTop)}px`
+      panel.style.right = 'auto'
+      panel.style.bottom = 'auto'
+      panel.style.transform = 'none'
+    }
+
     function openPanel() {
       clearAutoClose()
       applyTheme()
       setStatus('')
       panel.style.display = 'block'
       toggleBtn.style.display = 'none'
+      positionPanelNearDock()
       textArea.focus()
     }
 
@@ -1739,11 +1808,19 @@
       clearAutoClose()
       panel.style.display = 'none'
       toggleBtn.style.display = 'block'
+      applyDockTabPosition(config.btnEdge, config.btnPosPct)
     }
 
     updateModeUI()
     const mountParent = document.body || document.documentElement
     if (mountParent) mountParent.appendChild(host)
+    applyDockTabPosition(config.btnEdge, config.btnPosPct)
+    window.addEventListener('resize', () => {
+      requestAnimationFrame(() => {
+        applyDockTabPosition(config.btnEdge, config.btnPosPct)
+        if (panel.style.display !== 'none') positionPanelNearDock()
+      })
+    })
     ;['paste', 'keydown', 'keyup', 'input'].forEach((evtName) => {
       panel.addEventListener(evtName, (e) => e.stopPropagation(), false)
     })
@@ -1760,15 +1837,19 @@
       })
     })
 
-    // PointerEvent + setPointerCapture：拖动松手严格抑制后续 click，单点/键盘统一走 click 打开面板
+    // PointerEvent + setPointerCapture：二维自由拖动 → 松手就近吸附上下左右四边，严格抑制松手误开面板
     let suppressClickUntil = 0
     toggleBtn.addEventListener('pointerdown', (e) => {
       if (e.pointerType === 'mouse' && e.button !== 0) return
       const pointerId = e.pointerId
+      const startX = e.clientX
       const startY = e.clientY
-      const startTop = toggleBtn.getBoundingClientRect().top
+      const rect = toggleBtn.getBoundingClientRect()
+      const startCenterX = rect.left + rect.width / 2
+      const startCenterY = rect.top + rect.height / 2
+      let curCenterX = startCenterX
+      let curCenterY = startCenterY
       let moved = false
-      let lastDraggedPx = ''
       let finished = false
       try {
         toggleBtn.setPointerCapture(pointerId)
@@ -1776,14 +1857,22 @@
 
       const onMove = (moveEvt) => {
         if (moveEvt.pointerId !== pointerId) return
-        const deltaY = moveEvt.clientY - startY
-        if (!moved && Math.abs(deltaY) > 4) moved = true
+        const dx = moveEvt.clientX - startX
+        const dy = moveEvt.clientY - startY
+        if (!moved && Math.max(Math.abs(dx), Math.abs(dy)) > 4) {
+          moved = true
+          toggleBtn.classList.add('dragging')
+        }
         if (!moved) return
         moveEvt.preventDefault()
-        const maxTop = Math.max(40, window.innerHeight - (toggleBtn.offsetHeight || 84) - 16)
-        const newTop = Math.min(Math.max(40, startTop + deltaY), maxTop)
-        lastDraggedPx = `${Math.round(newTop)}px`
-        toggleBtn.style.top = clampTopCss(lastDraggedPx)
+        const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+        const vh = window.innerHeight || document.documentElement.clientHeight || 800
+        curCenterX = Math.min(vw - 12, Math.max(12, startCenterX + dx))
+        curCenterY = Math.min(vh - 12, Math.max(12, startCenterY + dy))
+        toggleBtn.style.left = `${Math.round(curCenterX)}px`
+        toggleBtn.style.top = `${Math.round(curCenterY)}px`
+        toggleBtn.style.right = 'auto'
+        toggleBtn.style.bottom = 'auto'
       }
 
       const finish = () => {
@@ -1798,11 +1887,26 @@
           if (toggleBtn.hasPointerCapture?.(pointerId)) toggleBtn.releasePointerCapture(pointerId)
         } catch {}
         if (moved) {
+          toggleBtn.classList.remove('dragging')
           suppressClickUntil = performance.now() + 400
-          if (lastDraggedPx) {
-            config.btnTop = lastDraggedPx
-            saveConfig()
-          }
+          const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+          const vh = window.innerHeight || document.documentElement.clientHeight || 800
+          const dists = [
+            ['left', curCenterX],
+            ['right', vw - curCenterX],
+            ['top', curCenterY],
+            ['bottom', vh - curCenterY]
+          ]
+          dists.sort((a, b) => a[1] - b[1])
+          const nextEdge = dists[0][0]
+          const nextPct =
+            nextEdge === 'left' || nextEdge === 'right'
+              ? clampPct((curCenterY / vh) * 100, config.btnPosPct)
+              : clampPct((curCenterX / vw) * 100, config.btnPosPct)
+          config.btnEdge = nextEdge
+          config.btnPosPct = nextPct
+          applyDockTabPosition(nextEdge, nextPct)
+          saveConfig()
         }
       }
 

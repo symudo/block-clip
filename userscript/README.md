@@ -4,10 +4,10 @@
 
 | 脚本文件 | 类型 | 适配平台 | 版本 | 默认投递策略 | 一键安装 / 源码 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [`blockclip-to-zip.user.js`](./blockclip-to-zip.user.js) | **BlockClip to ZIP** | **Google Gemini** (`gemini.google.com`) & **Google AI Studio** (`aistudio.google.com` / `ai.dev`) | `v3.1.4` | 粘贴优先（支持 粘贴 / 原生上传 / 自动兜底） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/blockclip-to-zip.user.js) |
-| [`blockclip-to-zip-chatgpt.user.js`](./blockclip-to-zip-chatgpt.user.js) | **BlockClip to ZIP** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.1.1` | **自动兜底**（按 粘贴 → 原生上传 → 拖放 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/blockclip-to-zip-chatgpt.user.js) |
-| [`paste-as-file-gemini.user.js`](./paste-as-file-gemini.user.js) | **长文本转文件助手** | **Google Gemini** (`gemini.google.com`) & **Google AI Studio** (`aistudio.google.com` / `ai.dev`) | `v8.3.4` | **自动兜底**（首选粘贴零闪烁，失败自动兜底拖拽/文件框） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/paste-as-file-gemini.user.js) |
-| [`paste-as-file-chatgpt.user.js`](./paste-as-file-chatgpt.user.js) | **长文本转文件助手** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.2.1` | **自动兜底**（按 文件框 → 粘贴 → 拖拽 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/paste-as-file-chatgpt.user.js) |
+| [`blockclip-to-zip.user.js`](./blockclip-to-zip.user.js) | **BlockClip to ZIP** | **Google Gemini** (`gemini.google.com`) & **Google AI Studio** (`aistudio.google.com` / `ai.dev`) | `v3.1.5` | 粘贴优先（支持 粘贴 / 原生上传 / 自动兜底） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/blockclip-to-zip.user.js) |
+| [`blockclip-to-zip-chatgpt.user.js`](./blockclip-to-zip-chatgpt.user.js) | **BlockClip to ZIP** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.1.2` | **自动兜底**（按 粘贴 → 原生上传 → 拖放 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/blockclip-to-zip-chatgpt.user.js) |
+| [`paste-as-file-gemini.user.js`](./paste-as-file-gemini.user.js) | **长文本转文件助手** | **Google Gemini** (`gemini.google.com`) & **Google AI Studio** (`aistudio.google.com` / `ai.dev`) | `v8.3.5` | **自动兜底**（首选粘贴零闪烁，失败自动兜底拖拽/文件框） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/paste-as-file-gemini.user.js) |
+| [`paste-as-file-chatgpt.user.js`](./paste-as-file-chatgpt.user.js) | **长文本转文件助手** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.2.2` | **自动兜底**（按 文件框 → 粘贴 → 拖拽 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/paste-as-file-chatgpt.user.js) |
 
 ---
 
@@ -26,8 +26,9 @@
 3. **粘贴拦截智能分工（`data-bc-auto-intercept` 实时协议）**：
    - BlockClip 在宿主节点实时暴露 `data-bc-auto-intercept="1"|"0"` 开关状态：仅当 BlockClip **开启**「聊天框粘贴自动转附件」且粘贴内容为 **BlockClip 代码格式**时，长文本助手自动放行由 BlockClip 打包 ZIP/MD 秒传；若 BlockClip 未开启该开关，超长文本仍由长文本助手兜底转为文件附件，彻底杜绝双放行导致长文直接糊进输入框。
    - 粘贴 **普通超长文本**（包括从 Word/WPS/网页复制时伴生预览图项的长文本）时，均由长文本助手自动转为 `.txt`/`.md` 附件；纯截图与本地文件依然 100% 放行给站点原生上传。
-4. **UI 位置与快捷键零冲突**：
-   - 侧边标签默认位置上下错开：`TXT 助手` 位于 `42%`，`ZIP 助手` 位于 `56%`（均可自由上下拖动记忆）；
+4. **极简贴边半隐藏、四边自由吸附 & 快捷键零冲突**：
+   - 边缘按钮瘦身为极简 `TXT` / `ZIP` 标签，默认停靠右侧上下错开（`42%` / `54%`）且**平时自动半隐藏仅露 `7px` 色条**，不遮挡右侧滚动条，鼠标悬停即平滑完整滑出；
+   - 支持**上下左右四边自由拖动吸附**（贴左/右自动竖排、贴上/下自动横排，记忆所在边与位置），点击后主面板**自动跟随所贴边缘就近弹出**；
    - 快捷键完全错开：
      - **BlockClip to ZIP**：`Alt + B`（开关面板）、`Alt + Shift + Z`（剪贴板一键打包秒传）
      - **长文本转文件助手**：`Alt + T`（开关面板）、`Ctrl + Shift + V`（macOS 支持 `Cmd/Ctrl + Shift + V`）/ `Alt + Shift + V`（剪贴板一键转文件秒传）

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BlockClip to ZIP for Gemini & AI Studio (丝滑无闪烁 Pro)
 // @namespace    https://github.com/symudo/block-clip
-// @version      3.1.4
+// @version      3.1.5
 // @description  将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置原生流式 DEFLATE 压缩引擎(零CDN/彻底修复沙箱卡死)，融合【工具栏内嵌秒传】+【全程可视化进度 HUD】+【粘贴无闪烁/原生Input/自动兜底】+【聊天框自动转附件】+【侧边栏与面板上下自由拖动】+【双脚本防卡顿协同】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
 // @author       六月的雨
 // @license      MIT
@@ -60,6 +60,7 @@
 
   const VALID_UPLOAD_MODES = new Set(['paste', 'input', 'auto'])
   const VALID_EXPORT_MODES = new Set(['zip', 'single_md'])
+  const VALID_EDGES = new Set(['left', 'right', 'top', 'bottom'])
 
   const DEFAULT_PREFS = {
     uploadMode: 'paste',
@@ -68,8 +69,8 @@
     skipBinaryPlaceholders: true,
     autoCloseAfterInject: true,
     autoInterceptChatPaste: false,
-    sideTabTopPct: 56,
-    panelTopPct: 50,
+    sideTabEdge: 'right',
+    sideTabPosPct: 54,
     floatingBtnTopPct: 78
   }
 
@@ -81,6 +82,7 @@
 
   function sanitizePrefs(rawObj) {
     const src = rawObj && typeof rawObj === 'object' && !Array.isArray(rawObj) ? rawObj : {}
+    const legacyTop = src.sideTabPosPct !== undefined ? src.sideTabPosPct : src.sideTabTopPct
     return {
       uploadMode: VALID_UPLOAD_MODES.has(src.uploadMode) ? src.uploadMode : DEFAULT_PREFS.uploadMode,
       exportMode: VALID_EXPORT_MODES.has(src.exportMode) ? src.exportMode : DEFAULT_PREFS.exportMode,
@@ -95,8 +97,8 @@
         typeof src.autoInterceptChatPaste === 'boolean'
           ? src.autoInterceptChatPaste
           : DEFAULT_PREFS.autoInterceptChatPaste,
-      sideTabTopPct: clampNumber(src.sideTabTopPct, 5, 95, DEFAULT_PREFS.sideTabTopPct),
-      panelTopPct: clampNumber(src.panelTopPct, 5, 95, DEFAULT_PREFS.panelTopPct),
+      sideTabEdge: VALID_EDGES.has(src.sideTabEdge) ? src.sideTabEdge : DEFAULT_PREFS.sideTabEdge,
+      sideTabPosPct: clampNumber(legacyTop, 5, 95, DEFAULT_PREFS.sideTabPosPct),
       floatingBtnTopPct: clampNumber(src.floatingBtnTopPct, 5, 95, DEFAULT_PREFS.floatingBtnTopPct)
     }
   }
@@ -1760,31 +1762,38 @@
     .bc-pill-close:hover { color: var(--bc-text); }
 
     .bc-side-tab {
-      position: fixed; right: 0; top: 56%; transform: translateY(-50%);
-      writing-mode: vertical-rl; padding: 11px 7px;
+      position: fixed; margin: 0;
       background: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%); color: #ffffff;
-      border: 1px solid rgba(255, 255, 255, 0.22); border-right: none; border-radius: 8px 0 0 8px;
-      cursor: grab; font-size: 12.5px; font-weight: 600; letter-spacing: 2px;
-      box-shadow: -2px 4px 14px rgba(37, 99, 235, 0.34); user-select: none; touch-action: none;
-      line-height: 1.2; z-index: 2147483645;
-      transition: opacity 0.15s ease, transform 0.15s ease;
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      cursor: grab; font-size: 11px; font-weight: 700; letter-spacing: 1px; line-height: 1;
+      box-shadow: 0 2px 10px rgba(37, 99, 235, 0.32); user-select: none; touch-action: none;
+      opacity: 0.72; z-index: 2147483645;
+      transition: opacity 0.14s ease, transform 0.14s ease, border-radius 0.14s ease;
     }
-    .bc-side-tab:hover { opacity: 0.94; transform: translate(-2px, -50%); }
-    .bc-side-tab.dragging { cursor: grabbing; opacity: 0.96; transition: none; transform: translate(-2px, -50%); }
+    .bc-side-tab:hover, .bc-side-tab:focus-visible { opacity: 1; outline: none; }
+    .bc-side-tab[data-edge="right"] { writing-mode: vertical-rl; padding: 7px 4px; border-right: none; border-radius: 6px 0 0 6px; transform: translate(calc(100% - 7px), -50%); }
+    .bc-side-tab[data-edge="right"]:hover, .bc-side-tab[data-edge="right"]:focus-visible { transform: translate(0, -50%); }
+    .bc-side-tab[data-edge="left"] { writing-mode: vertical-rl; padding: 7px 4px; border-left: none; border-radius: 0 6px 6px 0; transform: translate(calc(-100% + 7px), -50%); }
+    .bc-side-tab[data-edge="left"]:hover, .bc-side-tab[data-edge="left"]:focus-visible { transform: translate(0, -50%); }
+    .bc-side-tab[data-edge="top"] { writing-mode: horizontal-tb; padding: 4px 8px; border-top: none; border-radius: 0 0 6px 6px; transform: translate(-50%, calc(-100% + 7px)); }
+    .bc-side-tab[data-edge="top"]:hover, .bc-side-tab[data-edge="top"]:focus-visible { transform: translate(-50%, 0); }
+    .bc-side-tab[data-edge="bottom"] { writing-mode: horizontal-tb; padding: 4px 8px; border-bottom: none; border-radius: 6px 6px 0 0; transform: translate(-50%, calc(100% - 7px)); }
+    .bc-side-tab[data-edge="bottom"]:hover, .bc-side-tab[data-edge="bottom"]:focus-visible { transform: translate(-50%, 0); }
+    .bc-side-tab.dragging { cursor: grabbing; opacity: 1; transition: none; border: 1px solid rgba(255, 255, 255, 0.36); border-radius: 6px; transform: translate(-50%, -50%) !important; }
     .bc-side-tab.hidden { display: none; }
 
     .bc-panel {
-      position: fixed; right: 16px; top: 50%; transform: translateY(-50%);
+      position: fixed; right: 16px; top: 50%; transform: none;
       width: 445px; max-width: calc(100vw - 28px); max-height: calc(100vh - 36px);
       background: var(--bc-bg); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
       border: 1px solid var(--bc-border); border-radius: 14px; box-shadow: var(--bc-shadow);
       display: flex; flex-direction: column; overflow: hidden;
-      transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.16, 1, 0.3, 1), visibility 0.2s;
+      transition: opacity 0.2s ease, transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), visibility 0.2s;
       z-index: 2147483644;
     }
     .bc-panel.dragging { transition: none; }
     .bc-panel.hidden {
-      opacity: 0; visibility: hidden; transform: translateY(-50%) scale(0.95); pointer-events: none;
+      opacity: 0; visibility: hidden; transform: scale(0.96); pointer-events: none;
       backdrop-filter: none; -webkit-backdrop-filter: none;
     }
     .bc-header {
@@ -1916,6 +1925,7 @@
     syncAutoInterceptAttr()
 
     let isOpen = false
+    let panelManuallyDragged = false
     let autoCloseTimer = null
     let isTreeExpanded = false
     let rawTextMemory = null
@@ -1942,6 +1952,230 @@
         URL.revokeObjectURL(currentArtifactUrl)
         currentArtifactUrl = null
       }
+    }
+
+    function applyDockTabPosition(el, edge, posPct, marginPx = 12) {
+      if (!el) return
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800
+      el.dataset.edge = edge
+      el.style.left = 'auto'
+      el.style.right = 'auto'
+      el.style.top = 'auto'
+      el.style.bottom = 'auto'
+      if (edge === 'left' || edge === 'right') {
+        const halfH = (el.offsetHeight || 44) / 2
+        const minY = Math.min(vh / 2, halfH + marginPx)
+        const maxY = Math.max(vh / 2, vh - halfH - marginPx)
+        const y = Math.min(maxY, Math.max(minY, (posPct / 100) * vh))
+        el.style.top = `${Math.round(y)}px`
+        el.style[edge] = '0'
+      } else {
+        const halfW = (el.offsetWidth || 44) / 2
+        const minX = Math.min(vw / 2, halfW + marginPx)
+        const maxX = Math.max(vw / 2, vw - halfW - marginPx)
+        const x = Math.min(maxX, Math.max(minX, (posPct / 100) * vw))
+        el.style.left = `${Math.round(x)}px`
+        el.style[edge] = '0'
+      }
+    }
+
+    function positionPanelNearDock(marginPx = 14) {
+      if (!panelEl) return
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800
+      const rect = panelEl.getBoundingClientRect()
+      const w = panelEl.offsetWidth || rect.width || 445
+      const h = panelEl.offsetHeight || rect.height || 360
+      let left
+      let top
+      if (panelManuallyDragged && panelEl.style.left && panelEl.style.top) {
+        left = parseFloat(panelEl.style.left)
+        top = parseFloat(panelEl.style.top)
+        if (!Number.isFinite(left)) left = vw - w - marginPx
+        if (!Number.isFinite(top)) top = (vh - h) / 2
+      } else {
+        const edge = prefs.sideTabEdge
+        const pct = prefs.sideTabPosPct
+        if (edge === 'left') {
+          left = marginPx
+          top = (pct / 100) * vh - h / 2
+        } else if (edge === 'right') {
+          left = vw - w - marginPx
+          top = (pct / 100) * vh - h / 2
+        } else if (edge === 'top') {
+          left = (pct / 100) * vw - w / 2
+          top = marginPx
+        } else {
+          left = (pct / 100) * vw - w / 2
+          top = vh - h - marginPx
+        }
+      }
+      const clampedLeft = Math.min(Math.max(marginPx, left), Math.max(marginPx, vw - w - marginPx))
+      const clampedTop = Math.min(Math.max(marginPx, top), Math.max(marginPx, vh - h - marginPx))
+      panelEl.style.left = `${Math.round(clampedLeft)}px`
+      panelEl.style.top = `${Math.round(clampedTop)}px`
+      panelEl.style.right = 'auto'
+      panelEl.style.bottom = 'auto'
+    }
+
+    function attachEdgeDockDrag(tabEl) {
+      let pointerId = null
+      let startX = 0
+      let startY = 0
+      let startCenterX = 0
+      let startCenterY = 0
+      let curCenterX = 0
+      let curCenterY = 0
+      let dragged = false
+      let suppressClickUntil = 0
+
+      tabEl.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 && e.pointerType === 'mouse') return
+        pointerId = e.pointerId
+        startX = e.clientX
+        startY = e.clientY
+        const rect = tabEl.getBoundingClientRect()
+        startCenterX = rect.left + rect.width / 2
+        startCenterY = rect.top + rect.height / 2
+        curCenterX = startCenterX
+        curCenterY = startCenterY
+        dragged = false
+        try {
+          tabEl.setPointerCapture(pointerId)
+        } catch {}
+      })
+
+      tabEl.addEventListener('pointermove', (e) => {
+        if (pointerId === null || e.pointerId !== pointerId) return
+        const dx = e.clientX - startX
+        const dy = e.clientY - startY
+        if (!dragged && Math.max(Math.abs(dx), Math.abs(dy)) >= DRAG_THRESHOLD_PX) {
+          dragged = true
+          tabEl.classList.add('dragging')
+        }
+        if (!dragged) return
+        e.preventDefault()
+        const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+        const vh = window.innerHeight || document.documentElement.clientHeight || 800
+        curCenterX = Math.min(vw - 12, Math.max(12, startCenterX + dx))
+        curCenterY = Math.min(vh - 12, Math.max(12, startCenterY + dy))
+        tabEl.style.left = `${Math.round(curCenterX)}px`
+        tabEl.style.top = `${Math.round(curCenterY)}px`
+        tabEl.style.right = 'auto'
+        tabEl.style.bottom = 'auto'
+      })
+
+      const finishDrag = (e) => {
+        if (pointerId === null || (e?.pointerId !== undefined && e.pointerId !== pointerId)) return
+        try {
+          if (tabEl.hasPointerCapture?.(pointerId)) tabEl.releasePointerCapture(pointerId)
+        } catch {}
+        pointerId = null
+        if (dragged) {
+          tabEl.classList.remove('dragging')
+          suppressClickUntil = performance.now() + 350
+          tabEl.dataset.bcSuppressUntil = String(suppressClickUntil)
+          const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+          const vh = window.innerHeight || document.documentElement.clientHeight || 800
+          const dists = [
+            ['left', curCenterX],
+            ['right', vw - curCenterX],
+            ['top', curCenterY],
+            ['bottom', vh - curCenterY]
+          ]
+          dists.sort((a, b) => a[1] - b[1])
+          const nextEdge = dists[0][0]
+          const nextPct =
+            nextEdge === 'left' || nextEdge === 'right'
+              ? Number(clampNumber((curCenterY / vh) * 100, 5, 95, prefs.sideTabPosPct).toFixed(2))
+              : Number(clampNumber((curCenterX / vw) * 100, 5, 95, prefs.sideTabPosPct).toFixed(2))
+          prefs.sideTabEdge = nextEdge
+          prefs.sideTabPosPct = nextPct
+          applyDockTabPosition(tabEl, nextEdge, nextPct)
+          savePrefs(prefs)
+        }
+        dragged = false
+      }
+
+      tabEl.addEventListener('pointerup', finishDrag)
+      tabEl.addEventListener('pointercancel', finishDrag)
+      tabEl.addEventListener('lostpointercapture', finishDrag)
+      tabEl.addEventListener(
+        'click',
+        (e) => {
+          if (performance.now() < suppressClickUntil) {
+            suppressClickUntil = 0
+            delete tabEl.dataset.bcSuppressUntil
+            e.preventDefault()
+            e.stopPropagation()
+            e.stopImmediatePropagation()
+          }
+        },
+        true
+      )
+    }
+
+    function attachPanelDrag(handleEl, targetEl, options = {}) {
+      const { ignoreSelector = null, marginPx = 14 } = options
+      let pointerId = null
+      let startX = 0
+      let startY = 0
+      let startLeft = 0
+      let startTop = 0
+      let dragged = false
+
+      handleEl.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 && e.pointerType === 'mouse') return
+        if (ignoreSelector && e.target?.closest?.(ignoreSelector)) return
+        pointerId = e.pointerId
+        startX = e.clientX
+        startY = e.clientY
+        const rect = targetEl.getBoundingClientRect()
+        startLeft = rect.left
+        startTop = rect.top
+        dragged = false
+        try {
+          handleEl.setPointerCapture(pointerId)
+        } catch {}
+      })
+
+      handleEl.addEventListener('pointermove', (e) => {
+        if (pointerId === null || e.pointerId !== pointerId) return
+        const dx = e.clientX - startX
+        const dy = e.clientY - startY
+        if (!dragged && Math.max(Math.abs(dx), Math.abs(dy)) >= DRAG_THRESHOLD_PX) {
+          dragged = true
+          panelManuallyDragged = true
+          targetEl.classList.add('dragging')
+        }
+        if (!dragged) return
+        e.preventDefault()
+        const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+        const vh = window.innerHeight || document.documentElement.clientHeight || 800
+        const w = targetEl.offsetWidth || targetEl.getBoundingClientRect().width
+        const h = targetEl.offsetHeight || targetEl.getBoundingClientRect().height
+        const nextLeft = Math.min(Math.max(marginPx, startLeft + dx), Math.max(marginPx, vw - w - marginPx))
+        const nextTop = Math.min(Math.max(marginPx, startTop + dy), Math.max(marginPx, vh - h - marginPx))
+        targetEl.style.left = `${Math.round(nextLeft)}px`
+        targetEl.style.top = `${Math.round(nextTop)}px`
+        targetEl.style.right = 'auto'
+        targetEl.style.bottom = 'auto'
+      })
+
+      const finishDrag = (e) => {
+        if (pointerId === null || (e?.pointerId !== undefined && e.pointerId !== pointerId)) return
+        try {
+          if (handleEl.hasPointerCapture?.(pointerId)) handleEl.releasePointerCapture(pointerId)
+        } catch {}
+        pointerId = null
+        if (dragged) targetEl.classList.remove('dragging')
+        dragged = false
+      }
+
+      handleEl.addEventListener('pointerup', finishDrag)
+      handleEl.addEventListener('pointercancel', finishDrag)
+      handleEl.addEventListener('lostpointercapture', finishDrag)
     }
 
     function applyVerticalCenterPosition(el, pct, marginPx = 12) {
@@ -2300,13 +2534,17 @@
       {
         type: 'button',
         className: 'bc-side-tab',
-        title: '上下拖动可调整位置 · 点击打开 BlockClip 面板 (Alt+B) | 剪贴板一键秒传 (Alt+Shift+Z)',
+        dataset: { edge: prefs.sideTabEdge },
+        title: '自由拖动吸附上下左右四边 · 点击打开 BlockClip 面板 (Alt+B) | 剪贴板一键秒传 (Alt+Shift+Z)',
         onClick: () => {
-          if (sideTabBtn.dataset.bcSuppressClick === '1') return
+          if (performance.now() < Number(sideTabBtn.dataset.bcSuppressUntil || 0)) {
+            delete sideTabBtn.dataset.bcSuppressUntil
+            return
+          }
           setPanelOpen(true)
         }
       },
-      'ZIP 助手'
+      'ZIP'
     )
 
     function resetArtifactState() {
@@ -2458,7 +2696,7 @@
         title: '偏好设置',
         onClick: () => {
           settingsEl.classList.toggle('open')
-          requestAnimationFrame(() => applyVerticalCenterPosition(panelEl, prefs.panelTopPct, 14))
+          requestAnimationFrame(() => positionPanelNearDock(14))
         }
       },
       '⚙️'
@@ -2801,7 +3039,7 @@
           isTreeExpanded = !isTreeExpanded
           treeListEl.style.display = isTreeExpanded ? 'flex' : 'none'
           treeToggleArrow.textContent = isTreeExpanded ? '▲' : '▼'
-          requestAnimationFrame(() => applyVerticalCenterPosition(panelEl, prefs.panelTopPct, 14))
+          requestAnimationFrame(() => positionPanelNearDock(14))
         }
       },
       treeToggleTitle,
@@ -2937,7 +3175,7 @@
         fileCard.classList.add('dimmed')
         if (parsedFiles.length > 0) {
           resultContainer.style.display = 'flex'
-          requestAnimationFrame(() => applyVerticalCenterPosition(panelEl, prefs.panelTopPct, 14))
+          requestAnimationFrame(() => positionPanelNearDock(14))
         }
         if (!keepBusyOuter) {
           innerBusy = false
@@ -2987,7 +3225,7 @@
         fileCard.classList.remove('dimmed')
         resultContainer.style.display = 'flex'
         updateAlerts()
-        requestAnimationFrame(() => applyVerticalCenterPosition(panelEl, prefs.panelTopPct, 14))
+        requestAnimationFrame(() => positionPanelNearDock(14))
 
         if (showSuccessNotice) {
           showNotice(
@@ -3146,7 +3384,7 @@
         safeEl('span', { className: 'bc-drag-hint' }, '⋮⋮'),
         safeEl('span', { className: 'bc-title' }, '📦 BlockClip to ZIP'),
         safeEl('span', { className: 'bc-tag' }, IS_AISTUDIO ? 'AI Studio' : 'Gemini'),
-        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.4')
+        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.5')
       ),
       safeEl('div', { className: 'bc-actions' }, settingsBtn, clearBtn, closeBtn)
     )
@@ -3189,8 +3427,8 @@
       )
     )
 
-    attachVerticalDrag(sideTabBtn, sideTabBtn, 'sideTabTopPct', { marginPx: 12 })
-    attachVerticalDrag(panelHeaderEl, panelEl, 'panelTopPct', {
+    attachEdgeDockDrag(sideTabBtn)
+    attachPanelDrag(panelHeaderEl, panelEl, {
       ignoreSelector: 'button, input, textarea, a, label',
       marginPx: 14
     })
@@ -3220,17 +3458,18 @@
       }
       isOpen = Boolean(nextOpen)
       if (isOpen) {
+        panelManuallyDragged = false
         syncTheme()
         panelEl.classList.remove('hidden')
         sideTabBtn.classList.add('hidden')
         requestAnimationFrame(() => {
-          applyVerticalCenterPosition(panelEl, prefs.panelTopPct, 14)
+          positionPanelNearDock(14)
           textareaEl.focus({ preventScroll: true })
         })
       } else {
         panelEl.classList.add('hidden')
         sideTabBtn.classList.remove('hidden')
-        requestAnimationFrame(() => applyVerticalCenterPosition(sideTabBtn, prefs.sideTabTopPct, 12))
+        requestAnimationFrame(() => applyDockTabPosition(sideTabBtn, prefs.sideTabEdge, prefs.sideTabPosPct, 12))
       }
     }
 
@@ -3488,8 +3727,8 @@
     )
 
     function syncAllVerticalPositions() {
-      applyVerticalCenterPosition(sideTabBtn, prefs.sideTabTopPct, 12)
-      if (isOpen) applyVerticalCenterPosition(panelEl, prefs.panelTopPct, 14)
+      applyDockTabPosition(sideTabBtn, prefs.sideTabEdge, prefs.sideTabPosPct, 12)
+      if (isOpen) positionPanelNearDock(14)
       if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating === '1') {
         applyVerticalCenterPosition(cachedInlineBtn, prefs.floatingBtnTopPct, 14)
       }
