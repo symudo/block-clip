@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         剪贴板/长文本转文件粘贴助手 (Gemini & AI Studio 全浏览器丝滑终极版 Pro)
 // @namespace    https://serdarvural.dev/userscripts
-// @version      8.3.6
+// @version      8.3.7
 // @description  全原生 DOM 构建(100% 兼容 TrustedHTML CSP)：融合【Shadow DOM 对话框外框磁吸秒传】+【四边半隐藏悬浮面板】+【原生超长粘贴自动转附件】+【与 BlockClip 双脚本并排防卡顿协同】，支持粘贴模式(零遮罩闪烁)/拖拽模式/自动兜底切换。
 // @author       Serdar Vural / 六月的雨
 // @license      MIT
@@ -1379,7 +1379,7 @@
       },
       [
         'Gemini / AI Studio 转文件助手',
-        h('small', { text: 'v8.3.6', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+        h('small', { text: 'v8.3.7', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
       ]
     )
 
@@ -2132,14 +2132,17 @@
 
     const bcHost = document.getElementById(BLOCKCLIP_HOST_ID)
     const bcWidth = bcHost ? Number(bcHost.dataset.bcDockWidth) || 0 : 0
-    const rightOffset = bcWidth > 0 ? 12 + bcWidth + 6 : 12
+    const leftOffset = bcWidth > 0 ? 12 + bcWidth + 6 : 12
 
-    const rawX = rect.right - rightOffset - btnW
-    let rawY = rect.top - btnH - 6
-    if (rawY < 8) rawY = rect.bottom + 6
+    const rawX = rect.left + leftOffset
+    const spaceBelow = vh - rect.bottom
+    let rawY = rect.bottom + 4
+    if (rawY + btnH > vh - 2) {
+      rawY = spaceBelow >= 18 ? vh - btnH - 2 : rect.top - btnH - 6
+    }
 
     const x = Math.round(Math.min(Math.max(8, rawX), Math.max(8, vw - btnW - 8)))
-    const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 8)))
+    const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 2)))
     const key = `${x},${y},${btnW},${bcWidth}`
 
     if (dockBtn.classList.contains('hidden')) dockBtn.classList.remove('hidden')
