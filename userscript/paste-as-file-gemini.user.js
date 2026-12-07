@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         剪贴板/长文本转文件粘贴助手 (Gemini & AI Studio 全浏览器丝滑终极版 Pro)
 // @namespace    https://serdarvural.dev/userscripts
-// @version      8.3.7
+// @version      8.3.8
 // @description  全原生 DOM 构建(100% 兼容 TrustedHTML CSP)：融合【Shadow DOM 对话框外框磁吸秒传】+【四边半隐藏悬浮面板】+【原生超长粘贴自动转附件】+【与 BlockClip 双脚本并排防卡顿协同】，支持粘贴模式(零遮罩闪烁)/拖拽模式/自动兜底切换。
 // @author       Serdar Vural / 六月的雨
 // @license      MIT
@@ -265,6 +265,7 @@
 
   function resolveCompactComposerBox(editor, candidateSelectors) {
     if (!editor || !editor.isConnected) return null
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280
     const vh = window.innerHeight || document.documentElement.clientHeight || 800
     const isReasonable = (el) => {
       if (!el || !el.isConnected) return false
@@ -281,12 +282,14 @@
     }
     if (outer) {
       const outerRect = outer.getBoundingClientRect()
+      // 仅当命中的是最外层满宽容器时才向内找居中输入框卡片，且要求高度接近外框避免误缩到上半截文本区
+      if (outerRect.width <= vw * 0.88) return outer
       let cur = editor.parentElement
       let best = outer
       while (cur && cur !== outer) {
         if (isReasonable(cur)) {
           const cr = cur.getBoundingClientRect()
-          if (cr.width >= 240 && cr.width < outerRect.width - 24 && cr.height >= 40) {
+          if (cr.width >= 240 && cr.width < outerRect.width - 24 && cr.height >= outerRect.height * 0.7) {
             best = cur
           }
         }
@@ -1379,7 +1382,7 @@
       },
       [
         'Gemini / AI Studio 转文件助手',
-        h('small', { text: 'v8.3.7', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+        h('small', { text: 'v8.3.8', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
       ]
     )
 
@@ -2132,17 +2135,17 @@
 
     const bcHost = document.getElementById(BLOCKCLIP_HOST_ID)
     const bcWidth = bcHost ? Number(bcHost.dataset.bcDockWidth) || 0 : 0
-    const leftOffset = bcWidth > 0 ? 12 + bcWidth + 6 : 12
+    const leftOffset = bcWidth > 0 ? bcWidth + 6 : 0
 
     const rawX = rect.left + leftOffset
     const spaceBelow = vh - rect.bottom
-    let rawY = rect.bottom + 4
-    if (rawY + btnH > vh - 2) {
-      rawY = spaceBelow >= 18 ? vh - btnH - 2 : rect.top - btnH - 6
+    let rawY = rect.bottom + 8
+    if (rawY + btnH > vh - 4) {
+      rawY = spaceBelow >= 18 ? vh - btnH - 4 : rect.top - btnH - 8
     }
 
     const x = Math.round(Math.min(Math.max(8, rawX), Math.max(8, vw - btnW - 8)))
-    const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 2)))
+    const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 4)))
     const key = `${x},${y},${btnW},${bcWidth}`
 
     if (dockBtn.classList.contains('hidden')) dockBtn.classList.remove('hidden')

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BlockClip to ZIP for Gemini & AI Studio (丝滑无闪烁 Pro)
 // @namespace    https://github.com/symudo/block-clip
-// @version      3.1.7
+// @version      3.1.8
 // @description  将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置原生流式 DEFLATE 压缩引擎(零CDN/彻底修复沙箱卡死)，融合【Shadow DOM 对话框外框磁吸秒传】+【全程可视化进度 HUD】+【粘贴无闪烁/原生Input/自动兜底】+【聊天框自动转附件】+【四边半隐藏自由吸附】+【双脚本并排防卡顿协同】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
 // @author       六月的雨
 // @license      MIT
@@ -261,6 +261,7 @@
 
   function resolveCompactComposerBox(editor, candidateSelectors) {
     if (!editor || !editor.isConnected) return null
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280
     const vh = window.innerHeight || document.documentElement.clientHeight || 800
     const isReasonable = (el) => {
       if (!el || !el.isConnected) return false
@@ -277,12 +278,14 @@
     }
     if (outer) {
       const outerRect = outer.getBoundingClientRect()
+      // 仅当命中的是最外层满宽容器时才向内找居中输入框卡片，且要求高度接近外框避免误缩到上半截文本区
+      if (outerRect.width <= vw * 0.88) return outer
       let cur = editor.parentElement
       let best = outer
       while (cur && cur !== outer) {
         if (isReasonable(cur)) {
           const cr = cur.getBoundingClientRect()
-          if (cr.width >= 240 && cr.width < outerRect.width - 24 && cr.height >= 40) {
+          if (cr.width >= 240 && cr.width < outerRect.width - 24 && cr.height >= outerRect.height * 0.7) {
             best = cur
           }
         }
@@ -3322,7 +3325,7 @@
         safeEl('span', { className: 'bc-drag-hint' }, '⋮⋮'),
         safeEl('span', { className: 'bc-title' }, '📦 BlockClip to ZIP'),
         safeEl('span', { className: 'bc-tag' }, IS_AISTUDIO ? 'AI Studio' : 'Gemini'),
-        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.7')
+        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.8')
       ),
       safeEl('div', { className: 'bc-actions' }, settingsBtn, clearBtn, closeBtn)
     )
@@ -3495,15 +3498,15 @@
       const btnW = dockBtn.offsetWidth || Math.round(dockBtn.getBoundingClientRect().width) || 104
       const btnH = dockBtn.offsetHeight || Math.round(dockBtn.getBoundingClientRect().height) || 26
 
-      const rawX = rect.left + 12
+      const rawX = rect.left
       const spaceBelow = vh - rect.bottom
-      let rawY = rect.bottom + 4
-      if (rawY + btnH > vh - 2) {
-        rawY = spaceBelow >= 18 ? vh - btnH - 2 : rect.top - btnH - 6
+      let rawY = rect.bottom + 8
+      if (rawY + btnH > vh - 4) {
+        rawY = spaceBelow >= 18 ? vh - btnH - 4 : rect.top - btnH - 8
       }
 
       const x = Math.round(Math.min(Math.max(8, rawX), Math.max(8, vw - btnW - 8)))
-      const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 2)))
+      const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 4)))
       const key = `${x},${y},${btnW}`
 
       if (dockBtn.classList.contains('hidden')) dockBtn.classList.remove('hidden')
