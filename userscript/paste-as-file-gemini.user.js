@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         剪贴板/长文本转文件粘贴助手 (Gemini & AI Studio 全浏览器丝滑终极版 Pro)
 // @namespace    https://serdarvural.dev/userscripts
-// @version      8.3.8
+// @version      8.3.9
 // @description  全原生 DOM 构建(100% 兼容 TrustedHTML CSP)：融合【Shadow DOM 对话框外框磁吸秒传】+【四边半隐藏悬浮面板】+【原生超长粘贴自动转附件】+【与 BlockClip 双脚本并排防卡顿协同】，支持粘贴模式(零遮罩闪烁)/拖拽模式/自动兜底切换。
 // @author       Serdar Vural / 六月的雨
 // @license      MIT
@@ -263,8 +263,26 @@
     ])
   }
 
-  function resolveCompactComposerBox(editor, candidateSelectors) {
+  function hasVisualCardBox(el) {
+    if (!el || !el.isConnected) return false
+    try {
+      const cs = getComputedStyle(el)
+      const radius = parseFloat(cs.borderTopLeftRadius) || 0
+      if (radius < 8) return false
+      const hasBorder = (parseFloat(cs.borderLeftWidth) || 0) > 0 || (parseFloat(cs.borderTopWidth) || 0) > 0
+      const hasShadow = Boolean(cs.boxShadow && cs.boxShadow !== 'none')
+      const bg = cs.backgroundColor || ''
+      const m = bg.match(/rgba?\(\s*[\d.]+[,\s]+[\d.]+[,\s]+[\d.]+(?:\s*[,/]\s*([\d.]+%?))?\s*\)/i)
+      const alpha = m ? (m[1] === undefined ? 1 : m[1].endsWith('%') ? parseFloat(m[1]) / 100 : parseFloat(m[1])) : 0
+      return hasBorder || hasShadow || alpha > 0.05
+    } catch {
+      return false
+    }
+  }
+
+  function resolveCompactComposerBox(editor, candidateSelectors, options = {}) {
     if (!editor || !editor.isConnected) return null
+    const { preferVisualCard = false } = options
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280
     const vh = window.innerHeight || document.documentElement.clientHeight || 800
     const isReasonable = (el) => {
@@ -281,6 +299,18 @@
       }
     }
     if (outer) {
+      if (preferVisualCard) {
+        let cur = editor
+        let visualCard = null
+        for (let depth = 0; depth < 8 && cur && cur !== document.body && cur.tagName !== 'MAIN'; depth++) {
+          if (cur !== editor && isReasonable(cur) && hasVisualCardBox(cur)) {
+            visualCard = cur
+          }
+          if (cur === outer) break
+          cur = cur.parentElement
+        }
+        if (visualCard) return visualCard
+      }
       const outerRect = outer.getBoundingClientRect()
       // 仅当命中的是最外层满宽容器时才向内找居中输入框卡片，且要求高度接近外框避免误缩到上半截文本区
       if (outerRect.width <= vw * 0.88) return outer
@@ -381,13 +411,11 @@
       },
 
       findComposerBox: (editor) =>
-        resolveCompactComposerBox(editor, [
-          '.prompt-input-wrapper-container',
-          'ms-prompt-input-wrapper',
-          'ms-prompt-box',
-          'ms-chunk-input',
-          'footer'
-        ]),
+        resolveCompactComposerBox(
+          editor,
+          ['.prompt-input-wrapper-container', 'ms-prompt-input-wrapper', 'ms-prompt-box', 'ms-chunk-input', 'footer'],
+          { preferVisualCard: true }
+        ),
 
       findDropTarget: (editor) =>
         document.querySelector('[xapfileselectordropzone]') ||
@@ -1382,7 +1410,7 @@
       },
       [
         'Gemini / AI Studio 转文件助手',
-        h('small', { text: 'v8.3.8', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+        h('small', { text: 'v8.3.9', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
       ]
     )
 
@@ -2137,7 +2165,9 @@
     const bcWidth = bcHost ? Number(bcHost.dataset.bcDockWidth) || 0 : 0
     const leftOffset = bcWidth > 0 ? bcWidth + 6 : 0
 
-    const rawX = rect.left + leftOffset
+    const padLeft =
+      SITE === ADAPTERS.aistudio && !hasVisualCardBox(box) ? parseFloat(getComputedStyle(box).paddingLeft) || 0 : 0
+    const rawX = rect.left + padLeft + leftOffset
     const spaceBelow = vh - rect.bottom
     let rawY = rect.bottom + 8
     if (rawY + btnH > vh - 4) {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BlockClip to ZIP for Gemini & AI Studio (丝滑无闪烁 Pro)
 // @namespace    https://github.com/symudo/block-clip
-// @version      3.1.8
+// @version      3.1.9
 // @description  将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置原生流式 DEFLATE 压缩引擎(零CDN/彻底修复沙箱卡死)，融合【Shadow DOM 对话框外框磁吸秒传】+【全程可视化进度 HUD】+【粘贴无闪烁/原生Input/自动兜底】+【聊天框自动转附件】+【四边半隐藏自由吸附】+【双脚本并排防卡顿协同】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
 // @author       六月的雨
 // @license      MIT
@@ -259,8 +259,26 @@
     return results
   }
 
-  function resolveCompactComposerBox(editor, candidateSelectors) {
+  function hasVisualCardBox(el) {
+    if (!el || !el.isConnected) return false
+    try {
+      const cs = getComputedStyle(el)
+      const radius = parseFloat(cs.borderTopLeftRadius) || 0
+      if (radius < 8) return false
+      const hasBorder = (parseFloat(cs.borderLeftWidth) || 0) > 0 || (parseFloat(cs.borderTopWidth) || 0) > 0
+      const hasShadow = Boolean(cs.boxShadow && cs.boxShadow !== 'none')
+      const bg = cs.backgroundColor || ''
+      const m = bg.match(/rgba?\(\s*[\d.]+[,\s]+[\d.]+[,\s]+[\d.]+(?:\s*[,/]\s*([\d.]+%?))?\s*\)/i)
+      const alpha = m ? (m[1] === undefined ? 1 : m[1].endsWith('%') ? parseFloat(m[1]) / 100 : parseFloat(m[1])) : 0
+      return hasBorder || hasShadow || alpha > 0.05
+    } catch {
+      return false
+    }
+  }
+
+  function resolveCompactComposerBox(editor, candidateSelectors, options = {}) {
     if (!editor || !editor.isConnected) return null
+    const { preferVisualCard = false } = options
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280
     const vh = window.innerHeight || document.documentElement.clientHeight || 800
     const isReasonable = (el) => {
@@ -277,6 +295,18 @@
       }
     }
     if (outer) {
+      if (preferVisualCard) {
+        let cur = editor
+        let visualCard = null
+        for (let depth = 0; depth < 8 && cur && cur !== document.body && cur.tagName !== 'MAIN'; depth++) {
+          if (cur !== editor && isReasonable(cur) && hasVisualCardBox(cur)) {
+            visualCard = cur
+          }
+          if (cur === outer) break
+          cur = cur.parentElement
+        }
+        if (visualCard) return visualCard
+      }
       const outerRect = outer.getBoundingClientRect()
       // 仅当命中的是最外层满宽容器时才向内找居中输入框卡片，且要求高度接近外框避免误缩到上半截文本区
       if (outerRect.width <= vw * 0.88) return outer
@@ -356,13 +386,11 @@
         return lastVisible(selectors, 'ms-system-instructions')
       },
       findComposerBox: (editor) =>
-        resolveCompactComposerBox(editor, [
-          '.prompt-input-wrapper-container',
-          'ms-prompt-input-wrapper',
-          'ms-prompt-box',
-          'ms-chunk-input',
-          'footer'
-        ]),
+        resolveCompactComposerBox(
+          editor,
+          ['.prompt-input-wrapper-container', 'ms-prompt-input-wrapper', 'ms-prompt-box', 'ms-chunk-input', 'footer'],
+          { preferVisualCard: true }
+        ),
       findUploadScope: (editor) =>
         editor.closest('ms-prompt-box') ||
         editor.closest('ms-prompt-input-wrapper') ||
@@ -3325,7 +3353,7 @@
         safeEl('span', { className: 'bc-drag-hint' }, '⋮⋮'),
         safeEl('span', { className: 'bc-title' }, '📦 BlockClip to ZIP'),
         safeEl('span', { className: 'bc-tag' }, IS_AISTUDIO ? 'AI Studio' : 'Gemini'),
-        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.8')
+        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.9')
       ),
       safeEl('div', { className: 'bc-actions' }, settingsBtn, clearBtn, closeBtn)
     )
@@ -3498,7 +3526,8 @@
       const btnW = dockBtn.offsetWidth || Math.round(dockBtn.getBoundingClientRect().width) || 104
       const btnH = dockBtn.offsetHeight || Math.round(dockBtn.getBoundingClientRect().height) || 26
 
-      const rawX = rect.left
+      const padLeft = IS_AISTUDIO && !hasVisualCardBox(box) ? parseFloat(getComputedStyle(box).paddingLeft) || 0 : 0
+      const rawX = rect.left + padLeft
       const spaceBelow = vh - rect.bottom
       let rawY = rect.bottom + 8
       if (rawY + btnH > vh - 4) {
