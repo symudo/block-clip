@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         剪贴板/长文本转文件粘贴助手 (Gemini & AI Studio 全浏览器丝滑终极版 Pro)
 // @namespace    https://serdarvural.dev/userscripts
-// @version      8.3.5
-// @description  全原生 DOM 构建(100% 兼容 TrustedHTML CSP)：融合【内嵌一键秒传】+【右侧悬浮面板】+【原生超长粘贴自动转附件】+【与 BlockClip 双脚本防卡顿协同】，支持粘贴模式(零遮罩闪烁)/拖拽模式/自动兜底切换与防丢失挂载校验。
+// @version      8.3.6
+// @description  全原生 DOM 构建(100% 兼容 TrustedHTML CSP)：融合【Shadow DOM 对话框外框磁吸秒传】+【四边半隐藏悬浮面板】+【原生超长粘贴自动转附件】+【与 BlockClip 双脚本并排防卡顿协同】，支持粘贴模式(零遮罩闪烁)/拖拽模式/自动兜底切换。
 // @author       Serdar Vural / 六月的雨
 // @license      MIT
 // @icon         data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%2024%2024%27%3E%3Crect%20width%3D%2724%27%20height%3D%2724%27%20rx%3D%275%27%20fill%3D%27%231e8e3e%27/%3E%3Cpath%20d%3D%27M8%205.5h5.2L17%209.3V18a1.2%201.2%200%200%201-1.2%201.2H8A1.2%201.2%200%200%201%206.8%2018V6.7A1.2%201.2%200%200%201%208%205.5z%27%20fill%3D%27%23fff%27/%3E%3Cpath%20d%3D%27M9.2%2012h5.4M9.2%2014.4h5.4M9.2%2016.8h3.2%27%20stroke%3D%27%231e8e3e%27%20stroke-width%3D%271.2%27%20stroke-linecap%3D%27round%27/%3E%3C/svg%3E
@@ -23,6 +23,7 @@
   const BUTTON_ID = 'gemini-paste-as-file-btn'
   const BLOCKCLIP_HOST_ID = 'blockclip-to-zip-root'
   const BLOCKCLIP_BTN_ID = 'blockclip-paste-as-zip-btn'
+  const DOCK_SYNC_EVENT = 'blockclip-gemini-dock-sync'
   if (document.getElementById(HOST_ID)) return
 
   const IS_FIREFOX = /Firefox\//i.test(navigator.userAgent)
@@ -129,12 +130,10 @@
   const SINGLE_MODE_VERIFY_MS = 1200
   const PRIMARY_TIMEOUT_MS = 1300
   const FALLBACK_TIMEOUT_MS = 650
-  const SWEEP_MS = 1200
-  const VISIBILITY_CHECK_EVERY = 5
-  const OBSERVER_THROTTLE_MS = 250
+  const SWEEP_MS = 800
+  const MISSING_EDITOR_GRACE_MS = 350
+  const OBSERVER_THROTTLE_MS = 180
   const OBSERVER_WINDOW_MS = 4000
-  const FAILED_SLOT_BASE_COOLDOWN_MS = 2000
-  const FAILED_SLOT_MAX_COOLDOWN_MS = 6000
 
   let ffTipShown = false
   let busy = false
@@ -264,6 +263,41 @@
     ])
   }
 
+  function resolveCompactComposerBox(editor, candidateSelectors) {
+    if (!editor || !editor.isConnected) return null
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800
+    const isReasonable = (el) => {
+      if (!el || !el.isConnected) return false
+      const r = el.getBoundingClientRect()
+      return r.width >= 180 && r.height >= 36 && r.height <= vh * 0.72
+    }
+    let outer = null
+    for (const sel of candidateSelectors) {
+      const hit = editor.closest(sel)
+      if (hit && isReasonable(hit)) {
+        outer = hit
+        break
+      }
+    }
+    if (outer) {
+      const outerRect = outer.getBoundingClientRect()
+      let cur = editor.parentElement
+      let best = outer
+      while (cur && cur !== outer) {
+        if (isReasonable(cur)) {
+          const cr = cur.getBoundingClientRect()
+          if (cr.width >= 240 && cr.width < outerRect.width - 24 && cr.height >= 40) {
+            best = cur
+          }
+        }
+        cur = cur.parentElement
+      }
+      return best
+    }
+    if (isReasonable(editor.parentElement)) return editor.parentElement
+    return isReasonable(editor) ? editor : null
+  }
+
   // ------------------------------------------------------------------
   // 站点专属适配器 (Gemini & Google AI Studio)
   // ------------------------------------------------------------------
@@ -284,18 +318,15 @@
         return lastVisible(selectors)
       },
 
-      findSlot: () => {
-        const trailing = firstVisible(['.trailing-actions-wrapper', '.input-buttons-wrapper-right'])
-        if (trailing) return { parent: trailing, before: trailing.firstElementChild }
-
-        const leading = firstVisible(['.leading-actions-wrapper', '.leading-actions'])
-        if (leading) return { parent: leading, before: null }
-
-        const old = firstVisible(['.input-area-container .send-button-container'])
-        if (old) return { parent: old, before: old.firstElementChild }
-
-        return null
-      },
+      findComposerBox: (editor) =>
+        resolveCompactComposerBox(editor, [
+          '.input-area-container',
+          'input-area-v2',
+          'fieldset',
+          '.text-input-field',
+          'input-container',
+          'form'
+        ]),
 
       findDropTarget: (editor) =>
         document.querySelector('[xapfileselectordropzone]') ||
@@ -346,46 +377,14 @@
         return lastVisible(selectors, 'ms-system-instructions')
       },
 
-      findSlot: (editor) => {
-        const scopedRoot =
-          (editor &&
-            (editor.closest('ms-prompt-box') ||
-              editor.closest('ms-prompt-input-wrapper') ||
-              editor.closest('ms-chunk-input') ||
-              editor.closest('footer'))) ||
-          firstVisible(['ms-prompt-box', 'ms-prompt-input-wrapper'])
-
-        const root = scopedRoot || document
-
-        const runBtn = firstVisible(['ms-run-button', 'button.run-button[aria-label="Run"]'], null, root)
-        if (runBtn) {
-          const runWrapper = runBtn.closest('.button-wrapper') || runBtn
-          if (runWrapper.parentElement && isVisibleOnce(runWrapper.parentElement)) {
-            return { parent: runWrapper.parentElement, before: runWrapper }
-          }
-        }
-
-        const addMenu = firstVisible(['ms-add-chunk-menu'], null, root)
-        if (addMenu) {
-          const addWrapper = addMenu.closest('.button-wrapper') || addMenu
-          if (addWrapper.parentElement && isVisibleOnce(addWrapper.parentElement)) {
-            return { parent: addWrapper.parentElement, before: addWrapper }
-          }
-        }
-
-        if (scopedRoot) {
-          const fallbackBar = firstVisible(
-            ['.actions-wrapper', '.right-side', '.prompt-input-wrapper-container'],
-            null,
-            scopedRoot
-          )
-          if (fallbackBar) {
-            return { parent: fallbackBar, before: fallbackBar.lastElementChild }
-          }
-        }
-
-        return null
-      },
+      findComposerBox: (editor) =>
+        resolveCompactComposerBox(editor, [
+          '.prompt-input-wrapper-container',
+          'ms-prompt-input-wrapper',
+          'ms-prompt-box',
+          'ms-chunk-input',
+          'footer'
+        ]),
 
       findDropTarget: (editor) =>
         document.querySelector('[xapfileselectordropzone]') ||
@@ -885,7 +884,7 @@
     const effectiveStem = timeStem && fileName && fileName.includes(timeStem) ? timeStem : ''
     const attrSel = buildFileAttrSelector(fileName, effectiveStem)
 
-    const selfBtn = cachedBtn?.isConnected ? cachedBtn : document.getElementById(BUTTON_ID)
+    const selfBtn = dockBtn?.isConnected ? dockBtn : document.getElementById(BUTTON_ID)
     const blockClipHost = document.getElementById(BLOCKCLIP_HOST_ID)
     const blockClipBtn = document.getElementById(BLOCKCLIP_BTN_ID)
     const isIgnoredNode = (node) =>
@@ -1109,8 +1108,8 @@
   }
 
   function setBtnBusy(flag) {
-    if (!cachedBtn) return
-    cachedBtn.style.opacity = flag ? '0.5' : cachedBtn.dataset.floating === '1' ? '1' : '0.88'
+    if (!dockBtn) return
+    dockBtn.classList.toggle('busy', Boolean(flag))
   }
 
   function releaseDelayFor(mode) {
@@ -1252,14 +1251,14 @@
   }
 
   // ------------------------------------------------------------------
-  // 右侧 Shadow DOM 悬浮面板（全纯 DOM + CSSOM 构建，彻底免疫 CSP）
+  // Shadow DOM 悬浮面板 + 对话框外框磁吸按钮（全纯 DOM + CSSOM 构建，彻底免疫 CSP）
   // ------------------------------------------------------------------
   let toggleBtn
   let panel
-  let cachedBtn = null
-  let failedSlotParent = null
-  let failedSlotAt = 0
-  let failedSlotCount = 0
+  let dockBtn = null
+  let observedComposerBox = null
+  let missingEditorSince = 0
+  let lastDockKey = ''
 
   function parseBgLuma(el) {
     if (!el) return null
@@ -1340,7 +1339,13 @@
       '.txt-dock-tab[data-edge="top"]:hover, .txt-dock-tab[data-edge="top"]:focus-visible { transform: translate(-50%, 0); }',
       '.txt-dock-tab[data-edge="bottom"] { writing-mode: horizontal-tb; padding: 4px 8px; border-bottom: none; border-radius: 6px 6px 0 0; transform: translate(-50%, calc(100% - 7px)); }',
       '.txt-dock-tab[data-edge="bottom"]:hover, .txt-dock-tab[data-edge="bottom"]:focus-visible { transform: translate(-50%, 0); }',
-      '.txt-dock-tab.dragging { cursor: grabbing; opacity: 1; transition: none; border: 1px solid rgba(255,255,255,0.34); border-radius: 6px; transform: translate(-50%, -50%) !important; }'
+      '.txt-dock-tab.dragging { cursor: grabbing; opacity: 1; transition: none; border: 1px solid rgba(255,255,255,0.34); border-radius: 6px; transform: translate(-50%, -50%) !important; }',
+      '.txt-composer-dock-btn { position: fixed; top: 0; left: 0; margin: 0; display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px; border-radius: 999px; background: rgba(38, 38, 42, 0.86); color: #f4f4f5; border: 1px solid rgba(255, 255, 255, 0.16); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; cursor: pointer; user-select: none; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22); z-index: 2147483643; opacity: 0.92; transition: opacity 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, visibility 0.14s ease; }',
+      ':host([data-theme="light"]) .txt-composer-dock-btn { background: rgba(255, 255, 255, 0.9); color: #18181b; border-color: rgba(15, 23, 42, 0.14); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08); }',
+      '.txt-composer-dock-btn:hover { opacity: 1; background: rgba(56, 56, 62, 0.94); border-color: rgba(255, 255, 255, 0.3); }',
+      ':host([data-theme="light"]) .txt-composer-dock-btn:hover { background: rgba(244, 244, 245, 0.98); border-color: rgba(15, 23, 42, 0.28); }',
+      '.txt-composer-dock-btn.busy { opacity: 0.5; cursor: progress; }',
+      '.txt-composer-dock-btn.hidden { opacity: 0; visibility: hidden; pointer-events: none; }'
     ].join('\n')
     let styleInjected = false
     try {
@@ -1374,7 +1379,7 @@
       },
       [
         'Gemini / AI Studio 转文件助手',
-        h('small', { text: 'v8.3.5', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+        h('small', { text: 'v8.3.6', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
       ]
     )
 
@@ -1646,6 +1651,20 @@
       [headerRow, nameRow, textArea, metaBar, settingBox, btnGroup, statusDiv]
     )
 
+    dockBtn = h('button', {
+      id: BUTTON_ID,
+      type: 'button',
+      className: 'txt-composer-dock-btn hidden',
+      text: T.label,
+      title: T.tooltip
+    })
+    dockBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      triggerActivePasteAsFile()
+    })
+
+    shadow.appendChild(dockBtn)
     shadow.appendChild(toggleBtn)
     shadow.appendChild(panel)
 
@@ -1653,6 +1672,7 @@
     function applyTheme() {
       const dark = isPageDark()
       lastAppliedDark = dark
+      host.dataset.theme = dark ? 'dark' : 'light'
       const bgPanel = dark ? '#1e1f22' : '#ffffff'
       const bgSubtle = dark ? '#2b2d31' : '#f4f4f5'
       const bgInput = dark ? '#2b2d31' : '#fafafa'
@@ -2001,11 +2021,10 @@
       }
     })
 
-    // 面板打开期间同步页面主题变化（不监听高频 style 属性，零性能损耗）
+    // 跟随站点主题切换同步面板与磁吸按钮（按 lastAppliedDark 去重，不监听高频 style 属性）
     let themeObserver = null
     let themeObserverActive = false
     const refreshTheme = () => {
-      if (panel.style.display === 'none') return
       if (lastAppliedDark !== null && isPageDark() === lastAppliedDark) return
       applyTheme()
     }
@@ -2047,185 +2066,102 @@
       closePanel,
       isPanelOpen: () => panel.style.display !== 'none',
       startThemeWatch,
-      stopThemeWatch
+      stopThemeWatch,
+      refreshTheme
     }
   }
 
   // ------------------------------------------------------------------
-  // 工具栏内嵌按钮挂载 + 浮动按钮兜底（📄 粘贴为文件）
+  // Shadow DOM 对话框外框磁吸定位（零侵入 Gemini/AI Studio DOM + 与 BlockClip 自动并排）
   // ------------------------------------------------------------------
-  function styleInline(btn) {
-    Object.assign(btn.style, {
-      display: 'inline-flex',
-      alignItems: 'center',
-      alignSelf: 'center',
-      gap: '4px',
-      height: '28px',
-      padding: '0 10px',
-      margin: '0 4px',
-      backgroundColor: 'rgba(128, 128, 128, 0.12)',
-      color: 'inherit',
-      border: '1px solid rgba(128, 128, 128, 0.28)',
-      borderRadius: '999px',
-      font: 'inherit',
-      fontSize: '12px',
-      fontWeight: '500',
-      cursor: 'pointer',
-      whiteSpace: 'nowrap',
-      lineHeight: '1',
-      flex: '0 0 auto',
-      transition: 'background-color 0.12s ease, opacity 0.12s ease, border-color 0.12s ease',
-      userSelect: 'none',
-      opacity: busy ? '0.5' : '0.88'
-    })
+  let boxResizeObserver = null
+  let dockSyncRafId = 0
 
-    btn.onmouseenter = () => {
-      if (busy) return
-      btn.style.opacity = '1'
-      btn.style.backgroundColor = 'rgba(128, 128, 128, 0.22)'
-      btn.style.borderColor = 'rgba(128, 128, 128, 0.45)'
-    }
-    btn.onmouseleave = () => {
-      if (busy) return
-      btn.style.opacity = '0.88'
-      btn.style.backgroundColor = 'rgba(128, 128, 128, 0.12)'
-      btn.style.borderColor = 'rgba(128, 128, 128, 0.28)'
-    }
+  function hideDockBtn() {
+    if (!dockBtn) return
+    if (!dockBtn.classList.contains('hidden')) dockBtn.classList.add('hidden')
+    lastDockKey = 'hidden'
   }
 
-  function styleFloating(btn) {
-    btn.onmouseenter = null
-    btn.onmouseleave = null
-    Object.assign(btn.style, {
-      position: 'fixed',
-      right: '24px',
-      bottom: '88px',
-      zIndex: '2147483645',
-      height: '34px',
-      padding: '0 14px',
-      backgroundColor: '#1e8e3e',
-      color: '#ffffff',
-      border: 'none',
-      borderRadius: '999px',
-      fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-      fontSize: '13px',
-      fontWeight: '600',
-      cursor: 'pointer',
-      boxShadow: '0 4px 14px rgba(0, 0, 0, 0.25)',
-      userSelect: 'none',
-      opacity: busy ? '0.5' : '1'
-    })
-  }
-
-  function createButton() {
-    const btn = h('button', {
-      id: BUTTON_ID,
-      type: 'button',
-      text: T.label,
-      title: T.tooltip
-    })
-    btn.addEventListener('click', (e) => {
-      e.preventDefault()
-      e.stopPropagation()
-      triggerActivePasteAsFile()
-    })
-    return btn
-  }
-
-  function usableSlot(editor) {
-    const slot = SITE.findSlot(editor)
-    if (!slot || !isVisibleOnce(slot.parent)) return null
-    if (failedSlotParent && failedSlotParent === slot.parent && failedSlotParent.isConnected) {
-      const cooldown = Math.min(
-        FAILED_SLOT_MAX_COOLDOWN_MS,
-        FAILED_SLOT_BASE_COOLDOWN_MS * 2 ** Math.min(Math.max(0, failedSlotCount - 1), 5)
-      )
-      if (Date.now() - failedSlotAt < cooldown) {
-        return null
+  function watchComposerBox(box) {
+    if (observedComposerBox === box) return
+    if (boxResizeObserver) {
+      boxResizeObserver.disconnect()
+      if (box?.isConnected) {
+        try {
+          boxResizeObserver.observe(box)
+          if (box.parentElement) boxResizeObserver.observe(box.parentElement)
+          const mainEl = document.querySelector('main, chat-app, ms-app')
+          if (mainEl && mainEl !== box && mainEl !== box.parentElement) boxResizeObserver.observe(mainEl)
+        } catch {}
       }
-    } else if (failedSlotParent && failedSlotParent !== slot.parent) {
-      failedSlotParent = null
-      failedSlotAt = 0
-      failedSlotCount = 0
     }
-    return slot
+    observedComposerBox = box || null
   }
 
-  function tryMountInline(slot, existingFloatBtn = null) {
-    if (!slot) return false
-    const btn = createButton()
-    const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
-    styleInline(btn)
-    try {
-      slot.parent.insertBefore(btn, before)
-    } catch {
-      try {
-        btn.remove()
-      } catch {}
-    }
-    if (btn.isConnected && isVisibleOnce(btn)) {
-      if (existingFloatBtn) existingFloatBtn.remove()
-      failedSlotParent = null
-      failedSlotAt = 0
-      failedSlotCount = 0
-      cachedBtn = btn
-      return true
-    }
-    try {
-      btn.remove()
-    } catch {}
-    failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
-    failedSlotParent = slot.parent
-    failedSlotAt = Date.now()
-    return false
-  }
-
-  function ensureButton(verifyVisibility = false) {
+  function syncComposerDock() {
     const mountParent = document.body || document.documentElement
     if (host && mountParent && !host.isConnected) {
       mountParent.appendChild(host)
     }
-
-    if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1') {
-      if (!verifyVisibility || isVisibleOnce(cachedBtn)) return 'inline'
-      cachedBtn.remove()
-      cachedBtn = null
-    }
+    if (!dockBtn) return 'none'
 
     const editor = SITE.findEditor()
-    if (!editor) {
-      if (cachedBtn && cachedBtn.dataset.floating === '1') {
-        cachedBtn.remove()
-        cachedBtn = null
-      }
+    const box = editor ? SITE.findComposerBox(editor) : null
+    if (!editor || !box) {
+      watchComposerBox(null)
+      const now = performance.now()
+      if (!missingEditorSince) missingEditorSince = now
+      if (now - missingEditorSince >= MISSING_EDITOR_GRACE_MS) hideDockBtn()
       return 'none'
     }
 
-    const existing = cachedBtn?.isConnected ? cachedBtn : document.getElementById(BUTTON_ID)
-    if (existing) {
-      if (existing.dataset.floating === '1') {
-        const slot = usableSlot(editor)
-        if (slot && tryMountInline(slot, existing)) return 'inline'
-        cachedBtn = existing
-        return 'floating'
-      }
-      if (isVisibleOnce(existing)) {
-        cachedBtn = existing
-        return 'inline'
-      }
-      existing.remove()
+    missingEditorSince = 0
+    watchComposerBox(box)
+
+    const rect = box.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) {
+      hideDockBtn()
+      return 'none'
     }
 
-    if (tryMountInline(usableSlot(editor))) return 'inline'
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800
+    const btnW = dockBtn.offsetWidth || Math.round(dockBtn.getBoundingClientRect().width) || 96
+    const btnH = dockBtn.offsetHeight || Math.round(dockBtn.getBoundingClientRect().height) || 26
 
-    const floatBtn = createButton()
-    styleFloating(floatBtn)
-    floatBtn.dataset.floating = '1'
-    if (mountParent) {
-      mountParent.appendChild(floatBtn)
-      cachedBtn = floatBtn
+    const bcHost = document.getElementById(BLOCKCLIP_HOST_ID)
+    const bcWidth = bcHost ? Number(bcHost.dataset.bcDockWidth) || 0 : 0
+    const rightOffset = bcWidth > 0 ? 12 + bcWidth + 6 : 12
+
+    const rawX = rect.right - rightOffset - btnW
+    let rawY = rect.top - btnH - 6
+    if (rawY < 8) rawY = rect.bottom + 6
+
+    const x = Math.round(Math.min(Math.max(8, rawX), Math.max(8, vw - btnW - 8)))
+    const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 8)))
+    const key = `${x},${y},${btnW},${bcWidth}`
+
+    if (dockBtn.classList.contains('hidden')) dockBtn.classList.remove('hidden')
+    if (key !== lastDockKey) {
+      dockBtn.style.transform = `translate3d(${x}px, ${y}px, 0)`
+      lastDockKey = key
     }
-    return 'floating'
+    return 'docked'
+  }
+
+  function scheduleDockSync() {
+    if (dockSyncRafId) return
+    dockSyncRafId = requestAnimationFrame(() => {
+      dockSyncRafId = 0
+      syncComposerDock()
+    })
+  }
+
+  if (typeof ResizeObserver === 'function') {
+    boxResizeObserver = new ResizeObserver(() => {
+      scheduleDockSync()
+    })
   }
 
   // ------------------------------------------------------------------
@@ -2332,21 +2268,22 @@
       let lastCheckTime = 0
       let observerActive = false
       let observerSleepTimer = null
-      let routeClickTimer = null
+      let routeClickTimers = []
       let forceWatchUntil = 0
       let sweepTimer = null
-      let sweepTick = 0
       let lastHref = location.href
+
+      function clearRouteClickTimers() {
+        for (const id of routeClickTimers) clearTimeout(id)
+        routeClickTimers = []
+      }
 
       function stopObserver() {
         if (observerSleepTimer) {
           clearTimeout(observerSleepTimer)
           observerSleepTimer = null
         }
-        if (routeClickTimer) {
-          clearTimeout(routeClickTimer)
-          routeClickTimer = null
-        }
+        clearRouteClickTimers()
         forceWatchUntil = 0
         if (observerActive) {
           observer.disconnect()
@@ -2360,17 +2297,23 @@
           cancelAnimationFrame(domCheckRafId)
           domCheckRafId = 0
         }
+        if (dockSyncRafId) {
+          cancelAnimationFrame(dockSyncRafId)
+          dockSyncRafId = 0
+        }
         checkQueued = false
       }
 
-      function isInlineHealthy() {
-        return Boolean(cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1' && (!host || host.isConnected))
+      function isDockHealthy() {
+        return Boolean(
+          observedComposerBox?.isConnected && (!host || host.isConnected) && !dockBtn?.classList.contains('hidden')
+        )
       }
 
       function startWatchWindow(durationMs = OBSERVER_WINDOW_MS, force = false) {
         if (document.visibilityState !== 'visible' || !document.body) return
         if (force) forceWatchUntil = Math.max(forceWatchUntil, performance.now() + durationMs)
-        if (!force && performance.now() >= forceWatchUntil && isInlineHealthy()) {
+        if (!force && performance.now() >= forceWatchUntil && isDockHealthy()) {
           stopObserver()
           return
         }
@@ -2382,19 +2325,24 @@
         observerSleepTimer = setTimeout(stopObserver, durationMs)
       }
 
-      function runMountCheck(verifyVisibility = false) {
-        const state = ensureButton(verifyVisibility)
-        if (state === 'inline' && performance.now() >= forceWatchUntil) {
+      function runMountCheck() {
+        const state = syncComposerDock()
+        if (state === 'docked' && performance.now() >= forceWatchUntil) {
           stopObserver()
         }
         return state
       }
 
-      // 仅在需要挂载/切换路由时短窗监听 DOM，切页强守窗内若按钮被框架卸载则毫秒级重挂
+      // 仅在切对话/锚点丢失时短窗监听 DOM；稳态下靠 ResizeObserver + 低频坐标对齐，零卡顿
       const observer = new MutationObserver(() => {
+        const hrefChanged = location.href !== lastHref
+        if (hrefChanged) {
+          lastHref = location.href
+          forceWatchUntil = Math.max(forceWatchUntil, performance.now() + OBSERVER_WINDOW_MS)
+        }
         const inForceWindow = performance.now() < forceWatchUntil
-        if (isInlineHealthy()) {
-          if (!inForceWindow) stopObserver()
+        if (!hrefChanged && !inForceWindow && isDockHealthy()) {
+          stopObserver()
           return
         }
         if (checkQueued) return
@@ -2409,11 +2357,8 @@
             domCheckRafId = 0
             checkQueued = false
             lastCheckTime = performance.now()
-            const state = runMountCheck(false)
-            if (
-              performance.now() >= forceWatchUntil &&
-              (state === 'inline' || (state === 'floating' && failedSlotCount > 0))
-            ) {
+            const state = runMountCheck()
+            if (performance.now() >= forceWatchUntil && state === 'docked') {
               stopObserver()
             }
           })
@@ -2423,14 +2368,11 @@
       function onRouteOrWake(windowMs = OBSERVER_WINDOW_MS, force = false) {
         const hrefChanged = location.href !== lastHref
         if (hrefChanged) {
-          failedSlotParent = null
-          failedSlotAt = 0
-          failedSlotCount = 0
           lastHref = location.href
         }
         const needForce = force || hrefChanged
-        const state = runMountCheck(true)
-        if (needForce || state !== 'inline') {
+        const state = runMountCheck()
+        if (needForce || state !== 'docked') {
           startWatchWindow(windowMs, needForce)
         }
       }
@@ -2439,30 +2381,12 @@
         if (sweepTimer) return
         sweepTimer = setInterval(() => {
           if (document.visibilityState !== 'visible') return
-          sweepTick += 1
-
           if (location.href !== lastHref) {
             onRouteOrWake(OBSERVER_WINDOW_MS, true)
             return
           }
-
-          if (host && !host.isConnected) {
-            runMountCheck(false)
-          }
-
-          // 内嵌稳态下优先只查零回流的 isConnected，降低强制重排频率
-          if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1') {
-            if (sweepTick % VISIBILITY_CHECK_EVERY === 0) {
-              const state = runMountCheck(true)
-              if (state !== 'inline') startWatchWindow(OBSERVER_WINDOW_MS, false)
-            }
-            return
-          }
-
-          const state = runMountCheck(false)
-          if (state !== 'inline' && failedSlotCount === 0) {
-            startWatchWindow(OBSERVER_WINDOW_MS, false)
-          }
+          const state = runMountCheck()
+          if (state !== 'docked') startWatchWindow(OBSERVER_WINDOW_MS, false)
         }, SWEEP_MS)
       }
 
@@ -2472,6 +2396,19 @@
           sweepTimer = null
         }
       }
+
+      window.addEventListener(DOCK_SYNC_EVENT, scheduleDockSync)
+      window.addEventListener('resize', scheduleDockSync)
+      window.addEventListener('scroll', scheduleDockSync, { passive: true })
+      document.addEventListener(
+        'keydown',
+        (e) => {
+          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !isEventFromHost(e)) {
+            onRouteOrWake(2500, true)
+          }
+        },
+        true
+      )
 
       try {
         const nav = rawWin?.navigation || window.navigation
@@ -2485,12 +2422,15 @@
         (e) => {
           const target = e.target
           if (!isElement(target) || isEventFromHost(e)) return
-          if (!target.closest('a[href], [role="link"], nav button, aside button')) return
-          if (routeClickTimer) clearTimeout(routeClickTimer)
-          routeClickTimer = setTimeout(() => {
-            routeClickTimer = null
-            onRouteOrWake(OBSERVER_WINDOW_MS, true)
-          }, 160)
+          if (!target.closest('a[href], [role="link"], nav button, aside button, header button')) return
+          clearRouteClickTimers()
+          for (const ms of [120, 360, 750]) {
+            routeClickTimers.push(
+              setTimeout(() => {
+                onRouteOrWake(OBSERVER_WINDOW_MS, ms === 120)
+              }, ms)
+            )
+          }
         },
         true
       )
@@ -2501,8 +2441,9 @@
           () => {
             clearAllResiduals()
             stopObserver()
+            watchComposerBox(null)
             stopSweep()
-            if (panelApi) panelApi.stopThemeWatch()
+            panelApi?.stopThemeWatch?.()
           },
           true
         )
@@ -2513,9 +2454,10 @@
           evtName,
           () => {
             if (!busy) clearAllResiduals()
-            if (panelApi) panelApi.startThemeWatch()
+            panelApi?.startThemeWatch?.()
+            panelApi?.refreshTheme?.()
             startSweep()
-            onRouteOrWake(OBSERVER_WINDOW_MS)
+            onRouteOrWake(OBSERVER_WINDOW_MS, true)
           },
           true
         )
@@ -2524,20 +2466,23 @@
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible') {
           if (!busy) clearAllResiduals()
-          if (panelApi) panelApi.startThemeWatch()
+          panelApi?.startThemeWatch?.()
+          panelApi?.refreshTheme?.()
           startSweep()
           onRouteOrWake(OBSERVER_WINDOW_MS)
         } else {
           stopObserver()
+          watchComposerBox(null)
           stopSweep()
-          if (panelApi) panelApi.stopThemeWatch()
+          panelApi?.stopThemeWatch?.()
         }
       })
 
       startSweep()
-      onRouteOrWake(8000)
+      onRouteOrWake(8000, true)
+      requestAnimationFrame(syncComposerDock)
     } catch (err) {
-      console.error('[PasteAsFile] 按钮挂载器初始化失败:', err)
+      console.error('[PasteAsFile] 按钮磁吸定位初始化失败:', err)
     }
 
     // ----------------------------------------------------------------

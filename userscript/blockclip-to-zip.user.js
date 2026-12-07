@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BlockClip to ZIP for Gemini & AI Studio (丝滑无闪烁 Pro)
 // @namespace    https://github.com/symudo/block-clip
-// @version      3.1.5
-// @description  将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置原生流式 DEFLATE 压缩引擎(零CDN/彻底修复沙箱卡死)，融合【工具栏内嵌秒传】+【全程可视化进度 HUD】+【粘贴无闪烁/原生Input/自动兜底】+【聊天框自动转附件】+【侧边栏与面板上下自由拖动】+【双脚本防卡顿协同】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
+// @version      3.1.6
+// @description  将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置原生流式 DEFLATE 压缩引擎(零CDN/彻底修复沙箱卡死)，融合【Shadow DOM 对话框外框磁吸秒传】+【全程可视化进度 HUD】+【粘贴无闪烁/原生Input/自动兜底】+【聊天框自动转附件】+【四边半隐藏自由吸附】+【双脚本并排防卡顿协同】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
 // @author       六月的雨
 // @license      MIT
 // @match        *://gemini.google.com/*
@@ -28,6 +28,7 @@
   if (document.getElementById(HOST_ID)) return
 
   const STORAGE_KEY = 'blockclip_to_zip_prefs_v3'
+  const DOCK_SYNC_EVENT = 'blockclip-gemini-dock-sync'
   const LARGE_TEXT_THRESHOLD = 250 * 1024
   const SINGLE_FILE_INTERCEPT_MIN_CHARS = 4096
   const PREVIEW_CHAR_LIMIT = 2400
@@ -35,12 +36,10 @@
   const PRIMARY_TIMEOUT_MS = 1300
   const FALLBACK_TIMEOUT_MS = 650
   const POST_INJECT_CLEANUP_MS = 800
-  const SWEEP_MS = 1200
-  const VISIBILITY_CHECK_EVERY = 5
-  const OBSERVER_THROTTLE_MS = 250
+  const SWEEP_MS = 800
+  const MISSING_EDITOR_GRACE_MS = 350
+  const OBSERVER_THROTTLE_MS = 180
   const OBSERVER_WINDOW_MS = 4000
-  const FAILED_SLOT_BASE_COOLDOWN_MS = 2000
-  const FAILED_SLOT_MAX_COOLDOWN_MS = 6000
   const DRAG_THRESHOLD_PX = 5
   const ZIP_MAX_ENTRIES = 65535
   const ZIP_MAX_UINT32 = 0xffffffff
@@ -70,8 +69,7 @@
     autoCloseAfterInject: true,
     autoInterceptChatPaste: false,
     sideTabEdge: 'right',
-    sideTabPosPct: 54,
-    floatingBtnTopPct: 78
+    sideTabPosPct: 54
   }
 
   function clampNumber(val, min, max, fallback) {
@@ -98,8 +96,7 @@
           ? src.autoInterceptChatPaste
           : DEFAULT_PREFS.autoInterceptChatPaste,
       sideTabEdge: VALID_EDGES.has(src.sideTabEdge) ? src.sideTabEdge : DEFAULT_PREFS.sideTabEdge,
-      sideTabPosPct: clampNumber(legacyTop, 5, 95, DEFAULT_PREFS.sideTabPosPct),
-      floatingBtnTopPct: clampNumber(src.floatingBtnTopPct, 5, 95, DEFAULT_PREFS.floatingBtnTopPct)
+      sideTabPosPct: clampNumber(legacyTop, 5, 95, DEFAULT_PREFS.sideTabPosPct)
     }
   }
 
@@ -262,6 +259,41 @@
     return results
   }
 
+  function resolveCompactComposerBox(editor, candidateSelectors) {
+    if (!editor || !editor.isConnected) return null
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800
+    const isReasonable = (el) => {
+      if (!el || !el.isConnected) return false
+      const r = el.getBoundingClientRect()
+      return r.width >= 180 && r.height >= 36 && r.height <= vh * 0.72
+    }
+    let outer = null
+    for (const sel of candidateSelectors) {
+      const hit = editor.closest(sel)
+      if (hit && isReasonable(hit)) {
+        outer = hit
+        break
+      }
+    }
+    if (outer) {
+      const outerRect = outer.getBoundingClientRect()
+      let cur = editor.parentElement
+      let best = outer
+      while (cur && cur !== outer) {
+        if (isReasonable(cur)) {
+          const cr = cur.getBoundingClientRect()
+          if (cr.width >= 240 && cr.width < outerRect.width - 24 && cr.height >= 40) {
+            best = cur
+          }
+        }
+        cur = cur.parentElement
+      }
+      return best
+    }
+    if (isReasonable(editor.parentElement)) return editor.parentElement
+    return isReasonable(editor) ? editor : null
+  }
+
   const ADAPTERS = {
     gemini: {
       defaultStrategy: 'paste',
@@ -275,15 +307,15 @@
         if (active && isVisibleOnce(active) && selectors.some((s) => active.matches?.(s))) return active
         return lastVisible(selectors)
       },
-      findSlot: () => {
-        const trailing = firstVisible(['.trailing-actions-wrapper', '.input-buttons-wrapper-right'])
-        if (trailing) return { parent: trailing, before: trailing.firstElementChild }
-        const leading = firstVisible(['.leading-actions-wrapper', '.leading-actions'])
-        if (leading) return { parent: leading, before: null }
-        const old = firstVisible(['.input-area-container .send-button-container'])
-        if (old) return { parent: old, before: old.firstElementChild }
-        return null
-      },
+      findComposerBox: (editor) =>
+        resolveCompactComposerBox(editor, [
+          '.input-area-container',
+          'input-area-v2',
+          'fieldset',
+          '.text-input-field',
+          'input-container',
+          'form'
+        ]),
       findUploadScope: (editor) => {
         const explicit =
           editor.closest('input-container') || editor.closest('.input-area-container') || editor.closest('form')
@@ -320,39 +352,14 @@
         }
         return lastVisible(selectors, 'ms-system-instructions')
       },
-      findSlot: (editor) => {
-        const scopedRoot =
-          (editor &&
-            (editor.closest('ms-prompt-box') ||
-              editor.closest('ms-prompt-input-wrapper') ||
-              editor.closest('ms-chunk-input') ||
-              editor.closest('footer'))) ||
-          firstVisible(['ms-prompt-box', 'ms-prompt-input-wrapper'])
-        const root = scopedRoot || document
-        const runBtn = firstVisible(['ms-run-button', 'button.run-button[aria-label="Run"]'], null, root)
-        if (runBtn) {
-          const runWrapper = runBtn.closest('.button-wrapper') || runBtn
-          if (runWrapper.parentElement && isVisibleOnce(runWrapper.parentElement)) {
-            return { parent: runWrapper.parentElement, before: runWrapper }
-          }
-        }
-        const addMenu = firstVisible(['ms-add-chunk-menu'], null, root)
-        if (addMenu) {
-          const addWrapper = addMenu.closest('.button-wrapper') || addMenu
-          if (addWrapper.parentElement && isVisibleOnce(addWrapper.parentElement)) {
-            return { parent: addWrapper.parentElement, before: addWrapper }
-          }
-        }
-        if (scopedRoot) {
-          const fallbackBar = firstVisible(
-            ['.actions-wrapper', '.right-side', '.prompt-input-wrapper-container'],
-            null,
-            scopedRoot
-          )
-          if (fallbackBar) return { parent: fallbackBar, before: fallbackBar.lastElementChild }
-        }
-        return null
-      },
+      findComposerBox: (editor) =>
+        resolveCompactComposerBox(editor, [
+          '.prompt-input-wrapper-container',
+          'ms-prompt-input-wrapper',
+          'ms-prompt-box',
+          'ms-chunk-input',
+          'footer'
+        ]),
       findUploadScope: (editor) =>
         editor.closest('ms-prompt-box') ||
         editor.closest('ms-prompt-input-wrapper') ||
@@ -1782,6 +1789,29 @@
     .bc-side-tab.dragging { cursor: grabbing; opacity: 1; transition: none; border: 1px solid rgba(255, 255, 255, 0.36); border-radius: 6px; transform: translate(-50%, -50%) !important; }
     .bc-side-tab.hidden { display: none; }
 
+    .bc-composer-dock-btn {
+      position: fixed; top: 0; left: 0; margin: 0;
+      display: inline-flex; align-items: center; gap: 4px;
+      height: 26px; padding: 0 10px; border-radius: 999px;
+      background: rgba(59, 130, 246, 0.22); color: #dbeafe;
+      border: 1px solid rgba(96, 165, 250, 0.48);
+      backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+      font-family: inherit; font-size: 12px; font-weight: 500; line-height: 1;
+      white-space: nowrap; cursor: pointer; user-select: none;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+      z-index: 2147483643; opacity: 0.92;
+      transition: opacity 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, visibility 0.14s ease;
+    }
+    :host([data-theme="light"]) .bc-composer-dock-btn {
+      background: rgba(59, 130, 246, 0.12); color: #1d4ed8;
+      border-color: rgba(37, 99, 235, 0.36);
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+    }
+    .bc-composer-dock-btn:hover { opacity: 1; background: rgba(59, 130, 246, 0.34); border-color: rgba(96, 165, 250, 0.72); }
+    :host([data-theme="light"]) .bc-composer-dock-btn:hover { background: rgba(59, 130, 246, 0.22); border-color: rgba(37, 99, 235, 0.56); }
+    .bc-composer-dock-btn.busy { opacity: 0.5; cursor: progress; }
+    .bc-composer-dock-btn.hidden { opacity: 0; visibility: hidden; pointer-events: none; }
+
     .bc-panel {
       position: fixed; right: 16px; top: 50%; transform: none;
       width: 445px; max-width: calc(100vw - 28px); max-height: calc(100vh - 36px);
@@ -1942,10 +1972,10 @@
     let pendingChatPasteText = ''
     let pendingChatPasteTarget = null
 
-    let cachedInlineBtn = null
-    let failedSlotParent = null
-    let failedSlotAt = 0
-    let failedSlotCount = 0
+    let dockBtn = null
+    let observedComposerBox = null
+    let missingEditorSince = 0
+    let lastDockKey = ''
 
     function revokeCurrentUrl() {
       if (currentArtifactUrl) {
@@ -2176,95 +2206,6 @@
       handleEl.addEventListener('pointerup', finishDrag)
       handleEl.addEventListener('pointercancel', finishDrag)
       handleEl.addEventListener('lostpointercapture', finishDrag)
-    }
-
-    function applyVerticalCenterPosition(el, pct, marginPx = 12) {
-      if (!el) return pct
-      const vh = window.innerHeight || document.documentElement.clientHeight || 800
-      const h = el.offsetHeight || el.getBoundingClientRect().height
-      const halfH = h > 0 ? h / 2 : 36
-      const minCenter = Math.min(vh / 2, halfH + marginPx)
-      const maxCenter = Math.max(vh / 2, vh - halfH - marginPx)
-      const desired = (pct / 100) * vh
-      const clampedPx = Math.min(maxCenter, Math.max(minCenter, desired))
-      el.style.top = `${Math.round(clampedPx)}px`
-      return Number(((clampedPx / vh) * 100).toFixed(2))
-    }
-
-    function attachVerticalDrag(handleEl, targetEl, prefKey, options = {}) {
-      const { ignoreSelector = null, marginPx = 12, onDragEnd = null } = options
-      let pointerId = null
-      let startY = 0
-      let startCenterY = 0
-      let dragged = false
-      let suppressClickUntil = 0
-
-      handleEl.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0 && e.pointerType === 'mouse') return
-        if (ignoreSelector && e.target?.closest?.(ignoreSelector)) return
-        pointerId = e.pointerId
-        startY = e.clientY
-        const rect = targetEl.getBoundingClientRect()
-        startCenterY = rect.top + rect.height / 2
-        dragged = false
-        try {
-          handleEl.setPointerCapture(pointerId)
-        } catch {}
-      })
-
-      handleEl.addEventListener('pointermove', (e) => {
-        if (pointerId === null || e.pointerId !== pointerId) return
-        const dy = e.clientY - startY
-        if (!dragged && Math.abs(dy) >= DRAG_THRESHOLD_PX) {
-          dragged = true
-          targetEl.classList.add('dragging')
-        }
-        if (!dragged) return
-        e.preventDefault()
-        const vh = window.innerHeight || document.documentElement.clientHeight || 800
-        const h = targetEl.offsetHeight || targetEl.getBoundingClientRect().height
-        const halfH = h > 0 ? h / 2 : 36
-        const minCenter = Math.min(vh / 2, halfH + marginPx)
-        const maxCenter = Math.max(vh / 2, vh - halfH - marginPx)
-        const nextCenter = Math.min(maxCenter, Math.max(minCenter, startCenterY + dy))
-        targetEl.style.top = `${Math.round(nextCenter)}px`
-        prefs[prefKey] = Number(((nextCenter / vh) * 100).toFixed(2))
-      })
-
-      const finishDrag = (e) => {
-        if (pointerId === null || e.pointerId !== pointerId) return
-        try {
-          if (handleEl.hasPointerCapture?.(pointerId)) {
-            handleEl.releasePointerCapture(pointerId)
-          }
-        } catch {}
-        pointerId = null
-        if (dragged) {
-          targetEl.classList.remove('dragging')
-          suppressClickUntil = performance.now() + 350
-          handleEl.dataset.bcSuppressClick = '1'
-          savePrefs(prefs)
-          if (typeof onDragEnd === 'function') onDragEnd()
-        }
-        dragged = false
-      }
-
-      handleEl.addEventListener('pointerup', finishDrag)
-      handleEl.addEventListener('pointercancel', finishDrag)
-      handleEl.addEventListener('lostpointercapture', finishDrag)
-      handleEl.addEventListener(
-        'click',
-        (e) => {
-          if (performance.now() < suppressClickUntil || handleEl.dataset.bcSuppressClick === '1') {
-            suppressClickUntil = 0
-            delete handleEl.dataset.bcSuppressClick
-            e.preventDefault()
-            e.stopPropagation()
-            e.stopImmediatePropagation()
-          }
-        },
-        true
-      )
     }
 
     const hudSpinner = safeEl('span', { className: 'bc-spinner' })
@@ -2613,8 +2554,9 @@
     )
 
     function syncInlineBtnLabel() {
-      if (!cachedInlineBtn) return
-      cachedInlineBtn.textContent = prefs.exportMode === 'zip' ? '📦 粘贴为ZIP' : '📄 粘贴为MD'
+      if (!dockBtn) return
+      dockBtn.textContent = prefs.exportMode === 'zip' ? '📦 粘贴为ZIP' : '📄 粘贴为MD'
+      requestAnimationFrame(() => syncComposerDock(true))
     }
 
     function syncModeUI() {
@@ -2937,12 +2879,8 @@
       treeListEl.querySelectorAll('.bc-tree-check').forEach((cb) => {
         cb.disabled = outerBusy
       })
-      if (cachedInlineBtn) {
-        cachedInlineBtn.style.opacity = busy ? '0.5' : cachedInlineBtn.dataset.floating === '1' ? '1' : '0.88'
-        if (!busy && cachedInlineBtn.dataset.floating !== '1' && !cachedInlineBtn.matches(':hover')) {
-          cachedInlineBtn.style.backgroundColor = 'rgba(59, 130, 246, 0.14)'
-          cachedInlineBtn.style.borderColor = 'rgba(59, 130, 246, 0.36)'
-        }
+      if (dockBtn) {
+        dockBtn.classList.toggle('busy', busy)
       }
     }
 
@@ -3384,7 +3322,7 @@
         safeEl('span', { className: 'bc-drag-hint' }, '⋮⋮'),
         safeEl('span', { className: 'bc-title' }, '📦 BlockClip to ZIP'),
         safeEl('span', { className: 'bc-tag' }, IS_AISTUDIO ? 'AI Studio' : 'Gemini'),
-        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.5')
+        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.6')
       ),
       safeEl('div', { className: 'bc-actions' }, settingsBtn, clearBtn, closeBtn)
     )
@@ -3473,179 +3411,112 @@
       }
     }
 
-    function styleInlineBtn(btn) {
-      Object.assign(btn.style, {
-        display: 'inline-flex',
-        alignItems: 'center',
-        alignSelf: 'center',
-        gap: '4px',
-        height: '28px',
-        padding: '0 10px',
-        margin: '0 4px',
-        backgroundColor: 'rgba(59, 130, 246, 0.14)',
-        color: 'inherit',
-        border: '1px solid rgba(59, 130, 246, 0.36)',
-        borderRadius: '999px',
-        font: 'inherit',
-        fontSize: '12px',
-        fontWeight: '500',
-        cursor: 'pointer',
-        whiteSpace: 'nowrap',
-        lineHeight: '1',
-        flex: '0 0 auto',
-        transition: 'background-color 0.12s ease, opacity 0.12s ease, border-color 0.12s ease',
-        userSelect: 'none',
-        opacity: busy ? '0.5' : '0.88'
-      })
-      btn.onmouseenter = () => {
-        if (busy) return
-        btn.style.opacity = '1'
-        btn.style.backgroundColor = 'rgba(59, 130, 246, 0.24)'
-        btn.style.borderColor = 'rgba(59, 130, 246, 0.55)'
-      }
-      btn.onmouseleave = () => {
-        btn.style.backgroundColor = 'rgba(59, 130, 246, 0.14)'
-        btn.style.borderColor = 'rgba(59, 130, 246, 0.36)'
-        btn.style.opacity = busy ? '0.5' : '0.88'
-      }
-    }
+    dockBtn = safeEl(
+      'button',
+      {
+        id: INLINE_BTN_ID,
+        type: 'button',
+        className: 'bc-composer-dock-btn hidden',
+        title: '将剪贴板中的 BlockClip 代码一键打包并秒传为附件 (快捷键: Alt+Shift+Z | 面板: Alt+B)'
+      },
+      prefs.exportMode === 'zip' ? '📦 粘贴为ZIP' : '📄 粘贴为MD'
+    )
+    dockBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      runInstantFromClipboard()
+    })
 
-    function styleFloatingBtn(btn) {
-      Object.assign(btn.style, {
-        position: 'fixed',
-        right: '24px',
-        top: `${prefs.floatingBtnTopPct}%`,
-        transform: 'translateY(-50%)',
-        zIndex: '2147483645',
-        height: '34px',
-        padding: '0 14px',
-        backgroundColor: '#2563eb',
-        color: '#ffffff',
-        border: 'none',
-        borderRadius: '999px',
-        fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-        fontSize: '13px',
-        fontWeight: '600',
-        cursor: 'grab',
-        boxShadow: '0 4px 14px rgba(37, 99, 235, 0.32)',
-        userSelect: 'none',
-        touchAction: 'none',
-        opacity: busy ? '0.5' : '1'
-      })
-      btn.title = '上下拖动可调整位置 · 点击将剪贴板 BlockClip 秒传为附件 (Alt+Shift+Z)'
-      attachVerticalDrag(btn, btn, 'floatingBtnTopPct', { marginPx: 14 })
-    }
-
-    function createInlineButton() {
-      const btn = safeEl(
-        'button',
-        {
-          id: INLINE_BTN_ID,
-          type: 'button',
-          title: '将剪贴板中的 BlockClip 代码一键打包并秒传为附件 (快捷键: Alt+Shift+Z | 面板: Alt+B)'
-        },
-        prefs.exportMode === 'zip' ? '📦 粘贴为ZIP' : '📄 粘贴为MD'
-      )
-      btn.addEventListener('click', (e) => {
-        if (btn.dataset.bcSuppressClick === '1') return
-        e.preventDefault()
-        e.stopPropagation()
-        runInstantFromClipboard()
-      })
-      return btn
-    }
-
-    function usableSlot(editor) {
-      const slot = SITE.findSlot(editor)
-      if (!slot || !isVisibleOnce(slot.parent)) return null
-      if (failedSlotParent && failedSlotParent === slot.parent && failedSlotParent.isConnected) {
-        const cooldown = Math.min(
-          FAILED_SLOT_MAX_COOLDOWN_MS,
-          FAILED_SLOT_BASE_COOLDOWN_MS * 2 ** Math.min(Math.max(0, failedSlotCount - 1), 5)
-        )
-        if (Date.now() - failedSlotAt < cooldown) return null
-      } else if (failedSlotParent && failedSlotParent !== slot.parent) {
-        failedSlotParent = null
-        failedSlotAt = 0
-        failedSlotCount = 0
-      }
-      return slot
-    }
-
-    function tryMountInline(slot, existingFloatBtn = null) {
-      if (!slot) return false
-      const btn = createInlineButton()
-      const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
-      styleInlineBtn(btn)
+    function setPublishedDockWidth(widthPx) {
+      const next = String(Math.max(0, Math.round(widthPx)))
+      if (hostEl.dataset.bcDockWidth === next) return
+      hostEl.dataset.bcDockWidth = next
       try {
-        slot.parent.insertBefore(btn, before)
-      } catch {
-        try {
-          btn.remove()
-        } catch {}
-      }
-      if (btn.isConnected && isVisibleOnce(btn)) {
-        if (existingFloatBtn) existingFloatBtn.remove()
-        failedSlotParent = null
-        failedSlotAt = 0
-        failedSlotCount = 0
-        cachedInlineBtn = btn
-        return true
-      }
-      try {
-        btn.remove()
+        window.dispatchEvent(new Event(DOCK_SYNC_EVENT))
       } catch {}
-      failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
-      failedSlotParent = slot.parent
-      failedSlotAt = Date.now()
-      return false
     }
 
-    function ensureMounts(verifyVisibility = false) {
+    function hideDockBtn() {
+      if (!dockBtn) return
+      if (!dockBtn.classList.contains('hidden')) dockBtn.classList.add('hidden')
+      lastDockKey = 'hidden'
+      setPublishedDockWidth(0)
+    }
+
+    let boxResizeObserver = null
+    if (typeof ResizeObserver === 'function') {
+      boxResizeObserver = new ResizeObserver(() => {
+        scheduleDockSync()
+      })
+    }
+
+    function watchComposerBox(box) {
+      if (observedComposerBox === box) return
+      if (boxResizeObserver) {
+        boxResizeObserver.disconnect()
+        if (box?.isConnected) {
+          try {
+            boxResizeObserver.observe(box)
+            if (box.parentElement) boxResizeObserver.observe(box.parentElement)
+            const mainEl = document.querySelector('main, chat-app, ms-app')
+            if (mainEl && mainEl !== box && mainEl !== box.parentElement) boxResizeObserver.observe(mainEl)
+          } catch {}
+        }
+      }
+      observedComposerBox = box || null
+    }
+
+    function syncComposerDock(forceNotify = false) {
       const mountParent = document.body || document.documentElement
       if (hostEl && mountParent && !hostEl.isConnected) mountParent.appendChild(hostEl)
-
-      if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1') {
-        if (!verifyVisibility || isVisibleOnce(cachedInlineBtn)) return 'inline'
-        cachedInlineBtn.remove()
-        cachedInlineBtn = null
-      }
+      if (!dockBtn) return 'none'
 
       const editor = SITE.findEditor()
-      if (!editor) {
-        if (cachedInlineBtn && cachedInlineBtn.dataset.floating === '1') {
-          cachedInlineBtn.remove()
-          cachedInlineBtn = null
-        }
+      const box = editor ? SITE.findComposerBox(editor) : null
+      if (!editor || !box) {
+        watchComposerBox(null)
+        const now = performance.now()
+        if (!missingEditorSince) missingEditorSince = now
+        if (now - missingEditorSince >= MISSING_EDITOR_GRACE_MS) hideDockBtn()
         return 'none'
       }
 
-      const existing = cachedInlineBtn?.isConnected ? cachedInlineBtn : document.getElementById(INLINE_BTN_ID)
-      if (existing) {
-        if (existing.dataset.floating === '1') {
-          const slot = usableSlot(editor)
-          if (slot && tryMountInline(slot, existing)) return 'inline'
-          cachedInlineBtn = existing
-          return 'floating'
-        }
-        if (isVisibleOnce(existing)) {
-          cachedInlineBtn = existing
-          return 'inline'
-        }
-        existing.remove()
+      missingEditorSince = 0
+      watchComposerBox(box)
+
+      const rect = box.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) {
+        hideDockBtn()
+        return 'none'
       }
 
-      if (tryMountInline(usableSlot(editor))) return 'inline'
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800
+      const btnW = dockBtn.offsetWidth || Math.round(dockBtn.getBoundingClientRect().width) || 104
+      const btnH = dockBtn.offsetHeight || Math.round(dockBtn.getBoundingClientRect().height) || 26
 
-      const floatBtn = createInlineButton()
-      styleFloatingBtn(floatBtn)
-      floatBtn.dataset.floating = '1'
-      if (mountParent) {
-        mountParent.appendChild(floatBtn)
-        applyVerticalCenterPosition(floatBtn, prefs.floatingBtnTopPct, 14)
-        cachedInlineBtn = floatBtn
+      const rawX = rect.right - 12 - btnW
+      let rawY = rect.top - btnH - 6
+      if (rawY < 8) rawY = rect.bottom + 6
+
+      const x = Math.round(Math.min(Math.max(8, rawX), Math.max(8, vw - btnW - 8)))
+      const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 8)))
+      const key = `${x},${y},${btnW}`
+
+      if (dockBtn.classList.contains('hidden')) dockBtn.classList.remove('hidden')
+      if (key !== lastDockKey) {
+        dockBtn.style.transform = `translate3d(${x}px, ${y}px, 0)`
+        lastDockKey = key
       }
-      return 'floating'
+      if (forceNotify) {
+        hostEl.dataset.bcDockWidth = String(Math.round(btnW))
+        try {
+          window.dispatchEvent(new Event(DOCK_SYNC_EVENT))
+        } catch {}
+      } else {
+        setPublishedDockWidth(btnW)
+      }
+      return 'docked'
     }
 
     function isEventFromHost(e) {
@@ -3726,17 +3597,34 @@
       true
     )
 
-    function syncAllVerticalPositions() {
+    function syncAllPositions() {
       applyDockTabPosition(sideTabBtn, prefs.sideTabEdge, prefs.sideTabPosPct, 12)
       if (isOpen) positionPanelNearDock(14)
-      if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating === '1') {
-        applyVerticalCenterPosition(cachedInlineBtn, prefs.floatingBtnTopPct, 14)
-      }
+      syncComposerDock()
+    }
+
+    let dockSyncRafId = 0
+    function scheduleDockSync() {
+      if (dockSyncRafId) return
+      dockSyncRafId = requestAnimationFrame(() => {
+        dockSyncRafId = 0
+        syncComposerDock()
+      })
     }
 
     window.addEventListener('resize', () => {
-      requestAnimationFrame(syncAllVerticalPositions)
+      requestAnimationFrame(syncAllPositions)
     })
+    window.addEventListener('scroll', scheduleDockSync, { passive: true })
+    document.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !isEventFromHost(e)) {
+          onRouteOrWake(2500, true)
+        }
+      },
+      true
+    )
 
     let checkQueued = false
     let domCheckTimer = null
@@ -3744,22 +3632,23 @@
     let lastCheckTime = 0
     let domObserverActive = false
     let domObserverSleepTimer = null
-    let routeClickTimer = null
+    let routeClickTimers = []
     let forceWatchUntil = 0
     let themeObserverActive = false
     let sweepTimer = null
-    let sweepTick = 0
     let lastHref = location.href
+
+    function clearRouteClickTimers() {
+      for (const id of routeClickTimers) clearTimeout(id)
+      routeClickTimers = []
+    }
 
     function stopDomObserver() {
       if (domObserverSleepTimer) {
         clearTimeout(domObserverSleepTimer)
         domObserverSleepTimer = null
       }
-      if (routeClickTimer) {
-        clearTimeout(routeClickTimer)
-        routeClickTimer = null
-      }
+      clearRouteClickTimers()
       forceWatchUntil = 0
       if (domObserverActive) {
         domObserver.disconnect()
@@ -3773,17 +3662,21 @@
         cancelAnimationFrame(domCheckRafId)
         domCheckRafId = 0
       }
+      if (dockSyncRafId) {
+        cancelAnimationFrame(dockSyncRafId)
+        dockSyncRafId = 0
+      }
       checkQueued = false
     }
 
-    function isInlineHealthy() {
-      return Boolean(cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1' && hostEl.isConnected)
+    function isDockHealthy() {
+      return Boolean(observedComposerBox?.isConnected && hostEl.isConnected && !dockBtn?.classList.contains('hidden'))
     }
 
     function startWatchWindow(durationMs = OBSERVER_WINDOW_MS, force = false) {
       if (document.visibilityState !== 'visible' || !document.body) return
       if (force) forceWatchUntil = Math.max(forceWatchUntil, performance.now() + durationMs)
-      if (!force && performance.now() >= forceWatchUntil && isInlineHealthy()) {
+      if (!force && performance.now() >= forceWatchUntil && isDockHealthy()) {
         stopDomObserver()
         return
       }
@@ -3795,17 +3688,23 @@
       domObserverSleepTimer = setTimeout(stopDomObserver, durationMs)
     }
 
-    function runMountCheck(verifyVisibility = false) {
-      const state = ensureMounts(verifyVisibility)
-      if (state === 'inline' && performance.now() >= forceWatchUntil) stopDomObserver()
+    function runMountCheck() {
+      const state = syncComposerDock()
+      if (state === 'docked' && performance.now() >= forceWatchUntil) stopDomObserver()
       return state
     }
 
-    // 仅在需要挂载/切换路由时短窗监听 DOM，切页强守窗内若按钮被框架卸载则毫秒级重挂
+    // 仅在切对话/锚点丢失时短窗监听 DOM；稳态下靠 ResizeObserver + 低频坐标对齐，零卡顿
     const domObserver = new MutationObserver(() => {
+      const hrefChanged = location.href !== lastHref
+      if (hrefChanged) {
+        lastHref = location.href
+        forceWatchUntil = Math.max(forceWatchUntil, performance.now() + OBSERVER_WINDOW_MS)
+        if (!busy) hidePastePill()
+      }
       const inForceWindow = performance.now() < forceWatchUntil
-      if (isInlineHealthy()) {
-        if (!inForceWindow) stopDomObserver()
+      if (!hrefChanged && !inForceWindow && isDockHealthy()) {
+        stopDomObserver()
         return
       }
       if (checkQueued) return
@@ -3818,11 +3717,8 @@
           domCheckRafId = 0
           checkQueued = false
           lastCheckTime = performance.now()
-          const state = runMountCheck(false)
-          if (
-            performance.now() >= forceWatchUntil &&
-            (state === 'inline' || (state === 'floating' && failedSlotCount > 0))
-          ) {
+          const state = runMountCheck()
+          if (performance.now() >= forceWatchUntil && state === 'docked') {
             stopDomObserver()
           }
         })
@@ -3839,14 +3735,12 @@
     function onRouteOrWake(windowMs = OBSERVER_WINDOW_MS, force = false) {
       const hrefChanged = location.href !== lastHref
       if (hrefChanged) {
-        failedSlotParent = null
-        failedSlotAt = 0
-        failedSlotCount = 0
         lastHref = location.href
+        if (!busy) hidePastePill()
       }
       const needForce = force || hrefChanged
-      const state = runMountCheck(true)
-      if (needForce || state !== 'inline') startWatchWindow(windowMs, needForce)
+      const state = runMountCheck()
+      if (needForce || state !== 'docked') startWatchWindow(windowMs, needForce)
     }
 
     function startObservers() {
@@ -3867,32 +3761,19 @@
       if (!sweepTimer) {
         sweepTimer = setInterval(() => {
           if (document.visibilityState !== 'visible') return
-          sweepTick += 1
           if (location.href !== lastHref) {
             onRouteOrWake(OBSERVER_WINDOW_MS, true)
             return
           }
-          if (hostEl && !hostEl.isConnected) {
-            runMountCheck(false)
-          }
-          // 内嵌稳态下优先只查零回流的 isConnected，降低强制重排频率
-          if (cachedInlineBtn?.isConnected && cachedInlineBtn.dataset.floating !== '1') {
-            if (sweepTick % VISIBILITY_CHECK_EVERY === 0) {
-              const state = runMountCheck(true)
-              if (state !== 'inline') startWatchWindow(OBSERVER_WINDOW_MS, false)
-            }
-            return
-          }
-          const state = runMountCheck(false)
-          if (state !== 'inline' && failedSlotCount === 0) {
-            startWatchWindow(OBSERVER_WINDOW_MS, false)
-          }
+          const state = runMountCheck()
+          if (state !== 'docked') startWatchWindow(OBSERVER_WINDOW_MS, false)
         }, SWEEP_MS)
       }
     }
 
     function stopObservers() {
       stopDomObserver()
+      watchComposerBox(null)
       if (themeObserverActive) {
         themeObserverActive = false
         themeObserver.disconnect()
@@ -3919,12 +3800,15 @@
       (e) => {
         const target = e.target
         if (!isElement(target) || isEventFromHost(e)) return
-        if (!target.closest('a[href], [role="link"], nav button, aside button')) return
-        if (routeClickTimer) clearTimeout(routeClickTimer)
-        routeClickTimer = setTimeout(() => {
-          routeClickTimer = null
-          onRouteOrWake(OBSERVER_WINDOW_MS, true)
-        }, 160)
+        if (!target.closest('a[href], [role="link"], nav button, aside button, header button')) return
+        clearRouteClickTimers()
+        for (const ms of [120, 360, 750]) {
+          routeClickTimers.push(
+            setTimeout(() => {
+              onRouteOrWake(OBSERVER_WINDOW_MS, ms === 120)
+            }, ms)
+          )
+        }
       },
       true
     )
@@ -3962,7 +3846,7 @@
         startObservers()
         syncTheme()
         onRouteOrWake(OBSERVER_WINDOW_MS)
-        syncAllVerticalPositions()
+        syncAllPositions()
       },
       true
     )
@@ -3975,7 +3859,7 @@
             clearAllResiduals()
             hidePastePill()
           }
-          onRouteOrWake(OBSERVER_WINDOW_MS)
+          onRouteOrWake(OBSERVER_WINDOW_MS, true)
         },
         true
       )
@@ -3987,7 +3871,7 @@
         startObservers()
         syncTheme()
         onRouteOrWake(OBSERVER_WINDOW_MS)
-        syncAllVerticalPositions()
+        syncAllPositions()
       } else {
         stopObservers()
       }
@@ -3995,12 +3879,13 @@
 
     shadow.appendChild(hudEl)
     shadow.appendChild(pastePillEl)
+    shadow.appendChild(dockBtn)
     shadow.appendChild(panelEl)
     shadow.appendChild(sideTabBtn)
 
     syncModeUI()
-    onRouteOrWake(8000)
-    requestAnimationFrame(syncAllVerticalPositions)
+    onRouteOrWake(8000, true)
+    requestAnimationFrame(syncAllPositions)
   }
 
   if (document.body) boot()
