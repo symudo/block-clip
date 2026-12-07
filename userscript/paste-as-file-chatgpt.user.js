@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         剪贴板/长文本转文件粘贴助手 (ChatGPT 网页版 Pro)
 // @namespace    https://chatgpt.com/userscripts
-// @version      1.2.2
-// @description  把剪贴板或长文本一键变成文件附件塞进 ChatGPT 输入框：内嵌一键秒传 + 右侧悬浮面板 + 原生超长粘贴自动转附件 + 双脚本协同防卡顿。纯原生 DOM 构建，兼容 Trusted Types / 严格 CSP；支持 粘贴 / 拖拽 / 文件框 / 自动兜底 四种投递模式与防丢失挂载校验。
+// @version      1.2.3
+// @description  把剪贴板或长文本一键变成文件附件塞进 ChatGPT 输入框：Shadow DOM 对话框外框磁吸秒传 + 四边半隐藏悬浮面板 + 原生超长粘贴自动转附件 + 双脚本并排协同防卡顿。纯原生 DOM 构建，兼容 Trusted Types / 严格 CSP；支持 粘贴 / 拖拽 / 文件框 / 自动兜底 四种投递模式。
 // @author       Serdar Vural / 六月的雨
 // @license      MIT
 // @icon         data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%2024%2024%27%3E%3Crect%20width%3D%2724%27%20height%3D%2724%27%20rx%3D%275%27%20fill%3D%27%2310a37f%27/%3E%3Cpath%20d%3D%27M8%205.5h5.2L17%209.3V18a1.2%201.2%200%200%201-1.2%201.2H8A1.2%201.2%200%200%201%206.8%2018V6.7A1.2%201.2%200%200%201%208%205.5z%27%20fill%3D%27%23fff%27/%3E%3Cpath%20d%3D%27M9.2%2012h5.4M9.2%2014.4h5.4M9.2%2016.8h3.2%27%20stroke%3D%27%2310a37f%27%20stroke-width%3D%271.2%27%20stroke-linecap%3D%27round%27/%3E%3C/svg%3E
@@ -32,6 +32,7 @@
   const BUTTON_ID = 'chatgpt-paste-as-file-btn'
   const BLOCKCLIP_HOST_ID = 'blockclip-to-zip-chatgpt-root'
   const BLOCKCLIP_BTN_ID = 'blockclip-chatgpt-paste-as-zip-btn'
+  const DOCK_SYNC_EVENT = 'blockclip-chatgpt-dock-sync'
   const ACCENT = '#10a37f'
 
   if (document.getElementById(HOST_ID)) return
@@ -125,7 +126,7 @@
   }
 
   const T = {
-    label: '📄 文件',
+    label: '📄 粘贴为文件',
     tooltip: '把剪贴板文本作为文件上传 (Ctrl+Shift+V / Alt+Shift+V | 打开面板: Alt+T)',
     noEditor: '未找到 ChatGPT 输入框，请先打开一个对话或新对话页面。',
     denied: IS_FIREFOX
@@ -142,12 +143,10 @@
   const SINGLE_MODE_VERIFY_MS = 1200
   const PRIMARY_TIMEOUT_MS = 1400
   const FALLBACK_TIMEOUT_MS = 700
-  const SWEEP_MS = 1200
-  const VISIBILITY_CHECK_EVERY = 5
-  const OBSERVER_THROTTLE_MS = 250
+  const SWEEP_MS = 800
+  const MISSING_EDITOR_GRACE_MS = 350
+  const OBSERVER_THROTTLE_MS = 180
   const OBSERVER_WINDOW_MS = 4000
-  const FAILED_SLOT_BASE_COOLDOWN_MS = 2000
-  const FAILED_SLOT_MAX_COOLDOWN_MS = 6000
   const MIN_AUTO_THRESHOLD = 200
   const MAX_AUTO_THRESHOLD = 200000
 
@@ -281,18 +280,21 @@
   //   老版本为 textarea#prompt-textarea，两者都兼容。
   // ------------------------------------------------------------------
   const EDITOR_SELECTORS = [
+    'div#prompt-textarea.ProseMirror[contenteditable="true"]',
+    '#prompt-textarea[contenteditable="true"]',
     '#prompt-textarea',
-    'div#prompt-textarea[contenteditable="true"]',
     'div.ProseMirror[contenteditable="true"]',
-    'form div[contenteditable="true"]',
+    'form div[contenteditable="true"][role="textbox"]',
     'textarea#prompt-textarea'
   ]
+  const EXCLUDE_EDITOR_SEL = 'dialog, [role="dialog"], [role="search"], [data-testid^="conversation-turn-"]'
 
   function composerScopeOf(editor) {
     if (!editor) return null
     return (
-      editor.closest('#composer-background') ||
+      editor.closest('form[data-type="unified-composer"]') ||
       editor.closest('form') ||
+      editor.closest('#composer-background') ||
       editor.closest('[data-testid="composer"]') ||
       null
     )
@@ -310,85 +312,46 @@
           active?.matches &&
           EDITOR_SELECTORS.some((s) => active.matches(s)) &&
           isVisibleOnce(active) &&
+          !active.closest?.(EXCLUDE_EDITOR_SEL) &&
           !active.disabled &&
           !active.readOnly
         ) {
           return active
         }
         // ChatGPT 输入框永远在页面最下方，取最后一个可见的
-        return lastVisible(EDITOR_SELECTORS, '[role="search"]')
+        return lastVisible(EDITOR_SELECTORS, EXCLUDE_EDITOR_SEL)
       },
 
-      // 优先锚定稳定容器（不随空框/有字或切对话卸载），回退到按钮父级
-      findSlot: (editor) => {
-        const scope =
-          composerScopeOf(editor) ||
-          document.querySelector('#composer-background') ||
-          document.querySelector('main form') ||
-          document.body
-        const excludeSelfSel = `#${BUTTON_ID}, #${BLOCKCLIP_BTN_ID}`
-        const validParent = (parent) =>
-          Boolean(parent && isVisibleOnce(parent) && parent !== editor && !editor?.contains(parent))
-
-        const footerActions = firstVisible(['[data-testid="composer-footer-actions"]'], excludeSelfSel, scope)
-        if (footerActions && validParent(footerActions)) {
-          return { parent: footerActions, before: null }
+      // 定位输入框外框容器，供 Shadow DOM 磁吸按钮零侵入对齐
+      findComposerBox: (editorArg = null) => {
+        const editor = editorArg || SITE.findEditor()
+        if (!editor || !editor.isConnected) return null
+        const vh = window.innerHeight || document.documentElement.clientHeight || 800
+        const isReasonable = (el) => {
+          if (!el || !el.isConnected) return false
+          const r = el.getBoundingClientRect()
+          return r.width >= 180 && r.height >= 36 && r.height <= vh * 0.72
         }
-
-        const trailingActions = firstVisible(['[data-testid="composer-trailing-actions"]'], excludeSelfSel, scope)
-        if (trailingActions && validParent(trailingActions)) {
-          return { parent: trailingActions, before: trailingActions.firstElementChild }
-        }
-
-        const plusBtn = firstVisible(
-          [
-            '#composer-plus-btn',
-            'button[data-testid="composer-plus-btn"]',
-            'button[aria-label="Add photos and files"]',
-            'button[aria-label="添加照片和文件"]'
-          ],
-          excludeSelfSel,
-          scope
-        )
-        if (plusBtn && validParent(plusBtn.parentElement)) {
-          return { parent: plusBtn.parentElement, before: plusBtn.nextElementSibling }
-        }
-
-        const groups = [
-          [
-            '#composer-submit-button',
-            'button[data-testid="send-button"]',
-            'button[aria-label="Send prompt"]',
-            'button[aria-label="发送提示"]',
-            'button[aria-label="发送"]'
-          ],
-          [
-            'button[data-testid="composer-speech-button"]',
-            'button[aria-label="Start dictation"]',
-            'button[aria-label="开始听写"]'
-          ]
-        ]
-
-        const editorForm = editor ? editor.closest('form') : null
-        const globalFallback = (sels) => {
-          for (const sel of sels) {
-            for (const node of document.querySelectorAll(sel)) {
-              if (node.closest(excludeSelfSel) || !isVisibleOnce(node)) continue
-              const form = node.closest('form')
-              if (editorForm && form && form !== editorForm) continue
-              return node
+        const bg = editor.closest('#composer-background')
+        if (bg && isReasonable(bg)) return bg
+        const form = editor.closest('form[data-type="unified-composer"]') || editor.closest('form')
+        if (form && isReasonable(form)) {
+          const formRect = form.getBoundingClientRect()
+          let cur = editor.parentElement
+          let best = form
+          while (cur && cur !== form) {
+            if (isReasonable(cur)) {
+              const cr = cur.getBoundingClientRect()
+              if (cr.width >= 240 && cr.width < formRect.width - 24 && cr.height >= 40) {
+                best = cur
+              }
             }
+            cur = cur.parentElement
           }
-          return null
+          return best
         }
-
-        for (const sels of groups) {
-          const el = firstVisible(sels, excludeSelfSel, scope) || globalFallback(sels)
-          if (el && validParent(el.parentElement)) {
-            return { parent: el.parentElement, before: el }
-          }
-        }
-        return null
+        if (isReasonable(editor.parentElement)) return editor.parentElement
+        return isReasonable(editor) ? editor : null
       },
 
       // [FIX-10] 拖拽落点同样以 editor 为锚点
@@ -1335,8 +1298,8 @@
 
   // [FIX-39] 按钮忙碌态统一入口：任何路径都必须成对调用，避免停在半透明
   function setBtnBusy(flag) {
-    if (!cachedBtn) return
-    cachedBtn.style.opacity = flag ? '0.5' : cachedBtn.dataset.floating === '1' ? '1' : '0.88'
+    if (!dockBtn) return
+    dockBtn.classList.toggle('busy', Boolean(flag))
   }
 
   async function attachTextAsFile(text, options = {}) {
@@ -1476,14 +1439,14 @@
   }
 
   // ------------------------------------------------------------------
-  // 右侧 Shadow DOM 悬浮面板
+  // Shadow DOM 悬浮面板 + 对话框外框磁吸按钮
   // ------------------------------------------------------------------
   let toggleBtn
   let panel
-  let cachedBtn = null
-  let failedSlotParent = null
-  let failedSlotAt = 0
-  let failedSlotCount = 0
+  let dockBtn = null
+  let observedComposerBox = null
+  let missingEditorSince = 0
+  let lastDockKey = ''
 
   function parseBgLuma(el) {
     if (!el) return null
@@ -1566,7 +1529,13 @@
       '.txt-dock-tab[data-edge="top"]:hover, .txt-dock-tab[data-edge="top"]:focus-visible { transform: translate(-50%, 0); }',
       '.txt-dock-tab[data-edge="bottom"] { writing-mode: horizontal-tb; padding: 4px 8px; border-bottom: none; border-radius: 6px 6px 0 0; transform: translate(-50%, calc(100% - 7px)); }',
       '.txt-dock-tab[data-edge="bottom"]:hover, .txt-dock-tab[data-edge="bottom"]:focus-visible { transform: translate(-50%, 0); }',
-      '.txt-dock-tab.dragging { cursor: grabbing; opacity: 1; transition: none; border: 1px solid rgba(255,255,255,0.34); border-radius: 6px; transform: translate(-50%, -50%) !important; }'
+      '.txt-dock-tab.dragging { cursor: grabbing; opacity: 1; transition: none; border: 1px solid rgba(255,255,255,0.34); border-radius: 6px; transform: translate(-50%, -50%) !important; }',
+      '.txt-composer-dock-btn { position: fixed; top: 0; left: 0; margin: 0; display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px; border-radius: 999px; background: rgba(38, 38, 42, 0.86); color: #f4f4f5; border: 1px solid rgba(255, 255, 255, 0.16); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; cursor: pointer; user-select: none; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22); z-index: 2147483644; opacity: 0.92; transition: opacity 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, visibility 0.14s ease; }',
+      ':host([data-theme="light"]) .txt-composer-dock-btn { background: rgba(255, 255, 255, 0.9); color: #18181b; border-color: rgba(15, 23, 42, 0.14); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08); }',
+      '.txt-composer-dock-btn:hover { opacity: 1; background: rgba(56, 56, 62, 0.94); border-color: rgba(255, 255, 255, 0.3); }',
+      ':host([data-theme="light"]) .txt-composer-dock-btn:hover { background: rgba(244, 244, 245, 0.98); border-color: rgba(15, 23, 42, 0.28); }',
+      '.txt-composer-dock-btn.busy { opacity: 0.5; cursor: progress; }',
+      '.txt-composer-dock-btn.hidden { opacity: 0; visibility: hidden; pointer-events: none; }'
     ].join('\n')
 
     let styleInjected = false
@@ -1601,7 +1570,7 @@
       },
       [
         'ChatGPT 转文件助手',
-        h('small', { text: 'v1.2.2', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+        h('small', { text: 'v1.2.3', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
       ]
     )
 
@@ -1875,6 +1844,20 @@
       [headerRow, nameRow, textArea, metaBar, settingBox, btnGroup, statusDiv]
     )
 
+    dockBtn = h('button', {
+      id: BUTTON_ID,
+      type: 'button',
+      className: 'txt-composer-dock-btn hidden',
+      text: T.label,
+      title: T.tooltip
+    })
+    dockBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      triggerActivePasteAsFile()
+    })
+
+    shadow.appendChild(dockBtn)
     shadow.appendChild(toggleBtn)
     shadow.appendChild(panel)
 
@@ -1884,6 +1867,7 @@
     function applyTheme() {
       const dark = isPageDark()
       lastAppliedDark = dark
+      host.dataset.theme = dark ? 'dark' : 'light'
       const bgPanel = dark ? '#212121' : '#ffffff'
       const bgSubtle = dark ? '#2f2f2f' : '#f4f4f5'
       const bgInput = dark ? '#2f2f2f' : '#fafafa'
@@ -2245,11 +2229,10 @@
       }
     })
 
-    // [FIX-32][FIX-49] 面板打开期间跟随站点主题切换实时重绘（移除高频 body.style 监听，支持后台暂停）
+    // [FIX-32][FIX-49] 跟随站点主题切换实时重绘面板与磁吸按钮（按 lastAppliedDark 去重，支持后台暂停）
     let themeObserver = null
     let themeWatching = false
     const refreshTheme = () => {
-      if (panel.style.display === 'none') return
       if (lastAppliedDark !== null && isPageDark() === lastAppliedDark) return
       applyTheme()
     }
@@ -2295,190 +2278,100 @@
   }
 
   // ------------------------------------------------------------------
-  // 工具栏内嵌按钮挂载 + 浮动按钮兜底
+  // Shadow DOM 对话框外框磁吸定位（零侵入 ChatGPT React DOM + 与 BlockClip 自动并排）
   // ------------------------------------------------------------------
-  function styleInline(btn) {
-    Object.assign(btn.style, {
-      display: 'inline-flex',
-      alignItems: 'center',
-      alignSelf: 'center',
-      gap: '4px',
-      height: '32px',
-      padding: '0 10px',
-      margin: '0 4px',
-      backgroundColor: 'transparent',
-      color: 'inherit',
-      border: '1px solid rgba(128, 128, 128, 0.28)',
-      borderRadius: '999px',
-      font: 'inherit',
-      fontSize: '12px',
-      fontWeight: '500',
-      cursor: 'pointer',
-      whiteSpace: 'nowrap',
-      lineHeight: '1',
-      flex: '0 0 auto',
-      transition: 'background-color 0.12s ease, opacity 0.12s ease, border-color 0.12s ease',
-      userSelect: 'none',
-      opacity: busy ? '0.5' : '0.88'
-    })
+  let boxResizeObserver = null
+  let dockSyncRafId = 0
 
-    btn.onmouseenter = () => {
-      if (busy || btn.dataset.floating === '1') return
-      btn.style.opacity = '1'
-      btn.style.backgroundColor = 'rgba(128, 128, 128, 0.18)'
-      btn.style.borderColor = 'rgba(128, 128, 128, 0.45)'
-    }
-    btn.onmouseleave = () => {
-      if (busy || btn.dataset.floating === '1') return
-      btn.style.opacity = '0.88'
-      btn.style.backgroundColor = 'transparent'
-      btn.style.borderColor = 'rgba(128, 128, 128, 0.28)'
-    }
+  function hideDockBtn() {
+    if (!dockBtn) return
+    if (!dockBtn.classList.contains('hidden')) dockBtn.classList.add('hidden')
+    lastDockKey = 'hidden'
   }
 
-  function styleFloating(btn) {
-    btn.onmouseenter = null
-    btn.onmouseleave = null
-    Object.assign(btn.style, {
-      position: 'fixed',
-      right: '24px',
-      bottom: '132px',
-      zIndex: '2147483645',
-      height: '34px',
-      padding: '0 14px',
-      backgroundColor: ACCENT,
-      color: '#ffffff',
-      border: 'none',
-      borderRadius: '999px',
-      fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-      fontSize: '13px',
-      fontWeight: '600',
-      cursor: 'pointer',
-      boxShadow: '0 4px 14px rgba(0, 0, 0, 0.25)',
-      userSelect: 'none',
-      opacity: busy ? '0.5' : '1'
-    })
-    btn.textContent = '📄 粘贴为文件'
-  }
-
-  function createButton() {
-    const btn = h('button', {
-      id: BUTTON_ID,
-      type: 'button',
-      text: T.label,
-      title: T.tooltip
-    })
-    btn.addEventListener('click', (e) => {
-      e.preventDefault()
-      e.stopPropagation()
-      triggerActivePasteAsFile()
-    })
-    return btn
-  }
-
-  function usableSlot(editor) {
-    const slot = SITE.findSlot(editor)
-    if (!slot || !isVisibleOnce(slot.parent)) return null
-    if (failedSlotParent && failedSlotParent === slot.parent && failedSlotParent.isConnected) {
-      const cooldown = Math.min(
-        FAILED_SLOT_MAX_COOLDOWN_MS,
-        FAILED_SLOT_BASE_COOLDOWN_MS * 2 ** Math.min(Math.max(0, failedSlotCount - 1), 5)
-      )
-      if (Date.now() - failedSlotAt < cooldown) {
-        return null
+  function watchComposerBox(box) {
+    if (observedComposerBox === box) return
+    if (boxResizeObserver) {
+      boxResizeObserver.disconnect()
+      if (box?.isConnected) {
+        try {
+          boxResizeObserver.observe(box)
+          if (box.parentElement) boxResizeObserver.observe(box.parentElement)
+          const mainEl = document.querySelector('main')
+          if (mainEl && mainEl !== box && mainEl !== box.parentElement) boxResizeObserver.observe(mainEl)
+        } catch {}
       }
-    } else if (failedSlotParent && failedSlotParent !== slot.parent) {
-      failedSlotParent = null
-      failedSlotAt = 0
-      failedSlotCount = 0
     }
-    return slot
+    observedComposerBox = box || null
   }
 
-  function tryMountInline(slot, existingFloatBtn = null) {
-    if (!slot) return false
-    const btn = createButton()
-    const before = slot.before && slot.before.parentElement === slot.parent ? slot.before : null
-    styleInline(btn)
-    try {
-      slot.parent.insertBefore(btn, before)
-    } catch {
-      try {
-        btn.remove()
-      } catch {}
-    }
-    if (btn.isConnected && isVisibleOnce(btn)) {
-      if (existingFloatBtn) existingFloatBtn.remove()
-      failedSlotParent = null
-      failedSlotAt = 0
-      failedSlotCount = 0
-      cachedBtn = btn
-      return true
-    }
-    try {
-      btn.remove()
-    } catch {}
-    failedSlotCount = failedSlotParent === slot.parent ? failedSlotCount + 1 : 1
-    failedSlotParent = slot.parent
-    failedSlotAt = Date.now()
-    return false
-  }
-
-  // 稳态零回流短路 + 探针式内嵌升级 + 同表单校验
-  function ensureButton(verifyVisibility = false) {
+  function syncComposerDock() {
     const mountParent = document.body || document.documentElement
     if (host && mountParent && !host.isConnected) {
       mountParent.appendChild(host)
     }
-
-    if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1' && !verifyVisibility) {
-      return 'inline'
-    }
+    if (!dockBtn) return 'none'
 
     const editor = SITE.findEditor()
-    const editorForm = editor ? editor.closest('form') : null
-    let existing = cachedBtn?.isConnected ? cachedBtn : document.getElementById(BUTTON_ID)
-
-    if (!editor) {
-      if (existing) {
-        existing.remove()
-        cachedBtn = null
-      }
+    const box = editor ? SITE.findComposerBox(editor) : null
+    if (!editor || !box) {
+      watchComposerBox(null)
+      const now = performance.now()
+      if (!missingEditorSince) missingEditorSince = now
+      if (now - missingEditorSince >= MISSING_EDITOR_GRACE_MS) hideDockBtn()
       return 'none'
     }
 
-    if (existing && existing.dataset.floating !== '1') {
-      const sameForm = !editorForm || existing.closest('form') === editorForm
-      if (sameForm && (!verifyVisibility || isVisibleOnce(existing))) {
-        cachedBtn = existing
-        return 'inline'
-      }
-      existing.remove()
-      existing = null
-      cachedBtn = null
+    missingEditorSince = 0
+    watchComposerBox(box)
+
+    const rect = box.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) {
+      hideDockBtn()
+      return 'none'
     }
 
-    if (existing) {
-      const slot = usableSlot(editor)
-      if (slot && tryMountInline(slot, existing)) return 'inline'
-      cachedBtn = existing
-      return 'floating'
-    }
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800
+    const btnW = dockBtn.offsetWidth || Math.round(dockBtn.getBoundingClientRect().width) || 96
+    const btnH = dockBtn.offsetHeight || Math.round(dockBtn.getBoundingClientRect().height) || 26
 
-    if (tryMountInline(usableSlot(editor))) return 'inline'
+    const bcHost = document.getElementById(BLOCKCLIP_HOST_ID)
+    const bcWidth = bcHost ? Number(bcHost.dataset.bcDockWidth) || 0 : 0
+    const rightOffset = bcWidth > 0 ? 12 + bcWidth + 6 : 12
 
-    const floatBtn = createButton()
-    styleFloating(floatBtn)
-    floatBtn.dataset.floating = '1'
-    if (mountParent) {
-      mountParent.appendChild(floatBtn)
-      cachedBtn = floatBtn
+    const rawX = rect.right - rightOffset - btnW
+    let rawY = rect.top - btnH - 6
+    if (rawY < 8) rawY = rect.bottom + 6
+
+    const x = Math.round(Math.min(Math.max(8, rawX), Math.max(8, vw - btnW - 8)))
+    const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 8)))
+    const key = `${x},${y},${btnW},${bcWidth}`
+
+    if (dockBtn.classList.contains('hidden')) dockBtn.classList.remove('hidden')
+    if (key !== lastDockKey) {
+      dockBtn.style.transform = `translate3d(${x}px, ${y}px, 0)`
+      lastDockKey = key
     }
-    return 'floating'
+    return 'docked'
+  }
+
+  function scheduleDockSync() {
+    if (dockSyncRafId) return
+    dockSyncRafId = requestAnimationFrame(() => {
+      dockSyncRafId = 0
+      syncComposerDock()
+    })
+  }
+
+  if (typeof ResizeObserver === 'function') {
+    boxResizeObserver = new ResizeObserver(() => {
+      scheduleDockSync()
+    })
   }
 
   // ------------------------------------------------------------------
-  // 启动（[FIX-47] 短窗按需监听 + 后台暂停，杜绝长对话/双脚本卡顿）
+  // 启动（[FIX-47] 短窗按需监听 + ResizeObserver + 后台暂停，杜绝长对话/双脚本卡顿）
   // ------------------------------------------------------------------
   let panelApi = null
 
@@ -2496,11 +2389,15 @@
       let lastCheckTime = 0
       let observerActive = false
       let observerSleepTimer = null
-      let routeClickTimer = null
+      let routeClickTimers = []
       let forceWatchUntil = 0
       let sweepTimer = null
-      let sweepTick = 0
       let lastHref = location.href
+
+      function clearRouteClickTimers() {
+        for (const id of routeClickTimers) clearTimeout(id)
+        routeClickTimers = []
+      }
 
       function clearPendingCheck() {
         if (domCheckTimer) {
@@ -2511,6 +2408,10 @@
           cancelAnimationFrame(domCheckRafId)
           domCheckRafId = 0
         }
+        if (dockSyncRafId) {
+          cancelAnimationFrame(dockSyncRafId)
+          dockSyncRafId = 0
+        }
         checkQueued = false
       }
 
@@ -2519,10 +2420,7 @@
           clearTimeout(observerSleepTimer)
           observerSleepTimer = null
         }
-        if (routeClickTimer) {
-          clearTimeout(routeClickTimer)
-          routeClickTimer = null
-        }
+        clearRouteClickTimers()
         forceWatchUntil = 0
         clearPendingCheck()
         if (observerActive) {
@@ -2531,14 +2429,16 @@
         }
       }
 
-      function isInlineHealthy() {
-        return Boolean(cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1' && (!host || host.isConnected))
+      function isDockHealthy() {
+        return Boolean(
+          observedComposerBox?.isConnected && (!host || host.isConnected) && !dockBtn?.classList.contains('hidden')
+        )
       }
 
       function startWatchWindow(durationMs = OBSERVER_WINDOW_MS, force = false) {
         if (document.visibilityState !== 'visible' || !document.body) return
         if (force) forceWatchUntil = Math.max(forceWatchUntil, performance.now() + durationMs)
-        if (!force && performance.now() >= forceWatchUntil && isInlineHealthy()) {
+        if (!force && performance.now() >= forceWatchUntil && isDockHealthy()) {
           stopObserver()
           return
         }
@@ -2550,17 +2450,23 @@
         observerSleepTimer = setTimeout(stopObserver, durationMs)
       }
 
-      function runMountCheck(verifyVisibility = false) {
-        const state = ensureButton(verifyVisibility)
-        if (state === 'inline' && performance.now() >= forceWatchUntil) stopObserver()
+      function runMountCheck() {
+        const state = syncComposerDock()
+        if (state === 'docked' && performance.now() >= forceWatchUntil) stopObserver()
         return state
       }
 
-      // 仅在需要挂载/切对话时短窗监听 DOM；切对话强守窗内若 React 卸载旧按钮则毫秒级重挂
+      // 仅在切对话/锚点丢失时短窗监听 DOM；稳态下靠 ResizeObserver + 低频坐标对齐，零卡顿
       const observer = new MutationObserver(() => {
+        const hrefChanged = location.href !== lastHref
+        if (hrefChanged) {
+          lastHref = location.href
+          forceWatchUntil = Math.max(forceWatchUntil, performance.now() + OBSERVER_WINDOW_MS)
+          cancelUploadIdle()
+        }
         const inForceWindow = performance.now() < forceWatchUntil
-        if (isInlineHealthy()) {
-          if (!inForceWindow) stopObserver()
+        if (!hrefChanged && !inForceWindow && isDockHealthy()) {
+          stopObserver()
           return
         }
         if (checkQueued) return
@@ -2575,11 +2481,8 @@
             domCheckRafId = 0
             checkQueued = false
             lastCheckTime = performance.now()
-            const state = runMountCheck(false)
-            if (
-              performance.now() >= forceWatchUntil &&
-              (state === 'inline' || (state === 'floating' && failedSlotCount > 0))
-            ) {
+            const state = runMountCheck()
+            if (performance.now() >= forceWatchUntil && state === 'docked') {
               stopObserver()
             }
           })
@@ -2590,40 +2493,23 @@
         const hrefChanged = location.href !== lastHref
         if (hrefChanged) {
           lastHref = location.href
-          failedSlotParent = null
-          failedSlotAt = 0
-          failedSlotCount = 0
           cancelUploadIdle()
         }
         const needForce = force || hrefChanged
-        const state = runMountCheck(true)
-        if (needForce || state !== 'inline') startWatchWindow(windowMs, needForce)
+        const state = runMountCheck()
+        if (needForce || state !== 'docked') startWatchWindow(windowMs, needForce)
       }
 
       function startSweep() {
         if (sweepTimer) return
         sweepTimer = setInterval(() => {
           if (document.visibilityState !== 'visible') return
-          sweepTick += 1
           if (location.href !== lastHref) {
             onRouteOrWake(OBSERVER_WINDOW_MS, true)
             return
           }
-          if (host && !host.isConnected) {
-            runMountCheck(false)
-          }
-          // 内嵌稳态下优先只查零回流的 isConnected，降低强制重排频率
-          if (cachedBtn?.isConnected && cachedBtn.dataset.floating !== '1') {
-            if (sweepTick % VISIBILITY_CHECK_EVERY === 0) {
-              const state = runMountCheck(true)
-              if (state !== 'inline') startWatchWindow(OBSERVER_WINDOW_MS, false)
-            }
-            return
-          }
-          const state = runMountCheck(false)
-          if (state !== 'inline' && failedSlotCount === 0) {
-            startWatchWindow(OBSERVER_WINDOW_MS, false)
-          }
+          const state = runMountCheck()
+          if (state !== 'docked') startWatchWindow(OBSERVER_WINDOW_MS, false)
         }, SWEEP_MS)
       }
 
@@ -2633,6 +2519,19 @@
           sweepTimer = null
         }
       }
+
+      window.addEventListener(DOCK_SYNC_EVENT, scheduleDockSync)
+      window.addEventListener('resize', scheduleDockSync)
+      window.addEventListener('scroll', scheduleDockSync, { passive: true })
+      document.addEventListener(
+        'keydown',
+        (e) => {
+          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !isEventFromHost(e)) {
+            onRouteOrWake(2500, true)
+          }
+        },
+        true
+      )
 
       try {
         const nav = rawWin?.navigation || window.navigation
@@ -2646,12 +2545,15 @@
         (e) => {
           const target = e.target
           if (!isElement(target) || isEventFromHost(e)) return
-          if (!target.closest('a[href], [role="link"], nav button, aside button')) return
-          if (routeClickTimer) clearTimeout(routeClickTimer)
-          routeClickTimer = setTimeout(() => {
-            routeClickTimer = null
-            onRouteOrWake(OBSERVER_WINDOW_MS, true)
-          }, 160)
+          if (!target.closest('a[href], [role="link"], nav button, aside button, header button')) return
+          clearRouteClickTimers()
+          for (const ms of [120, 360, 750]) {
+            routeClickTimers.push(
+              setTimeout(() => {
+                onRouteOrWake(OBSERVER_WINDOW_MS, ms === 120)
+              }, ms)
+            )
+          }
         },
         true
       )
@@ -2663,6 +2565,7 @@
             cancelUploadIdle()
             clearAllResiduals()
             stopObserver()
+            watchComposerBox(null)
             stopSweep()
             panelApi?.stopThemeWatch?.()
           },
@@ -2678,7 +2581,7 @@
             startSweep()
             panelApi?.startThemeWatch?.()
             panelApi?.refreshTheme?.()
-            onRouteOrWake(OBSERVER_WINDOW_MS)
+            onRouteOrWake(OBSERVER_WINDOW_MS, true)
           },
           true
         )
@@ -2693,15 +2596,17 @@
           onRouteOrWake(OBSERVER_WINDOW_MS)
         } else {
           stopObserver()
+          watchComposerBox(null)
           stopSweep()
           panelApi?.stopThemeWatch?.()
         }
       })
 
       startSweep()
-      onRouteOrWake(8000)
+      onRouteOrWake(8000, true)
+      requestAnimationFrame(syncComposerDock)
     } catch (err) {
-      console.error('[PasteAsFile] 按钮挂载器初始化失败:', err)
+      console.error('[PasteAsFile] 按钮磁吸定位初始化失败:', err)
     }
 
     // ----------------------------------------------------------------

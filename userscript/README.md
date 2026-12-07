@@ -5,9 +5,9 @@
 | 脚本文件 | 类型 | 适配平台 | 版本 | 默认投递策略 | 一键安装 / 源码 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | [`blockclip-to-zip.user.js`](./blockclip-to-zip.user.js) | **BlockClip to ZIP** | **Google Gemini** (`gemini.google.com`) & **Google AI Studio** (`aistudio.google.com` / `ai.dev`) | `v3.1.5` | 粘贴优先（支持 粘贴 / 原生上传 / 自动兜底） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/blockclip-to-zip.user.js) |
-| [`blockclip-to-zip-chatgpt.user.js`](./blockclip-to-zip-chatgpt.user.js) | **BlockClip to ZIP** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.1.2` | **自动兜底**（按 粘贴 → 原生上传 → 拖放 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/blockclip-to-zip-chatgpt.user.js) |
+| [`blockclip-to-zip-chatgpt.user.js`](./blockclip-to-zip-chatgpt.user.js) | **BlockClip to ZIP** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.1.3` | **自动兜底**（按 粘贴 → 原生上传 → 拖放 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/blockclip-to-zip-chatgpt.user.js) |
 | [`paste-as-file-gemini.user.js`](./paste-as-file-gemini.user.js) | **长文本转文件助手** | **Google Gemini** (`gemini.google.com`) & **Google AI Studio** (`aistudio.google.com` / `ai.dev`) | `v8.3.5` | **自动兜底**（首选粘贴零闪烁，失败自动兜底拖拽/文件框） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/paste-as-file-gemini.user.js) |
-| [`paste-as-file-chatgpt.user.js`](./paste-as-file-chatgpt.user.js) | **长文本转文件助手** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.2.2` | **自动兜底**（按 文件框 → 粘贴 → 拖拽 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/paste-as-file-chatgpt.user.js) |
+| [`paste-as-file-chatgpt.user.js`](./paste-as-file-chatgpt.user.js) | **长文本转文件助手** | **ChatGPT 网页版** (`chatgpt.com` / `chat.openai.com`) | `v1.2.3` | **自动兜底**（按 文件框 → 粘贴 → 拖拽 三通道回退并记忆） | [Raw 直链](https://raw.githubusercontent.com/symudo/block-clip/main/userscript/paste-as-file-chatgpt.user.js) |
 
 ---
 
@@ -15,10 +15,10 @@
 
 在同一个网页中同时启用「**BlockClip to ZIP**」与「**长文本转文件助手**」时，四套脚本均内置以下深度优化，彻底杜绝长对话流式输出时的页面卡顿与事件互抢：
 
-1. **按需短窗 DOM 监听 + 切页强守窗（告别卡顿与切对话丢按钮）**：
-   - 不再在 `document.body` 上常驻全树 `MutationObserver`；仅在页面初始化、SPA 路由跳转（`navigatesuccess` / `popstate` / `hashchange` / 侧边栏导航点击）或按钮失效时开启 4 秒短窗强守监听，避免 React/Angular 异步重建 composer 后内嵌按钮消失；挂载稳态后立即 `disconnect()`。
-   - 稳态下以 `1.2s` 仅执行纳秒级零回流的 `isConnected` 检查，每 5 轮（6 秒）执行一次可见性校验；标签页切到后台（`visibilitychange`）时自动暂停观察者与定时器。
-   - 主题监听器彻底移除高频触发的 `style` 属性监听（仅监听 `class` / `data-theme` / `data-color-scheme`），隐藏态关闭 `backdrop-filter` 避免额外合成层开销。
+1. **零侵入磁吸 & 按需短窗 DOM 监听（告别卡顿与切对话丢按钮/乱飞）**：
+   - **ChatGPT 双脚本**：彻底脱离 ChatGPT React 输入框内部 DOM，快捷按钮直接置于各自 **Shadow DOM** 中，通过 `ResizeObserver` + GPU `translate3d` **自动磁吸在对话框外框正上方右沿并排对齐**（单开靠右、双开自动错位零重叠），无论切对话、空框/有字切换、输入框居中/沉底还是官方改版，绝不消失、绝不飞到页面侧边。
+   - **Gemini 双脚本**：不再在 `document.body` 上常驻全树 `MutationObserver`；仅在初始化、SPA 路由跳转或按钮失效时开启 4 秒短窗监听，稳态下立即 `disconnect()` 并仅执行零回流 `isConnected` 巡检。
+   - 全系脚本在标签页切后台（`visibilitychange`）时自动暂停观察者与定时器，主题监听移除高频 `style` 属性监听。
 2. **宿主隔离与附件检测互认（零假阳性）**：
    - **Gemini / AI Studio 组**：`blockclip-to-zip-root` ↔ `gemini-txt-helper-host` 双向互认忽略；
    - **ChatGPT 组**：`blockclip-to-zip-chatgpt-root` ↔ `chatgpt-txt-helper-host` 双向互认忽略；
