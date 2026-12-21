@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BlockClip to ZIP for ChatGPT (丝滑无闪烁 Pro)
 // @namespace    https://github.com/symudo/block-clip
-// @version      1.1.3
+// @version      1.1.4
 // @description  专为 ChatGPT 网页版（chatgpt.com / chat.openai.com）定制的代码还原与原生流式压缩打包助手：将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置零 CDN 流式 DEFLATE 压缩引擎，融合【Shadow DOM 对话框外框磁吸秒传】+【全程可视化进度 HUD】+【粘贴/原生上传/拖放三通道自动兜底】+【聊天框自动转附件】+【四边半隐藏自由吸附】+【双脚本并排协同防卡顿】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
 // @author       六月的雨
 // @license      MIT
@@ -28,7 +28,7 @@
   if (document.getElementById(HOST_ID)) return
 
   const STORAGE_KEY = 'blockclip_to_zip_chatgpt_prefs_v1'
-  const SCRIPT_VERSION = 'v1.1.3'
+  const SCRIPT_VERSION = 'v1.1.4'
   const DOCK_SYNC_EVENT = 'blockclip-chatgpt-dock-sync'
   const LARGE_TEXT_THRESHOLD = 250 * 1024
   const SINGLE_FILE_INTERCEPT_MIN_CHARS = 4096
@@ -273,11 +273,14 @@
     'div#prompt-textarea.ProseMirror[contenteditable="true"]',
     '#prompt-textarea[contenteditable="true"]',
     'textarea#prompt-textarea',
+    'textarea#mobile-composer-prompt',
     'form div.ProseMirror[contenteditable="true"]',
     'form div[contenteditable="true"][role="textbox"]',
-    'form textarea[data-id="root"]'
+    'form textarea[data-id="root"]',
+    'form textarea[placeholder]',
+    'form textarea'
   ]
-  const EXCLUDE_EDITOR_SEL = 'dialog, [role="dialog"], [data-testid^="conversation-turn-"]'
+  const EXCLUDE_EDITOR_SEL = 'dialog, [role="dialog"], [role="search"], [data-testid^="conversation-turn-"]'
 
   const SITE = {
     defaultStrategy: 'paste',
@@ -286,6 +289,8 @@
       if (
         active &&
         isVisibleOnce(active) &&
+        !active.disabled &&
+        !active.readOnly &&
         !active.closest?.(EXCLUDE_EDITOR_SEL) &&
         EDITOR_SELECTORS.some((s) => active.matches?.(s))
       ) {
@@ -307,6 +312,7 @@
     findComposerBox: (editorArg = null) => {
       const editor = editorArg || SITE.findEditor()
       if (!editor || !editor.isConnected) return null
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280
       const vh = window.innerHeight || document.documentElement.clientHeight || 800
       const isReasonable = (el) => {
         if (!el || !el.isConnected) return false
@@ -318,12 +324,14 @@
       const form = editor.closest('form[data-type="unified-composer"]') || editor.closest('form')
       if (form && isReasonable(form)) {
         const formRect = form.getBoundingClientRect()
+        // 当 form 本身即为居中圆角输入框卡片时直接锚定，避免多行换行时误缩到内部文本列
+        if (formRect.width <= vw * 0.88) return form
         let cur = editor.parentElement
         let best = form
         while (cur && cur !== form) {
           if (isReasonable(cur)) {
             const cr = cur.getBoundingClientRect()
-            if (cr.width >= 240 && cr.width < formRect.width - 24 && cr.height >= 40) {
+            if (cr.width >= 240 && cr.width < formRect.width - 24 && cr.height >= formRect.height * 0.7) {
               best = cur
             }
           }
@@ -3739,6 +3747,15 @@
       requestAnimationFrame(syncAllPositions)
     })
     window.addEventListener('scroll', scheduleDockSync, { passive: true })
+    document.addEventListener(
+      'transitionend',
+      (e) => {
+        const target = e.target
+        if (!observedComposerBox || !isElement(target) || isEventFromHost(e)) return
+        if (target === observedComposerBox || target.contains(observedComposerBox)) scheduleDockSync()
+      },
+      true
+    )
     document.addEventListener(
       'keydown',
       (e) => {

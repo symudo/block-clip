@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         剪贴板/长文本转文件粘贴助手 (Gemini & AI Studio 全浏览器丝滑终极版 Pro)
 // @namespace    https://serdarvural.dev/userscripts
-// @version      8.3.9
+// @version      8.3.10
 // @description  全原生 DOM 构建(100% 兼容 TrustedHTML CSP)：融合【Shadow DOM 对话框外框磁吸秒传】+【四边半隐藏悬浮面板】+【原生超长粘贴自动转附件】+【与 BlockClip 双脚本并排防卡顿协同】，支持粘贴模式(零遮罩闪烁)/拖拽模式/自动兜底切换。
 // @author       Serdar Vural / 六月的雨
 // @license      MIT
@@ -353,10 +353,13 @@
 
       findComposerBox: (editor) =>
         resolveCompactComposerBox(editor, [
-          '.input-area-container',
-          'input-area-v2',
-          'fieldset',
+          'fieldset.input-area-fieldset',
+          '.text-input-field.simplified-input-area',
           '.text-input-field',
+          'input-area-v2',
+          '.input-area',
+          '.input-area-container',
+          'fieldset',
           'input-container',
           'form'
         ]),
@@ -413,7 +416,15 @@
       findComposerBox: (editor) =>
         resolveCompactComposerBox(
           editor,
-          ['.prompt-input-wrapper-container', 'ms-prompt-input-wrapper', 'ms-prompt-box', 'ms-chunk-input', 'footer'],
+          [
+            '.prompt-box-container',
+            '.composer-surface',
+            '.prompt-input-wrapper-container',
+            'ms-prompt-input-wrapper',
+            'ms-prompt-box',
+            'ms-chunk-input',
+            'footer'
+          ],
           { preferVisualCard: true }
         ),
 
@@ -1410,7 +1421,7 @@
       },
       [
         'Gemini / AI Studio 转文件助手',
-        h('small', { text: 'v8.3.9', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+        h('small', { text: 'v8.3.10', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
       ]
     )
 
@@ -2436,6 +2447,15 @@
       window.addEventListener(DOCK_SYNC_EVENT, scheduleDockSync)
       window.addEventListener('resize', scheduleDockSync)
       window.addEventListener('scroll', scheduleDockSync, { passive: true })
+      document.addEventListener(
+        'transitionend',
+        (e) => {
+          const target = e.target
+          if (!observedComposerBox || !isElement(target) || isEventFromHost(e)) return
+          if (target === observedComposerBox || target.contains(observedComposerBox)) scheduleDockSync()
+        },
+        true
+      )
       document.addEventListener(
         'keydown',
         (e) => {

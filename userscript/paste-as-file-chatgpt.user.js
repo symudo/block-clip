@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         剪贴板/长文本转文件粘贴助手 (ChatGPT 网页版 Pro)
 // @namespace    https://chatgpt.com/userscripts
-// @version      1.2.3
+// @version      1.2.4
 // @description  把剪贴板或长文本一键变成文件附件塞进 ChatGPT 输入框：Shadow DOM 对话框外框磁吸秒传 + 四边半隐藏悬浮面板 + 原生超长粘贴自动转附件 + 双脚本并排协同防卡顿。纯原生 DOM 构建，兼容 Trusted Types / 严格 CSP；支持 粘贴 / 拖拽 / 文件框 / 自动兜底 四种投递模式。
 // @author       Serdar Vural / 六月的雨
 // @license      MIT
@@ -283,9 +283,12 @@
     'div#prompt-textarea.ProseMirror[contenteditable="true"]',
     '#prompt-textarea[contenteditable="true"]',
     '#prompt-textarea',
+    'textarea#mobile-composer-prompt',
     'div.ProseMirror[contenteditable="true"]',
     'form div[contenteditable="true"][role="textbox"]',
-    'textarea#prompt-textarea'
+    'textarea#prompt-textarea',
+    'form textarea[placeholder]',
+    'form textarea'
   ]
   const EXCLUDE_EDITOR_SEL = 'dialog, [role="dialog"], [role="search"], [data-testid^="conversation-turn-"]'
 
@@ -326,6 +329,7 @@
       findComposerBox: (editorArg = null) => {
         const editor = editorArg || SITE.findEditor()
         if (!editor || !editor.isConnected) return null
+        const vw = window.innerWidth || document.documentElement.clientWidth || 1280
         const vh = window.innerHeight || document.documentElement.clientHeight || 800
         const isReasonable = (el) => {
           if (!el || !el.isConnected) return false
@@ -337,12 +341,14 @@
         const form = editor.closest('form[data-type="unified-composer"]') || editor.closest('form')
         if (form && isReasonable(form)) {
           const formRect = form.getBoundingClientRect()
+          // 当 form 本身即为居中圆角输入框卡片时直接锚定，避免多行换行时误缩到内部文本列
+          if (formRect.width <= vw * 0.88) return form
           let cur = editor.parentElement
           let best = form
           while (cur && cur !== form) {
             if (isReasonable(cur)) {
               const cr = cur.getBoundingClientRect()
-              if (cr.width >= 240 && cr.width < formRect.width - 24 && cr.height >= 40) {
+              if (cr.width >= 240 && cr.width < formRect.width - 24 && cr.height >= formRect.height * 0.7) {
                 best = cur
               }
             }
@@ -1570,7 +1576,7 @@
       },
       [
         'ChatGPT 转文件助手',
-        h('small', { text: 'v1.2.3', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+        h('small', { text: 'v1.2.4', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
       ]
     )
 
@@ -2523,6 +2529,15 @@
       window.addEventListener(DOCK_SYNC_EVENT, scheduleDockSync)
       window.addEventListener('resize', scheduleDockSync)
       window.addEventListener('scroll', scheduleDockSync, { passive: true })
+      document.addEventListener(
+        'transitionend',
+        (e) => {
+          const target = e.target
+          if (!observedComposerBox || !isElement(target) || isEventFromHost(e)) return
+          if (target === observedComposerBox || target.contains(observedComposerBox)) scheduleDockSync()
+        },
+        true
+      )
       document.addEventListener(
         'keydown',
         (e) => {
