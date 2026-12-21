@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BlockClip to ZIP for ChatGPT (丝滑无闪烁 Pro)
 // @namespace    https://github.com/symudo/block-clip
-// @version      1.1.4
+// @version      1.1.5
 // @description  专为 ChatGPT 网页版（chatgpt.com / chat.openai.com）定制的代码还原与原生流式压缩打包助手：将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置零 CDN 流式 DEFLATE 压缩引擎，融合【Shadow DOM 对话框外框磁吸秒传】+【全程可视化进度 HUD】+【粘贴/原生上传/拖放三通道自动兜底】+【聊天框自动转附件】+【四边半隐藏自由吸附】+【双脚本并排协同防卡顿】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
 // @author       六月的雨
 // @license      MIT
@@ -28,7 +28,7 @@
   if (document.getElementById(HOST_ID)) return
 
   const STORAGE_KEY = 'blockclip_to_zip_chatgpt_prefs_v1'
-  const SCRIPT_VERSION = 'v1.1.4'
+  const SCRIPT_VERSION = 'v1.1.5'
   const DOCK_SYNC_EVENT = 'blockclip-chatgpt-dock-sync'
   const LARGE_TEXT_THRESHOLD = 250 * 1024
   const SINGLE_FILE_INTERCEPT_MIN_CHARS = 4096
@@ -270,12 +270,13 @@
   }
 
   const EDITOR_SELECTORS = [
+    'div.ProseMirror[contenteditable="true"]',
     'div#prompt-textarea.ProseMirror[contenteditable="true"]',
     '#prompt-textarea[contenteditable="true"]',
     'textarea#prompt-textarea',
     'textarea#mobile-composer-prompt',
-    'form div.ProseMirror[contenteditable="true"]',
     'form div[contenteditable="true"][role="textbox"]',
+    'div[contenteditable="true"][role="textbox"]',
     'form textarea[data-id="root"]',
     'form textarea[placeholder]',
     'form textarea'
@@ -321,6 +322,10 @@
       }
       const bg = editor.closest('#composer-background')
       if (bg && isReasonable(bg)) return bg
+      const fieldset = editor.closest('form fieldset')
+      if (fieldset && isReasonable(fieldset) && fieldset.getBoundingClientRect().width <= vw * 0.88) {
+        return fieldset
+      }
       const form = editor.closest('form[data-type="unified-composer"]') || editor.closest('form')
       if (form && isReasonable(form)) {
         const formRect = form.getBoundingClientRect()
@@ -3549,6 +3554,9 @@
       },
       prefs.exportMode === 'zip' ? '📦 粘贴为ZIP' : '📄 粘贴为MD'
     )
+    dockBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault()
+    })
     dockBtn.addEventListener('click', (e) => {
       e.preventDefault()
       e.stopPropagation()
@@ -3585,9 +3593,19 @@
         if (box?.isConnected) {
           try {
             boxResizeObserver.observe(box)
-            if (box.parentElement) boxResizeObserver.observe(box.parentElement)
-            const mainEl = document.querySelector('main')
-            if (mainEl && mainEl !== box && mainEl !== box.parentElement) boxResizeObserver.observe(mainEl)
+            // 跳过 display:contents(0x0) 包装层，监听首个有尺寸的父容器及 main/aside/nav，确保侧边栏开关实时跟进
+            let p = box.parentElement
+            for (let i = 0; i < 6 && p && p !== document.body; i++) {
+              const pr = p.getBoundingClientRect()
+              if (pr.width > 0 && pr.height > 0) {
+                boxResizeObserver.observe(p)
+                break
+              }
+              p = p.parentElement
+            }
+            for (const shell of document.querySelectorAll('main, aside, nav')) {
+              if (shell && shell !== box) boxResizeObserver.observe(shell)
+            }
           } catch {}
         }
       }
@@ -3623,7 +3641,7 @@
       const btnW = dockBtn.offsetWidth || Math.round(dockBtn.getBoundingClientRect().width) || 104
       const btnH = dockBtn.offsetHeight || Math.round(dockBtn.getBoundingClientRect().height) || 26
 
-      const rawX = rect.right - 12 - btnW
+      const rawX = rect.right - 4 - btnW
       let rawY = rect.top - btnH - 6
       if (rawY < 8) rawY = rect.bottom + 6
 
@@ -3747,6 +3765,13 @@
       requestAnimationFrame(syncAllPositions)
     })
     window.addEventListener('scroll', scheduleDockSync, { passive: true })
+    document.addEventListener(
+      'focusin',
+      (e) => {
+        if (!isEventFromHost(e)) scheduleDockSync()
+      },
+      true
+    )
     document.addEventListener(
       'transitionend',
       (e) => {

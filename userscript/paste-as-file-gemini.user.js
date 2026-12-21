@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         剪贴板/长文本转文件粘贴助手 (Gemini & AI Studio 全浏览器丝滑终极版 Pro)
 // @namespace    https://serdarvural.dev/userscripts
-// @version      8.3.10
+// @version      8.3.11
 // @description  全原生 DOM 构建(100% 兼容 TrustedHTML CSP)：融合【Shadow DOM 对话框外框磁吸秒传】+【四边半隐藏悬浮面板】+【原生超长粘贴自动转附件】+【与 BlockClip 双脚本并排防卡顿协同】，支持粘贴模式(零遮罩闪烁)/拖拽模式/自动兜底切换。
 // @author       Serdar Vural / 六月的雨
 // @license      MIT
@@ -353,6 +353,7 @@
 
       findComposerBox: (editor) =>
         resolveCompactComposerBox(editor, [
+          '[data-testid="vega-composer"]',
           'fieldset.input-area-fieldset',
           '.text-input-field.simplified-input-area',
           '.text-input-field',
@@ -366,12 +367,15 @@
 
       findDropTarget: (editor) =>
         document.querySelector('[xapfileselectordropzone]') ||
+        editor?.closest('[data-testid="vega-composer"]') ||
         editor?.closest('.text-input-field') ||
         editor?.closest('rich-textarea') ||
         editor,
 
       findUploadScope: (editor) => {
         const explicit =
+          editor.closest('[data-testid="vega-composer"]') ||
+          editor.closest('[data-testid="vega-shell"]') ||
           editor.closest('input-container') ||
           editor.closest('fieldset') ||
           editor.closest('form') ||
@@ -394,12 +398,14 @@
         const selectors = [
           'ms-prompt-box textarea',
           'ms-prompt-input-wrapper textarea',
+          '.prompt-box-container textarea',
           'footer ms-autosize-textarea textarea',
           'textarea[aria-label="Enter a prompt"]',
           'textarea[aria-label="Type something"]',
           'textarea[formcontrolname="promptText"]',
           'ms-prompt-box div[contenteditable="true"]',
-          'ms-chunk-input textarea'
+          'ms-chunk-input textarea',
+          'footer textarea'
         ]
         const active = document.activeElement
         if (
@@ -430,6 +436,7 @@
 
       findDropTarget: (editor) =>
         document.querySelector('[xapfileselectordropzone]') ||
+        editor?.closest('.prompt-box-container') ||
         editor?.closest('ms-prompt-box') ||
         editor?.closest('ms-prompt-input-wrapper') ||
         editor?.closest('ms-chunk-editor') ||
@@ -437,6 +444,7 @@
         editor,
 
       findUploadScope: (editor) =>
+        editor.closest('.prompt-box-container') ||
         editor.closest('ms-prompt-box') ||
         editor.closest('ms-prompt-input-wrapper') ||
         editor.closest('ms-chunk-input') ||
@@ -1421,7 +1429,7 @@
       },
       [
         'Gemini / AI Studio 转文件助手',
-        h('small', { text: 'v8.3.10', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+        h('small', { text: 'v8.3.11', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
       ]
     )
 
@@ -1699,6 +1707,9 @@
       className: 'txt-composer-dock-btn hidden',
       text: T.label,
       title: T.tooltip
+    })
+    dockBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault()
     })
     dockBtn.addEventListener('click', (e) => {
       e.preventDefault()
@@ -2132,9 +2143,20 @@
       if (box?.isConnected) {
         try {
           boxResizeObserver.observe(box)
-          if (box.parentElement) boxResizeObserver.observe(box.parentElement)
-          const mainEl = document.querySelector('main, chat-app, ms-app')
-          if (mainEl && mainEl !== box && mainEl !== box.parentElement) boxResizeObserver.observe(mainEl)
+          let p = box.parentElement
+          for (let i = 0; i < 4 && p && p !== document.body; i++) {
+            const pr = p.getBoundingClientRect()
+            if (pr.width > 0 && pr.height > 0) {
+              boxResizeObserver.observe(p)
+              break
+            }
+            p = p.parentElement
+          }
+          for (const shell of document.querySelectorAll(
+            'main, chat-app, ms-app, [data-testid="vega-shell"], .chunk-editor-main'
+          )) {
+            if (shell && shell !== box) boxResizeObserver.observe(shell)
+          }
         } catch {}
       }
     }
@@ -2180,10 +2202,9 @@
       SITE === ADAPTERS.aistudio && !hasVisualCardBox(box) ? parseFloat(getComputedStyle(box).paddingLeft) || 0 : 0
     const rawX = rect.left + padLeft + leftOffset
     const spaceBelow = vh - rect.bottom
-    let rawY = rect.bottom + 8
-    if (rawY + btnH > vh - 4) {
-      rawY = spaceBelow >= 18 ? vh - btnH - 4 : rect.top - btnH - 8
-    }
+    // 下方留白足以完整容纳按钮且零接触底边(>= btnH+4)时贴左下角，否则(如 Agent/AI Studio)翻转至左上角外沿
+    let rawY = spaceBelow >= btnH + 4 ? Math.min(rect.bottom + 8, vh - btnH - 4) : rect.top - btnH - 8
+    if (rawY < 8) rawY = Math.min(rect.bottom + 6, vh - btnH - 4)
 
     const x = Math.round(Math.min(Math.max(8, rawX), Math.max(8, vw - btnW - 8)))
     const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 4)))
@@ -2447,6 +2468,13 @@
       window.addEventListener(DOCK_SYNC_EVENT, scheduleDockSync)
       window.addEventListener('resize', scheduleDockSync)
       window.addEventListener('scroll', scheduleDockSync, { passive: true })
+      document.addEventListener(
+        'focusin',
+        (e) => {
+          if (!isEventFromHost(e)) scheduleDockSync()
+        },
+        true
+      )
       document.addEventListener(
         'transitionend',
         (e) => {

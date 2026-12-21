@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BlockClip to ZIP for Gemini & AI Studio (丝滑无闪烁 Pro)
 // @namespace    https://github.com/symudo/block-clip
-// @version      3.1.10
+// @version      3.1.11
 // @description  将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置原生流式 DEFLATE 压缩引擎(零CDN/彻底修复沙箱卡死)，融合【Shadow DOM 对话框外框磁吸秒传】+【全程可视化进度 HUD】+【粘贴无闪烁/原生Input/自动兜底】+【聊天框自动转附件】+【四边半隐藏自由吸附】+【双脚本并排防卡顿协同】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
 // @author       六月的雨
 // @license      MIT
@@ -342,6 +342,7 @@
       },
       findComposerBox: (editor) =>
         resolveCompactComposerBox(editor, [
+          '[data-testid="vega-composer"]',
           'fieldset.input-area-fieldset',
           '.text-input-field.simplified-input-area',
           '.text-input-field',
@@ -354,7 +355,11 @@
         ]),
       findUploadScope: (editor) => {
         const explicit =
-          editor.closest('input-container') || editor.closest('.input-area-container') || editor.closest('form')
+          editor.closest('[data-testid="vega-composer"]') ||
+          editor.closest('[data-testid="vega-shell"]') ||
+          editor.closest('input-container') ||
+          editor.closest('.input-area-container') ||
+          editor.closest('form')
         if (explicit) return explicit
         let el = editor
         for (let i = 0; i < 5 && el.parentElement; i++) {
@@ -370,12 +375,14 @@
         const selectors = [
           'ms-prompt-box textarea',
           'ms-prompt-input-wrapper textarea',
+          '.prompt-box-container textarea',
           'footer ms-autosize-textarea textarea',
           'textarea[aria-label="Enter a prompt"]',
           'textarea[aria-label="Type something"]',
           'textarea[formcontrolname="promptText"]',
           'ms-prompt-box div[contenteditable="true"]',
-          'ms-chunk-input textarea'
+          'ms-chunk-input textarea',
+          'footer textarea'
         ]
         const active = document.activeElement
         if (
@@ -403,6 +410,7 @@
           { preferVisualCard: true }
         ),
       findUploadScope: (editor) =>
+        editor.closest('.prompt-box-container') ||
         editor.closest('ms-prompt-box') ||
         editor.closest('ms-prompt-input-wrapper') ||
         editor.closest('ms-chunk-input') ||
@@ -3364,7 +3372,7 @@
         safeEl('span', { className: 'bc-drag-hint' }, '⋮⋮'),
         safeEl('span', { className: 'bc-title' }, '📦 BlockClip to ZIP'),
         safeEl('span', { className: 'bc-tag' }, IS_AISTUDIO ? 'AI Studio' : 'Gemini'),
-        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.10')
+        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.11')
       ),
       safeEl('div', { className: 'bc-actions' }, settingsBtn, clearBtn, closeBtn)
     )
@@ -3463,6 +3471,9 @@
       },
       prefs.exportMode === 'zip' ? '📦 粘贴为ZIP' : '📄 粘贴为MD'
     )
+    dockBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault()
+    })
     dockBtn.addEventListener('click', (e) => {
       e.preventDefault()
       e.stopPropagation()
@@ -3499,9 +3510,20 @@
         if (box?.isConnected) {
           try {
             boxResizeObserver.observe(box)
-            if (box.parentElement) boxResizeObserver.observe(box.parentElement)
-            const mainEl = document.querySelector('main, chat-app, ms-app')
-            if (mainEl && mainEl !== box && mainEl !== box.parentElement) boxResizeObserver.observe(mainEl)
+            let p = box.parentElement
+            for (let i = 0; i < 4 && p && p !== document.body; i++) {
+              const pr = p.getBoundingClientRect()
+              if (pr.width > 0 && pr.height > 0) {
+                boxResizeObserver.observe(p)
+                break
+              }
+              p = p.parentElement
+            }
+            for (const shell of document.querySelectorAll(
+              'main, chat-app, ms-app, [data-testid="vega-shell"], .chunk-editor-main'
+            )) {
+              if (shell && shell !== box) boxResizeObserver.observe(shell)
+            }
           } catch {}
         }
       }
@@ -3540,10 +3562,9 @@
       const padLeft = IS_AISTUDIO && !hasVisualCardBox(box) ? parseFloat(getComputedStyle(box).paddingLeft) || 0 : 0
       const rawX = rect.left + padLeft
       const spaceBelow = vh - rect.bottom
-      let rawY = rect.bottom + 8
-      if (rawY + btnH > vh - 4) {
-        rawY = spaceBelow >= 18 ? vh - btnH - 4 : rect.top - btnH - 8
-      }
+      // 下方留白足以完整容纳按钮且零接触底边(>= btnH+4)时贴左下角，否则(如 Agent/AI Studio)翻转至左上角外沿
+      let rawY = spaceBelow >= btnH + 4 ? Math.min(rect.bottom + 8, vh - btnH - 4) : rect.top - btnH - 8
+      if (rawY < 8) rawY = Math.min(rect.bottom + 6, vh - btnH - 4)
 
       const x = Math.round(Math.min(Math.max(8, rawX), Math.max(8, vw - btnW - 8)))
       const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 4)))
@@ -3662,6 +3683,13 @@
       requestAnimationFrame(syncAllPositions)
     })
     window.addEventListener('scroll', scheduleDockSync, { passive: true })
+    document.addEventListener(
+      'focusin',
+      (e) => {
+        if (!isEventFromHost(e)) scheduleDockSync()
+      },
+      true
+    )
     document.addEventListener(
       'transitionend',
       (e) => {

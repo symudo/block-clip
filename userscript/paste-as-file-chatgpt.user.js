@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         剪贴板/长文本转文件粘贴助手 (ChatGPT 网页版 Pro)
 // @namespace    https://chatgpt.com/userscripts
-// @version      1.2.4
+// @version      1.2.5
 // @description  把剪贴板或长文本一键变成文件附件塞进 ChatGPT 输入框：Shadow DOM 对话框外框磁吸秒传 + 四边半隐藏悬浮面板 + 原生超长粘贴自动转附件 + 双脚本并排协同防卡顿。纯原生 DOM 构建，兼容 Trusted Types / 严格 CSP；支持 粘贴 / 拖拽 / 文件框 / 自动兜底 四种投递模式。
 // @author       Serdar Vural / 六月的雨
 // @license      MIT
@@ -280,12 +280,13 @@
   //   老版本为 textarea#prompt-textarea，两者都兼容。
   // ------------------------------------------------------------------
   const EDITOR_SELECTORS = [
+    'div.ProseMirror[contenteditable="true"]',
     'div#prompt-textarea.ProseMirror[contenteditable="true"]',
     '#prompt-textarea[contenteditable="true"]',
     '#prompt-textarea',
     'textarea#mobile-composer-prompt',
-    'div.ProseMirror[contenteditable="true"]',
     'form div[contenteditable="true"][role="textbox"]',
+    'div[contenteditable="true"][role="textbox"]',
     'textarea#prompt-textarea',
     'form textarea[placeholder]',
     'form textarea'
@@ -338,6 +339,10 @@
         }
         const bg = editor.closest('#composer-background')
         if (bg && isReasonable(bg)) return bg
+        const fieldset = editor.closest('form fieldset')
+        if (fieldset && isReasonable(fieldset) && fieldset.getBoundingClientRect().width <= vw * 0.88) {
+          return fieldset
+        }
         const form = editor.closest('form[data-type="unified-composer"]') || editor.closest('form')
         if (form && isReasonable(form)) {
           const formRect = form.getBoundingClientRect()
@@ -1576,7 +1581,7 @@
       },
       [
         'ChatGPT 转文件助手',
-        h('small', { text: 'v1.2.4', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+        h('small', { text: 'v1.2.5', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
       ]
     )
 
@@ -1856,6 +1861,9 @@
       className: 'txt-composer-dock-btn hidden',
       text: T.label,
       title: T.tooltip
+    })
+    dockBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault()
     })
     dockBtn.addEventListener('click', (e) => {
       e.preventDefault()
@@ -2302,9 +2310,19 @@
       if (box?.isConnected) {
         try {
           boxResizeObserver.observe(box)
-          if (box.parentElement) boxResizeObserver.observe(box.parentElement)
-          const mainEl = document.querySelector('main')
-          if (mainEl && mainEl !== box && mainEl !== box.parentElement) boxResizeObserver.observe(mainEl)
+          // 跳过 display:contents(0x0) 包装层，监听首个有尺寸的父容器及 main/aside/nav，确保侧边栏开关实时跟进
+          let p = box.parentElement
+          for (let i = 0; i < 6 && p && p !== document.body; i++) {
+            const pr = p.getBoundingClientRect()
+            if (pr.width > 0 && pr.height > 0) {
+              boxResizeObserver.observe(p)
+              break
+            }
+            p = p.parentElement
+          }
+          for (const shell of document.querySelectorAll('main, aside, nav')) {
+            if (shell && shell !== box) boxResizeObserver.observe(shell)
+          }
         } catch {}
       }
     }
@@ -2344,7 +2362,7 @@
 
     const bcHost = document.getElementById(BLOCKCLIP_HOST_ID)
     const bcWidth = bcHost ? Number(bcHost.dataset.bcDockWidth) || 0 : 0
-    const rightOffset = bcWidth > 0 ? 12 + bcWidth + 6 : 12
+    const rightOffset = bcWidth > 0 ? 4 + bcWidth + 6 : 4
 
     const rawX = rect.right - rightOffset - btnW
     let rawY = rect.top - btnH - 6
@@ -2529,6 +2547,13 @@
       window.addEventListener(DOCK_SYNC_EVENT, scheduleDockSync)
       window.addEventListener('resize', scheduleDockSync)
       window.addEventListener('scroll', scheduleDockSync, { passive: true })
+      document.addEventListener(
+        'focusin',
+        (e) => {
+          if (!isEventFromHost(e)) scheduleDockSync()
+        },
+        true
+      )
       document.addEventListener(
         'transitionend',
         (e) => {
