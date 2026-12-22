@@ -354,7 +354,7 @@ class IdeBridgeService(private val project: Project) : Disposable {
                 val estBytes = cachedDoc?.text?.toByteArray(StandardCharsets.UTF_8)?.size ?: vf.length.toInt()
                 val sel = editor?.selectionModel
                 val hasSel = sel?.hasSelection() == true
-                val selRange = if (hasSel && editor != null) {
+                val selRange = if (hasSel && editor != null && sel != null) {
                     val s = editor.document.getLineNumber(sel.selectionStart) + 1
                     val e = editor.document.getLineNumber(sel.selectionEnd) + 1
                     if (s == e) "line $s" else "lines $s-$e"
