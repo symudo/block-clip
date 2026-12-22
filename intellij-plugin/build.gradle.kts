@@ -8,6 +8,7 @@ group = "com.symudo"
 version = "0.5.8"
 
 repositories {
+    maven("https://maven-central.storage-download.googleapis.com/maven2")
     mavenCentral()
     intellijPlatform {
         defaultRepositories()
