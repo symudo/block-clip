@@ -33,6 +33,7 @@
                                  bundle="messages.BlockClipBundle"/>
         <statusBarWidgetFactory id="com.symudo.blockclip.ClipStackStatusBarWidget"
                                 implementation="com.symudo.blockclip.ClipStackStatusBarWidgetFactory"/>
+        <postStartupActivity implementation="com.symudo.blockclip.bridge.IdeBridgeStartupActivity"/>
     </extensions>
 
     <actions>

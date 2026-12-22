@@ -1,6 +1,7 @@
 {
   "extension.description": "将文件内容及其相对路径复制到剪贴板",
   "config.maxContentSizeMB.description": "允许复制到剪贴板的最大文本总大小（单位：MB）。设为 0 表示不限制上限。",
+  "config.enableBrowserBridge.description": "启用零网络本机文件系统桥接，允许 BlockClip 浏览器扩展通过 Native Messaging 实时同步暂存栈与打开的文件。",
   "command.copySelection": "复制选中代码",
   "command.copyCode": "复制文件代码",
   "command.copyFolderCode": "复制文件夹代码",
@@ -11,5 +12,6 @@
   "command.manageStack": "管理暂存栈...",
   "command.popFromStack": "撤销最后一条暂存项",
   "command.removeFromStack": "从暂存栈移除文件/文件夹相关项",
-  "command.clearStack": "清空暂存栈"
+  "command.clearStack": "清空暂存栈",
+  "command.showBrowserBridgeInfo": "查看浏览器直连桥接状态与配置指引"
 }

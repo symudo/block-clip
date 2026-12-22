@@ -1,0 +1,69 @@
+{
+  "manifest_version": 3,
+  "name": "BlockClip Bridge & Smart Paste",
+  "version": "1.0.0",
+  "description": "Zero-network Native Messaging IDE bridge (VS Code & JetBrains) + Smart Paste to File / ZIP for Gemini, AI Studio, ChatGPT, and WorkBuddy.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Open BlockClip Sidebar",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "sidebar_action": {
+    "default_title": "BlockClip Bridge",
+    "default_panel": "sidepanel/index.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "background": {
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "permissions": ["nativeMessaging", "storage", "activeTab", "contextMenus", "scripting"],
+  "content_scripts": [
+    {
+      "matches": [
+        "*://gemini.google.com/*",
+        "*://aistudio.google.com/*",
+        "*://ai.dev/*",
+        "*://chatgpt.com/*",
+        "*://*.chatgpt.com/*",
+        "*://chat.openai.com/*",
+        "*://workbuddy.cn/*",
+        "*://*.workbuddy.cn/*",
+        "*://workbuddy.ai/*",
+        "*://*.workbuddy.ai/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "quick-pack-ide": {
+      "suggested_key": {
+        "default": "Alt+Shift+Z"
+      },
+      "description": "Pack active IDE Clip Stack as ZIP/MD and inject into current AI chat"
+    },
+    "quick-paste-as-file": {
+      "suggested_key": {
+        "default": "Alt+Shift+V"
+      },
+      "description": "Convert clipboard text into a file attachment in current AI chat"
+    }
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "blockclip-bridge@symudo.github.io",
+      "strict_min_version": "121.0"
+    }
+  }
+}

@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BlockClip Browser Extension E2E Harness</title>
+    <style>
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        margin: 0;
+        padding: 20px;
+        background: #0f131a;
+        color: #eef2f8;
+        display: grid;
+        grid-template-columns: 1fr 380px;
+        gap: 20px;
+        min-height: 100vh;
+        box-sizing: border-box;
+      }
+      .card {
+        background: #171c26;
+        border: 1px solid #2b3344;
+        border-radius: 12px;
+        padding: 16px;
+        margin-bottom: 16px;
+      }
+      h2 { margin: 0 0 10px; font-size: 16px; }
+      .composer {
+        border: 1px solid #3c465d;
+        border-radius: 12px;
+        padding: 12px;
+        background: #111621;
+      }
+      .editor {
+        min-height: 70px;
+        outline: none;
+        padding: 8px;
+        border-radius: 8px;
+        background: #0b0f17;
+        color: #fff;
+        font-size: 14px;
+      }
+      .attachments {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      .chip {
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: #1e293b;
+        border: 1px solid #38bdf8;
+        font-size: 12px;
+        color: #e0f2fe;
+      }
+      .btn-row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+      button {
+        padding: 7px 12px;
+        border-radius: 8px;
+        border: 1px solid #4f46e5;
+        background: #4f46e5;
+        color: #fff;
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 12.5px;
+      }
+      iframe {
+        width: 100%;
+        height: calc(100vh - 40px);
+        border: 1px solid #2b3344;
+        border-radius: 12px;
+        background: #0f131a;
+      }
+      #log {
+        font-family: ui-monospace, monospace;
+        font-size: 12px;
+        color: #93c5fd;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div>
+      <div class="card">
+        <h2>模拟 AI 对话框（含 Paste / Input / Drop 三通道接收）</h2>
+        <form data-type="unified-composer" class="composer" id="mock-composer">
+          <div class="attachments" id="attachments"></div>
+          <div
+            id="prompt-textarea"
+            class="ProseMirror editor"
+            contenteditable="true"
+            role="textbox"
+            aria-label="Prompt input"
+          ></div>
+          <input id="mock-file-input" type="file" multiple style="display: none" />
+        </form>
+        <div class="btn-row">
+          <button id="btn-sim-long-paste" type="button">模拟粘贴 5000 字长文本</button>
+          <button id="btn-sim-bc-paste" type="button">模拟粘贴 BlockClip 多文件代码</button>
+          <button id="btn-sim-ide-inject" type="button">模拟 Native Host 注入 ZIP</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>事件日志</h2>
+        <div id="log">等待测试触发…</div>
+      </div>
+    </div>
+
+    <iframe src="/browser-extension/dist/chrome/sidepanel/index.html?demo=1" title="BlockClip Side Panel Preview"></iframe>
+
+    <script>
+      const logEl = document.getElementById('log')
+      const attEl = document.getElementById('attachments')
+      const editor = document.getElementById('prompt-textarea')
+      const fileInput = document.getElementById('mock-file-input')
+      const composer = document.getElementById('mock-composer')
+
+      function log(msg) {
+        logEl.textContent = `[${new Date().toLocaleTimeString()}] ${msg}\n` + logEl.textContent
+      }
+
+      function mountChip(file, channel) {
+        const chip = document.createElement('div')
+        chip.className = 'chip'
+        chip.setAttribute('data-testid', 'attachment-item')
+        chip.textContent = `📎 ${file.name} (${file.size} B via ${channel})`
+        attEl.appendChild(chip)
+        log(`RECEIVED FILE via ${channel}: ${file.name} (${file.type}, ${file.size} bytes)`)
+      }
+
+      editor.addEventListener('paste', (e) => {
+        const files = e.clipboardData?.files
+        if (files && files.length > 0) {
+          e.preventDefault()
+          for (const f of files) mountChip(f, 'paste')
+        }
+      })
+      fileInput.addEventListener('change', () => {
+        if (fileInput.files) {
+          for (const f of fileInput.files) mountChip(f, 'input')
+        }
+      })
+      composer.addEventListener('drop', (e) => {
+        const files = e.dataTransfer?.files
+        if (files && files.length > 0) {
+          e.preventDefault()
+          for (const f of files) mountChip(f, 'drop')
+        }
+      })
+
+      // Minimal chrome runtime shim so built content.js runs standalone in harness
+      const listeners = []
+      window.chrome = {
+        storage: {
+          local: { get: (_k, cb) => cb({}), set: (_o, cb) => cb && cb() },
+          onChanged: { addListener: () => {} }
+        },
+        runtime: {
+          onMessage: { addListener: (fn) => listeners.push(fn) }
+        }
+      }
+
+      document.getElementById('btn-sim-long-paste').addEventListener('click', () => {
+        editor.focus()
+        const dt = new DataTransfer()
+        dt.setData('text/plain', '这是一个超长测试日志标题\n' + '日志内容行 '.repeat(900))
+        editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }))
+      })
+
+      document.getElementById('btn-sim-bc-paste').addEventListener('click', () => {
+        editor.focus()
+        const dt = new DataTransfer()
+        dt.setData(
+          'text/plain',
+          'File: src/a.ts\n\n```ts\nexport const a = 1\n```\n\n---\n\nFile: src/b.ts\n\n```ts\nexport const b = 2\n```'
+        )
+        editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }))
+      })
+
+      document.getElementById('btn-sim-ide-inject').addEventListener('click', () => {
+        const payload = btoa('PK\x03\x04mock-zip-bytes')
+        for (const fn of listeners) {
+          fn(
+            {
+              type: 'cs:injectFile',
+              fileName: 'block-clip_120000.zip',
+              mimeType: 'application/zip',
+              dataBase64: payload,
+              fileCount: 3,
+              sourceLabel: 'IDE'
+            },
+            {},
+            (resp) => log('cs:injectFile response -> ' + JSON.stringify(resp))
+          )
+        }
+      })
+    </script>
+    <script src="/browser-extension/dist/chrome/content.js"></script>
+  </body>
+</html>

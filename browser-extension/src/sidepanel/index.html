@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BlockClip Bridge</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app">
+      <header class="header">
+        <div class="brand">
+          <span class="brand-badge">BC</span>
+          <div>
+            <h1 class="brand-title">BlockClip Bridge</h1>
+            <div id="host-status" class="status-pill" data-state="checking">检测 Native Host…</div>
+          </div>
+        </div>
+        <button id="btn-refresh" class="icon-btn" type="button" title="刷新 IDE 状态">↻</button>
+      </header>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="ide" type="button">IDE 直连</button>
+        <button class="tab" data-tab="text" type="button">长文本转文件</button>
+        <button class="tab" data-tab="settings" type="button">设置 &amp; 诊断</button>
+      </nav>
+
+      <main class="main">
+        <!-- Tab 1: IDE Bridge -->
+        <section id="panel-ide" class="tab-panel active">
+          <div id="setup-card" class="card warning-card hidden">
+            <div class="card-title">尚未连接本地 Native Messaging 宿主</div>
+            <p class="muted">
+              本扩展采用 <strong>100% 零网络/零局域网</strong> 的 Native Messaging 管道直连本地 VS Code / JetBrains。请先在 Windows
+              运行一次注册脚本（无需管理员权限）：
+            </p>
+            <div class="code-box" id="install-cmd-box"></div>
+            <div class="row gap-sm">
+              <button id="btn-copy-install" class="btn secondary" type="button">复制安装命令</button>
+              <button id="btn-retry-host" class="btn primary" type="button">重新检测连接</button>
+            </div>
+          </div>
+
+          <div id="ide-connected-view" class="stack-col">
+            <div class="field-group">
+              <label class="field-label" for="ide-select">活动 IDE 工作区</label>
+              <div class="row gap-sm">
+                <select id="ide-select" class="select flex-1"></select>
+              </div>
+              <div id="ide-empty-hint" class="muted hidden">
+                Native Host 已就绪，但未发现运行中的 VS Code / JetBrains 实例。打开项目并启用 BlockClip 插件后将自动出现。
+              </div>
+            </div>
+
+            <div class="source-pills" id="source-pills">
+              <button class="pill active" data-source="stack" type="button">暂存栈 <span id="badge-stack">0</span></button>
+              <button class="pill" data-source="activeFile" type="button">当前文件</button>
+              <button class="pill" data-source="activeSelection" type="button">当前选区</button>
+              <button class="pill" data-source="openTabs" type="button">已开标签 <span id="badge-tabs">0</span></button>
+            </div>
+
+            <div id="sensitive-banner" class="card danger-card hidden">
+              <div class="row between center">
+                <span id="sensitive-text">检测到敏感文件</span>
+                <button id="btn-exclude-sensitive" class="btn tiny danger" type="button">一键取消勾选</button>
+              </div>
+            </div>
+
+            <div class="list-toolbar row between center">
+              <div class="row gap-xs">
+                <button id="btn-select-all" class="link-btn" type="button">全选</button>
+                <button id="btn-select-none" class="link-btn" type="button">反选</button>
+              </div>
+              <button id="btn-clear-stack" class="link-btn danger-text hidden" type="button">清空 IDE 暂存栈</button>
+            </div>
+
+            <div id="file-list" class="file-list"></div>
+
+            <div class="card compact-card">
+              <div class="row between center gap-sm">
+                <div class="segmented" id="format-segmented">
+                  <button class="seg active" data-format="zip" type="button">📦 ZIP 目录树</button>
+                  <button class="seg" data-format="single_md" type="button">📄 单文件 .md</button>
+                </div>
+              </div>
+              <input id="ide-custom-name" class="input mt-sm" type="text" placeholder="自定义文件名（留空自动命名）" />
+              <div class="row gap-sm mt-sm">
+                <button id="btn-inject-ide" class="btn primary flex-1" type="button">🚀 注入当前 AI 对话</button>
+                <button id="btn-download-ide" class="btn secondary" type="button" title="下载到本地">⬇</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 2: Long Text / Clipboard to File -->
+        <section id="panel-text" class="tab-panel">
+          <div class="row between center">
+            <span class="field-label">粘贴任意长文本或 BlockClip 代码</span>
+            <div class="row gap-xs">
+              <button id="btn-read-clipboard" class="link-btn" type="button">📋 读剪贴板</button>
+              <button id="btn-clear-text" class="link-btn" type="button">清空</button>
+            </div>
+          </div>
+          <textarea
+            id="text-input"
+            class="textarea"
+            rows="10"
+            placeholder="在此粘贴长日志、文档或 BlockClip 代码块…"
+          ></textarea>
+          <div id="text-stats" class="muted">0 字符 · 0 B</div>
+          <div id="text-bc-hint" class="card info-card hidden">
+            <div id="text-bc-summary" class="mb-xs"></div>
+            <div class="row gap-sm">
+              <button id="btn-text-bc-zip" class="btn primary flex-1" type="button">📦 打包 ZIP 注入</button>
+              <button id="btn-text-bc-md" class="btn secondary flex-1" type="button">📄 合并 MD 注入</button>
+            </div>
+          </div>
+
+          <div class="row gap-sm mt-sm">
+            <input id="text-custom-name" class="input flex-1" type="text" placeholder="文件名（支持仅填 .md 改后缀）" />
+            <select id="text-ext-select" class="select ext-select">
+              <option value=".txt">.txt</option>
+              <option value=".md">.md</option>
+              <option value=".json">.json</option>
+              <option value=".csv">.csv</option>
+              <option value=".py">.py</option>
+              <option value=".log">.log</option>
+            </select>
+          </div>
+
+          <button id="btn-inject-text" class="btn primary full mt-sm" type="button">📄 转为文件并注入当前对话</button>
+        </section>
+
+        <!-- Tab 3: Settings & Diagnostics -->
+        <section id="panel-settings" class="tab-panel">
+          <div class="card stack-col">
+            <div class="card-title">投递与拦截策略</div>
+            <label class="field-label" for="set-upload-mode">文件投递通道</label>
+            <select id="set-upload-mode" class="select">
+              <option value="auto">🔄 自动兜底并记忆最优通道（推荐）</option>
+              <option value="input">📎 原生文件框（ChatGPT / WorkBuddy 稳定）</option>
+              <option value="paste">⚡ 合成粘贴事件（Gemini / AI Studio 零闪烁）</option>
+              <option value="drop">🖱️ 模拟拖放上传</option>
+            </select>
+
+            <label class="switch-row">
+              <span>超长纯文本 Ctrl+V 自动转附件</span>
+              <input id="set-auto-long" type="checkbox" />
+            </label>
+            <label class="field-label" for="set-threshold">自动转附件字数阈值 (200 - 200000)</label>
+            <input id="set-threshold" class="input" type="number" min="200" max="200000" step="200" />
+
+            <label class="switch-row">
+              <span>BlockClip 代码粘贴时自动转附件</span>
+              <input id="set-auto-bc" type="checkbox" />
+            </label>
+            <label class="switch-row">
+              <span>智能提取首行生成文件名</span>
+              <input id="set-smart-name" type="checkbox" />
+            </label>
+            <label class="switch-row">
+              <span>打包时默认排除敏感文件（.env / 密钥）</span>
+              <input id="set-exclude-sensitive" type="checkbox" />
+            </label>
+            <label class="switch-row">
+              <span>打包时跳过二进制文件占位符</span>
+              <input id="set-skip-binary" type="checkbox" />
+            </label>
+          </div>
+
+          <div class="card stack-col mt-sm">
+            <div class="card-title">连接诊断与 Windows 注册</div>
+            <div class="diag-grid" id="diag-info"></div>
+            <div class="code-box" id="diag-install-cmd"></div>
+            <button id="btn-copy-diag-cmd" class="btn secondary full" type="button">复制 Windows 注册命令</button>
+          </div>
+        </section>
+      </main>
+
+      <footer id="status-bar" class="status-bar">就绪 · 零网络 Native Messaging 架构</footer>
+    </div>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>
