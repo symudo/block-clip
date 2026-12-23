@@ -9,6 +9,16 @@ export type BgRequest =
   | { type: 'bg:clearIdeStack'; instanceId: string }
   | { type: 'bg:removeIdeStackItem'; instanceId: string; itemId: string }
   | { type: 'bg:injectTextAsFile'; text: string; fileName?: string; ext?: string; tabId?: number }
+  | {
+      type: 'bg:injectFile'
+      fileName: string
+      mimeType: string
+      dataBase64: string
+      fileCount?: number
+      engine?: string
+      sourceLabel?: string
+      tabId?: number
+    }
   | { type: 'bg:getSettings' }
   | { type: 'bg:saveSettings'; patch: Partial<ExtensionSettings> }
   | { type: 'bg:getActiveTabInfo' }

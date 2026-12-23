@@ -205,14 +205,71 @@ body {
 .gap-sm {
   gap: 8px;
 }
+.mt-xs {
+  margin-top: 6px;
+}
 .mt-sm {
   margin-top: 8px;
 }
 .mb-xs {
   margin-bottom: 6px;
 }
+.wrap {
+  flex-wrap: wrap;
+}
 .hidden {
   display: none !important;
+}
+
+.drop-zone {
+  border: 1.5px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 11px 12px;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+
+.drop-zone.dragover {
+  border-color: var(--primary);
+  background: var(--info-bg);
+}
+
+.drop-title {
+  font-weight: 600;
+  font-size: 12.5px;
+}
+
+.compact-textarea {
+  min-height: 92px;
+}
+
+.details-summary {
+  cursor: pointer;
+  font-weight: 650;
+  font-size: 12.5px;
+  list-style: none;
+}
+
+.details-summary::-webkit-details-marker {
+  display: none;
+}
+
+.details-summary::before {
+  content: "▸ ";
+  color: var(--muted);
+}
+
+details[open] > .details-summary::before {
+  content: "▾ ";
+}
+
+.status-pill[data-state="ready"] {
+  color: var(--success);
+}
+.status-pill[data-state="ready"]::before {
+  background: var(--success);
 }
 
 .card {

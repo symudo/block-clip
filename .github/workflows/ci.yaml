@@ -102,38 +102,45 @@ jobs:
             cp intellij-plugin/build/distributions/*.zip "$BUNDLE/intellij/"
           fi
           cat <<'EOF' > "$BUNDLE/Windows免构建安装说明.txt"
-          BlockClip 零网络 IDE 直连 & 一体化 MV3 浏览器扩展 - 免构建成品包
-          ================================================================
+          BlockClip 一体化 MV3 浏览器扩展（纯本地零依赖版）- 免构建成品包
+          ==================================================================
 
           目录说明：
-          - chrome-extension/   Chrome / Edge / Brave 浏览器扩展（直接加载整个目录）
-          - firefox-extension/  Firefox 浏览器扩展（加载其中的 manifest.json）
-          - native-host/        零网络 Native Messaging 宿主与 Windows 一键注册脚本
-          - vscode/             VS Code 插件安装包（.vsix）
-          - intellij/           JetBrains (IDEA/WebStorm/PyCharm 等) 插件安装包（.zip）
+          - chrome-extension/   Chrome / Edge / Brave 浏览器扩展（直接加载，即装即用）
+          - firefox-extension/  Firefox 浏览器扩展（加载其中的 manifest.json，即装即用）
+          - native-host/        [可选] 本地 IDE 直连宿主与 Windows 注册脚本（仅无策略限制的个人机需要）
+          - vscode/             [可选] VS Code 插件安装包（.vsix）
+          - intellij/           [可选] JetBrains (IDEA/WebStorm/PyCharm 等) 插件安装包（.zip）
 
-          Windows 4 步上手（无需安装 pnpm，无需本地编译，需要已安装 Node.js 18+）：
+          ==================================================================
+          模式一：纯本地独立模式（推荐，无需 Node.js、无需任何脚本、无需网络/局域网权限）
+          ==================================================================
 
-          1. 安装浏览器扩展
+          1. 加载浏览器扩展
              - Chrome / Edge：打开 chrome://extensions（或 edge://extensions）-> 开启右上角「开发者模式」
-               -> 点击「加载已解压的扩展程序」-> 选择本包中的 chrome-extension 文件夹 -> 复制卡片上的 32 位扩展 ID。
+               -> 点击「加载已解压的扩展程序」-> 选择本包中的 chrome-extension 文件夹。
              - Firefox：打开 about:debugging#/runtime/this-firefox -> 「临时载入附加组件」
                -> 选择 firefox-extension\manifest.json。
 
-          2. 一键注册零网络宿主（无需管理员权限）
-             在 native-host 文件夹下打开 PowerShell 执行（将 <32位扩展ID> 替换为上一步复制的 ID；仅用 Firefox 可省略参数）：
-             powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -ChromeExtensionId "<32位扩展ID>"
-
-             （卸载清理运行：powershell -ExecutionPolicy Bypass -File .\uninstall-windows.ps1）
-
-          3. 安装新版 IDE 插件（开启本机零网络桥接）
-             - VS Code：扩展面板右上角「...」->「从 VSIX 安装...」-> 选择 vscode\ 里的 .vsix。
-             - JetBrains：Settings -> Plugins -> 齿轮 -> Install Plugin from Disk... -> 选择 intellij\ 里的 .zip。
-
-          4. 开始使用
-             打开 VS Code 或 JetBrains 项目后，在浏览器访问 Gemini / AI Studio / ChatGPT / WorkBuddy (workbuddy.cn / workbuddy.ai)，
-             点击工具栏 BlockClip 图标即可在原生侧边栏实时拉取暂存栈 / 当前文件 / 已开标签页并一键注入！
+          2. 直接使用（支持 Gemini / AI Studio / ChatGPT / WorkBuddy 及任意网页）
+             - 点击浏览器工具栏 BlockClip 图标打开原生侧边栏：
+               * 【代码打包】可直接点「📄 选文件 / 📁 选文件夹」或把项目目录直接拖进侧边栏（自动过滤 .git / node_modules / 二进制文件，高亮并排除 .env / 密钥），也可在手动粘贴框 Ctrl+V 粘贴 BlockClip 格式文本。
+               * 随时一键切换导出格式：【📦 ZIP 目录树】或【📄 单文件 .md】，支持「🚀 注入当前 AI 对话」与「⬇ 下载」双通道。
+               * 【长文本转文件】在文本框手动 Ctrl+V 粘贴长文本/日志，智能提取首行命名，一键注入或下载（不依赖自动读剪贴板权限）。
+             - 在 AI 网页输入框直接 Ctrl+V：
+               * 超长纯文本（默认 >= 4000 字）自动转为附件，并支持一键「改贴原文」；
+               * BlockClip 代码粘贴后弹出轻量胶囊，一键转 ZIP 或单文件 MD 并自动清理输入框原文。
              （建议先暂停原有的 4 个油猴脚本以避免重复拦截 Ctrl+V。）
+
+          ==================================================================
+          模式二：[可选] 本地 IDE 直连（仅限允许 Native Messaging 的无策略限制环境）
+          ==================================================================
+          若您的环境未限制 Native Messaging 且希望从 IDE 暂存栈直接拉取代码：
+          1. 安装 vscode\*.vsix 或 intellij\*.zip 插件；
+          2. 在 native-host 文件夹打开 PowerShell 执行（仅用 Firefox 可省略参数）：
+             powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -ChromeExtensionId "<32位扩展ID>"
+          3. 在浏览器扩展侧边栏「设置 & 进阶」中展开「高级：本地 IDE 直连」并点击连接。
+          （卸载宿主运行：powershell -ExecutionPolicy Bypass -File .\uninstall-windows.ps1）
           EOF
 
       - name: Upload All-in-One Bundle

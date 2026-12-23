@@ -311,6 +311,27 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
       }
     }
 
+    case 'bg:injectFile': {
+      try {
+        const tabId = await resolveTargetTabId(msg.tabId)
+        const injected = await injectFileIntoTab(tabId, msg.fileName, msg.mimeType, msg.dataBase64, {
+          fileCount: msg.fileCount,
+          engine: msg.engine,
+          sourceLabel: msg.sourceLabel || 'Pack'
+        })
+        return {
+          ok: injected.ok,
+          fileName: msg.fileName,
+          fileCount: msg.fileCount,
+          strategy: injected.strategy,
+          siteId: injected.siteId,
+          error: injected.error
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+
     case 'bg:getSettings':
       return { ok: true, settings: await loadSettings() }
 

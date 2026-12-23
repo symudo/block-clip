@@ -43,6 +43,61 @@ function insertPlainTextIntoEditor(editor: HTMLElement | null, text: string): vo
   }
 }
 
+function removePastedTextFromEditor(editor: HTMLElement | null, pastedText: string): void {
+  if (!editor || !pastedText) return
+  const normPasted = pastedText.replace(/\r\n/g, '\n')
+
+  if (editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement) {
+    const val = editor.value
+    let idx = val.lastIndexOf(pastedText)
+    let len = pastedText.length
+    if (idx < 0 && normPasted !== pastedText) {
+      idx = val.lastIndexOf(normPasted)
+      len = normPasted.length
+    }
+    if (idx >= 0) {
+      editor.value = `${val.slice(0, idx)}${val.slice(idx + len)}`
+      editor.selectionStart = editor.selectionEnd = idx
+      editor.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    return
+  }
+
+  const currentNorm = (editor.innerText || editor.textContent || '').replace(/\r\n/g, '\n').trim()
+  if (!currentNorm) return
+  editor.focus()
+
+  if (currentNorm === normPasted.trim()) {
+    try {
+      const sel = window.getSelection()
+      if (sel) {
+        const range = document.createRange()
+        range.selectNodeContents(editor)
+        sel.removeAllRanges()
+        sel.addRange(range)
+        if (document.execCommand('delete')) {
+          editor.dispatchEvent(new Event('input', { bubbles: true }))
+          return
+        }
+      }
+    } catch {}
+    editor.textContent = ''
+    editor.dispatchEvent(new Event('input', { bubbles: true }))
+    return
+  }
+
+  // If the user had prompt text alongside the pasted BlockClip block, undo the paste when possible
+  try {
+    const beforeLen = currentNorm.length
+    if (beforeLen >= normPasted.trim().length && document.execCommand('undo')) {
+      const afterNorm = (editor.innerText || editor.textContent || '').replace(/\r\n/g, '\n').trim()
+      if (afterNorm.length < beforeLen) {
+        editor.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+    }
+  } catch {}
+}
+
 export function initContentScript(): void {
   if (window.__blockClipContentLoaded) return
   window.__blockClipContentLoaded = true
@@ -89,7 +144,11 @@ export function initContentScript(): void {
     }
   }
 
-  async function packBlockClipTextAndDeliver(rawText: string, format: ExportFormat): Promise<void> {
+  async function packBlockClipTextAndDeliver(
+    rawText: string,
+    format: ExportFormat,
+    editorToClean: HTMLElement | null = null
+  ): Promise<void> {
     const settings = await loadSettings()
     const parsed = parseBlockClipText(rawText)
     let merged = mergeParsedFiles(parsed)
@@ -111,7 +170,8 @@ export function initContentScript(): void {
         '.md'
       )
       const file = new File([mdText], fileName, { type: 'text/markdown' })
-      await deliverFileWithFeedback(file, `已合并 ${merged.length} 个文件`)
+      const res = await deliverFileWithFeedback(file, `已合并 ${merged.length} 个文件`)
+      if (res.ok && editorToClean) removePastedTextFromEditor(editorToClean, rawText)
       return
     }
 
@@ -125,7 +185,8 @@ export function initContentScript(): void {
       zip.bytes.byteOffset + zip.bytes.byteLength
     ) as ArrayBuffer
     const file = new File([zipBuffer], fileName, { type: 'application/zip' })
-    await deliverFileWithFeedback(file, `已打包 ${zip.fileCount} 个文件 (${zip.engine})`)
+    const res = await deliverFileWithFeedback(file, `已打包 ${zip.fileCount} 个文件 (${zip.engine})`)
+    if (res.ok && editorToClean) removePastedTextFromEditor(editorToClean, rawText)
   }
 
   async function deliverPlainTextAsFile(text: string, customName = ''): Promise<void> {
@@ -203,11 +264,11 @@ export function initContentScript(): void {
               {
                 label: '📦 打包 ZIP',
                 primary: true,
-                onClick: () => void packBlockClipTextAndDeliver(text, 'zip')
+                onClick: () => void packBlockClipTextAndDeliver(text, 'zip', editor)
               },
               {
                 label: '📄 单文件 MD',
-                onClick: () => void packBlockClipTextAndDeliver(text, 'single_md')
+                onClick: () => void packBlockClipTextAndDeliver(text, 'single_md', editor)
               }
             ]
           )
