@@ -625,6 +625,75 @@ function tryParsePasteBox(): void {
   }
 }
 
+async function handleClipboardQuickInject(): Promise<void> {
+  const btn = $<HTMLButtonElement>('btn-clip-quick-inject')
+  btn.disabled = true
+  try {
+    let txt = ''
+    if (isDemoMode) {
+      txt = 'File: src/quick.ts\n```ts\nexport const quick = true\n```\n'
+    } else {
+      try {
+        txt = await navigator.clipboard.readText()
+      } catch {
+        $<HTMLTextAreaElement>('bc-paste-input').focus()
+        setStatus('无法自动读取剪贴板，请直接点击下方输入框按 Ctrl+V 粘贴')
+        return
+      }
+    }
+
+    if (!txt || !txt.trim()) {
+      setStatus('剪贴板为空，请先复制代码或长文本')
+      return
+    }
+
+    const parsed = parseBlockClipText(txt)
+    let merged = mergeParsedFiles(parsed)
+    if (merged.length > 0) {
+      if (settings.skipBinaryPlaceholders) merged = merged.filter((m) => !m.isBinary)
+      const excludedSensitive = settings.excludeSensitiveByDefault ? merged.filter((m) => m.isSensitive).length : 0
+      if (settings.excludeSensitiveByDefault) merged = merged.filter((m) => !m.isSensitive)
+      if (merged.length === 0) {
+        setStatus('剪贴板中仅有被过滤的敏感/二进制文件，请点「📋 读入文件树」手动勾选')
+        return
+      }
+      const customName = $<HTMLInputElement>('pack-custom-name').value.trim()
+      if (settings.exportFormat === 'single_md') {
+        const md = buildSingleMarkdownText(merged, 'BlockClip Code Bundle')
+        const bytes = new TextEncoder().encode(md)
+        const { fileName } = inferArchiveFileName(
+          merged.map((m) => m.relativePath),
+          '.md',
+          customName
+        )
+        const ok = await injectBytesIntoActiveTab(bytes, fileName, 'text/markdown', merged.length, 'Clipboard')
+        if (ok && excludedSensitive > 0) {
+          setStatus(`✅ 已注入 ${fileName} (${merged.length} 文件，自动排除 ${excludedSensitive} 个敏感文件)`)
+        }
+      } else {
+        const zip = await buildZipArchive(merged.map((m) => ({ relativePath: m.relativePath, content: m.content })))
+        const { fileName } = inferArchiveFileName(
+          merged.map((m) => m.relativePath),
+          '.zip',
+          customName
+        )
+        const ok = await injectBytesIntoActiveTab(zip.bytes, fileName, 'application/zip', merged.length, 'Clipboard')
+        if (ok && excludedSensitive > 0) {
+          setStatus(`✅ 已注入 ${fileName} (${merged.length} 文件，自动排除 ${excludedSensitive} 个敏感文件)`)
+        }
+      }
+      return
+    }
+
+    // Plain text fallback -> convert to text/md file and inject directly
+    const { fileName } = makeTextFileName(txt, '', settings.defaultTextExt, settings.smartFileName)
+    const bytes = new TextEncoder().encode(txt)
+    await injectBytesIntoActiveTab(bytes, fileName, getMimeType(fileName), 1, 'Clipboard')
+  } finally {
+    btn.disabled = false
+  }
+}
+
 function bindEvents(): void {
   // Top-level tabs
   document.querySelectorAll<HTMLButtonElement>('.tabs .tab').forEach((btn) => {
@@ -640,6 +709,9 @@ function bindEvents(): void {
     renderFileList()
     setStatus('已清空待打包文件列表')
   })
+
+  // 1-click clipboard quick-inject
+  $('btn-clip-quick-inject').addEventListener('click', () => void handleClipboardQuickInject())
 
   // Clipboard & always-open paste box for BlockClip
   const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')

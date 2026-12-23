@@ -370,12 +370,17 @@ extApi.runtime?.onInstalled?.addListener(() => {
     extApi.contextMenus?.removeAll?.(() => {
       extApi.contextMenus?.create?.({
         id: 'blockclip-paste-as-file',
-        title: 'BlockClip: 剪贴板文本转为文件附件',
+        title: 'BlockClip: 剪贴板一键打包/转文件注入（默认格式）',
         contexts: ['editable', 'page']
       })
       extApi.contextMenus?.create?.({
-        id: 'blockclip-inject-ide-stack',
-        title: 'BlockClip: 从当前 IDE 暂存栈打包注入',
+        id: 'blockclip-paste-zip',
+        title: 'BlockClip: 剪贴板打包为 📦 ZIP 注入',
+        contexts: ['editable', 'page']
+      })
+      extApi.contextMenus?.create?.({
+        id: 'blockclip-paste-md',
+        title: 'BlockClip: 剪贴板合并为 📄 单文件 .md 注入',
         contexts: ['editable', 'page']
       })
     })
@@ -385,30 +390,16 @@ extApi.runtime?.onInstalled?.addListener(() => {
 extApi.contextMenus?.onClicked?.addListener(async (info: any, tab: any) => {
   const tabId = tab?.id
   if (typeof tabId !== 'number') return
-  if (info.menuItemId === 'blockclip-paste-as-file') {
-    try {
-      await ensureContentScriptOnTab(tabId)
+  try {
+    await ensureContentScriptOnTab(tabId)
+    if (info.menuItemId === 'blockclip-paste-as-file') {
       await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile' })
-    } catch {}
-  } else if (info.menuItemId === 'blockclip-inject-ide-stack') {
-    try {
-      const settings = await loadSettings()
-      const listed = (await handleBgRequest({ type: 'bg:listInstances' })) as InstancesResponse
-      const inst = listed.instances[0]
-      if (!inst) return
-      const source = inst.stackCount > 0 ? 'stack' : 'activeFile'
-      await handleBgRequest({
-        type: 'bg:packAndInject',
-        instanceId: inst.instanceId,
-        tabId,
-        payload: {
-          source,
-          format: settings.exportFormat,
-          skipBinaryPlaceholders: settings.skipBinaryPlaceholders
-        }
-      })
-    } catch {}
-  }
+    } else if (info.menuItemId === 'blockclip-paste-zip') {
+      await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', format: 'zip' })
+    } else if (info.menuItemId === 'blockclip-paste-md') {
+      await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', format: 'single_md' })
+    }
+  } catch {}
 })
 
 // Keyboard shortcuts
@@ -416,34 +407,14 @@ extApi.commands?.onCommand?.addListener(async (command: string) => {
   const tab = await queryActiveTab()
   const tabId = tab?.id
   if (typeof tabId !== 'number') return
-  if (command === 'quick-paste-as-file') {
-    try {
-      await ensureContentScriptOnTab(tabId)
+  try {
+    await ensureContentScriptOnTab(tabId)
+    if (command === 'quick-paste-as-file') {
       await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile' })
-    } catch {}
-  } else if (command === 'quick-pack-ide') {
-    try {
-      const settings = await loadSettings()
-      const listed = (await handleBgRequest({ type: 'bg:listInstances' })) as InstancesResponse
-      const inst = listed.instances[0]
-      if (inst) {
-        const source = inst.stackCount > 0 ? 'stack' : 'activeFile'
-        await handleBgRequest({
-          type: 'bg:packAndInject',
-          instanceId: inst.instanceId,
-          tabId,
-          payload: {
-            source,
-            format: settings.exportFormat,
-            skipBinaryPlaceholders: settings.skipBinaryPlaceholders
-          }
-        })
-      } else {
-        await ensureContentScriptOnTab(tabId)
-        await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile' })
-      }
-    } catch {}
-  }
+    } else if (command === 'quick-pack-ide') {
+      await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', format: 'zip' })
+    }
+  } catch {}
 })
 
 extApi.runtime?.onMessage?.addListener((msg: BgRequest, _sender: any, sendResponse: (res: any) => void) => {

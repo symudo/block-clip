@@ -28,19 +28,25 @@
       <main class="main">
         <!-- Tab 1: Clipboard-First Code Tree Packer (100% In-Memory, Zero Disk Read) -->
         <section id="panel-pack" class="tab-panel active">
+          <div class="row gap-xs">
+            <button id="btn-clip-quick-inject" class="btn primary flex-1" type="button">
+              ⚡ 读剪贴板一键打包注入
+            </button>
+            <button id="btn-paste-bc" class="btn secondary" type="button" title="读取剪贴板解析到下方文件树，可预览勾选与分批拼接">
+              📋 读入文件树
+            </button>
+          </div>
+
           <div id="bc-paste-wrap" class="stack-col">
             <div class="row between center">
-              <span class="field-label">粘贴 BlockClip 代码（支持分批多次粘贴合并）</span>
-              <div class="row gap-xs">
-                <button id="btn-paste-bc" class="link-btn" type="button">📋 读剪贴板</button>
-                <button id="btn-parse-bc" class="link-btn" type="button">解析加入</button>
-              </div>
+              <span class="field-label">或手动 Ctrl+V 粘贴（支持分批叠加合并）</span>
+              <button id="btn-parse-bc" class="link-btn" type="button">解析加入</button>
             </div>
             <textarea
               id="bc-paste-input"
               class="textarea compact-textarea"
-              rows="4"
-              placeholder="在此直接按 Ctrl+V 粘贴 BlockClip 复制的代码，将自动解析到下方文件树并清空框体，方便继续粘贴下一批…"
+              rows="3"
+              placeholder="在此 Ctrl+V 粘贴 BlockClip 纯文本（自动解析加入下方文件树并清空框体）…"
             ></textarea>
             <div id="plain-fallback-bar" class="card info-card hidden">
               <div class="mb-xs">未识别到 BlockClip 多文件头（File: + 代码围栏），可选择：</div>

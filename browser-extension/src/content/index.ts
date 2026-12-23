@@ -331,16 +331,20 @@ export function initContentScript(): void {
             overlay.showToast('剪贴板为空，未检测到文本', 'info', 2200)
             return { ok: false, error: 'Empty clipboard' }
           }
-          const probe = estimateBlockClipForChat(text)
-          if (probe.match) {
-            await packBlockClipTextAndDeliver(text, cachedSettings.exportFormat)
+          const parsed = parseBlockClipText(text)
+          if (parsed.length > 0) {
+            await packBlockClipTextAndDeliver(text, msg.format || cachedSettings.exportFormat)
           } else {
             await deliverPlainTextAsFile(text, msg.customName || '')
           }
           return { ok: true, siteId: adapter.id }
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err)
-          overlay.showToast('剪贴板读取受阻，请在页面直接按 Ctrl+V 或打开 BlockClip 侧边栏粘贴', 'error', 3500)
+          overlay.showToast(
+            '页面直接读剪贴板受限，请点工具栏 BlockClip 侧边栏「一键读剪贴板」或直接 Ctrl+V',
+            'error',
+            3600
+          )
           return { ok: false, error: errMsg }
         }
       })()

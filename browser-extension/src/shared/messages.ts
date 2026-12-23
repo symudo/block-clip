@@ -1,4 +1,4 @@
-import type { IdeInstanceSummary, PackRequestPayload } from '../../../shared/protocol'
+import type { ExportFormat, IdeInstanceSummary, PackRequestPayload } from '../../../shared/protocol'
 import type { ExtensionSettings } from './settings'
 
 export type BgRequest =
@@ -34,7 +34,7 @@ export type ContentRequest =
       fallbackDisk?: boolean
       sourceLabel?: string
     }
-  | { type: 'cs:triggerClipboardAsFile'; customName?: string }
+  | { type: 'cs:triggerClipboardAsFile'; customName?: string; format?: ExportFormat }
   | { type: 'cs:ping' }
 
 export interface ContentInjectResponse {

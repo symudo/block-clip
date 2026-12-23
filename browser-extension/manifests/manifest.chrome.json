@@ -22,7 +22,16 @@
     "service_worker": "background.js",
     "type": "module"
   },
-  "permissions": ["nativeMessaging", "storage", "activeTab", "contextMenus", "sidePanel", "scripting"],
+  "permissions": [
+    "clipboardRead",
+    "clipboardWrite",
+    "nativeMessaging",
+    "storage",
+    "activeTab",
+    "contextMenus",
+    "sidePanel",
+    "scripting"
+  ],
   "content_scripts": [
     {
       "matches": [
@@ -46,13 +55,13 @@
       "suggested_key": {
         "default": "Alt+Shift+Z"
       },
-      "description": "Pack active IDE Clip Stack as ZIP/MD and inject into current AI chat"
+      "description": "Pack clipboard BlockClip code as ZIP and inject into current AI chat"
     },
     "quick-paste-as-file": {
       "suggested_key": {
         "default": "Alt+Shift+V"
       },
-      "description": "Convert clipboard text into a file attachment in current AI chat"
+      "description": "Convert clipboard text into ZIP/MD/file attachment in current AI chat"
     }
   }
 }
