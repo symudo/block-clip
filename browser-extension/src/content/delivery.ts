@@ -216,25 +216,38 @@ function dispatchInputChannel(
   }
 }
 
-function isExcludedNode(node: Element, editor: HTMLElement | null): boolean {
+function isExcludedNode(node: Element, editor: HTMLElement | null, allowInsideEditor = false): boolean {
   if (node.closest?.(`#${OVERLAY_HOST_ID}`)) return true
-  if (editor && (node === editor || editor.contains(node))) return true
+  if (editor) {
+    if (node === editor) return true
+    if (!allowInsideEditor && editor.contains(node)) return true
+  }
   return false
 }
 
-function countSignals(scope: HTMLElement, selectors: string[], editor: HTMLElement | null): number {
+function countSignals(
+  scope: HTMLElement,
+  selectors: string[],
+  editor: HTMLElement | null,
+  allowInsideEditor = false
+): number {
   if (selectors.length === 0) return 0
   let count = 0
   const combined = selectors.join(', ')
   try {
     for (const el of Array.from(scope.querySelectorAll(combined))) {
-      if (!isExcludedNode(el, editor)) count++
+      if (!isExcludedNode(el, editor, allowInsideEditor)) count++
     }
   } catch {}
   return count
 }
 
-function countFileNameMentions(scope: HTMLElement, fileName: string, editor: HTMLElement | null): number {
+function countFileNameMentions(
+  scope: HTMLElement,
+  fileName: string,
+  editor: HTMLElement | null,
+  allowInsideEditor = false
+): number {
   const needle = fileName.toLowerCase()
   const stem = needle.replace(/\.[^.]+$/, '')
   let hits = 0
@@ -242,7 +255,7 @@ function countFileNameMentions(scope: HTMLElement, fileName: string, editor: HTM
   try {
     const attrSel = `[title*="${escapeCssAttr(stem)}" i], [aria-label*="${escapeCssAttr(stem)}" i]`
     for (const el of Array.from(scope.querySelectorAll(attrSel))) {
-      if (!isExcludedNode(el, editor)) hits++
+      if (!isExcludedNode(el, editor, allowInsideEditor)) hits++
     }
   } catch {}
 
@@ -250,7 +263,7 @@ function countFileNameMentions(scope: HTMLElement, fileName: string, editor: HTM
   let current = walker.nextNode()
   while (current) {
     const parentEl = current.parentElement
-    if (parentEl && !isExcludedNode(parentEl, editor)) {
+    if (parentEl && !isExcludedNode(parentEl, editor, allowInsideEditor)) {
       const txt = (current.nodeValue || '').toLowerCase()
       if (txt.includes(needle) || (stem.length >= 6 && txt.includes(stem))) {
         hits++
@@ -268,14 +281,15 @@ function waitForAttachmentConfirmation(
   editor: HTMLElement | null,
   timeoutMs: number
 ): Promise<boolean> {
-  const baselinePreviews = countSignals(scope, adapter.attachmentPreviewSelectors, editor)
-  const baselineProgress = countSignals(scope, adapter.progressSelectors, editor)
-  const baselineNames = countFileNameMentions(scope, fileName, editor)
+  const allowInside = Boolean(adapter.allowAttachmentSignalsInsideEditor)
+  const baselinePreviews = countSignals(scope, adapter.attachmentPreviewSelectors, editor, allowInside)
+  const baselineProgress = countSignals(scope, adapter.progressSelectors, editor, allowInside)
+  const baselineNames = countFileNameMentions(scope, fileName, editor, allowInside)
 
   const check = (): boolean => {
-    if (countFileNameMentions(scope, fileName, editor) > baselineNames) return true
-    if (countSignals(scope, adapter.attachmentPreviewSelectors, editor) > baselinePreviews) return true
-    if (countSignals(scope, adapter.progressSelectors, editor) > baselineProgress) return true
+    if (countFileNameMentions(scope, fileName, editor, allowInside) > baselineNames) return true
+    if (countSignals(scope, adapter.attachmentPreviewSelectors, editor, allowInside) > baselinePreviews) return true
+    if (countSignals(scope, adapter.progressSelectors, editor, allowInside) > baselineProgress) return true
     return false
   }
 

@@ -10,6 +10,8 @@ export interface SiteAdapter {
   findUploadScope: (editor: HTMLElement | null, doc?: Document) => HTMLElement
   attachmentPreviewSelectors: string[]
   progressSelectors: string[]
+  /** Set true for editors (like WorkBuddy) that mount inline attachment chips directly inside the contenteditable editor */
+  allowAttachmentSignalsInsideEditor?: boolean
 }
 
 export function isVisibleElement(el: Element | null | undefined): el is HTMLElement {

@@ -29,6 +29,16 @@ describe('Site Adapter Registry & WorkBuddy routing', () => {
     assert.deepEqual(buildChannelOrder('drop', ['input', 'paste', 'drop'], 'paste'), ['drop'])
   })
 
+  it('configures WorkBuddy CN & Global for paste-first delivery and inline editor file tags', () => {
+    for (const host of ['www.workbuddy.cn', 'www.workbuddy.ai']) {
+      const adapter = resolveSiteAdapter(host)
+      assert.equal(adapter.defaultOrder[0], 'paste')
+      assert.equal(adapter.allowAttachmentSignalsInsideEditor, true)
+      assert.ok(adapter.attachmentPreviewSelectors.some((s) => s.includes('fileTag')))
+      assert.ok(adapter.attachmentPreviewSelectors.some((s) => s.includes('inlineTag')))
+    }
+  })
+
   it('sanitizes extension settings safely across invalid inputs', () => {
     const clean = sanitizeSettings({
       exportFormat: 'invalid',

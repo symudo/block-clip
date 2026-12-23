@@ -170,8 +170,9 @@ export function initContentScript(): void {
         '.md'
       )
       const file = new File([mdText], fileName, { type: 'text/markdown' })
+      if (editorToClean) removePastedTextFromEditor(editorToClean, rawText)
       const res = await deliverFileWithFeedback(file, `已合并 ${merged.length} 个文件`)
-      if (res.ok && editorToClean) removePastedTextFromEditor(editorToClean, rawText)
+      if (!res.ok && editorToClean) insertPlainTextIntoEditor(editorToClean, rawText)
       return
     }
 
@@ -185,8 +186,9 @@ export function initContentScript(): void {
       zip.bytes.byteOffset + zip.bytes.byteLength
     ) as ArrayBuffer
     const file = new File([zipBuffer], fileName, { type: 'application/zip' })
+    if (editorToClean) removePastedTextFromEditor(editorToClean, rawText)
     const res = await deliverFileWithFeedback(file, `已打包 ${zip.fileCount} 个文件 (${zip.engine})`)
-    if (res.ok && editorToClean) removePastedTextFromEditor(editorToClean, rawText)
+    if (!res.ok && editorToClean) insertPlainTextIntoEditor(editorToClean, rawText)
   }
 
   async function deliverPlainTextAsFile(text: string, customName = ''): Promise<void> {
