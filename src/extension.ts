@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import ignore from 'ignore'
 import * as vscode from 'vscode'
+import { VsCodeIdeBridge } from './bridge/ideBridge'
 import { ClipStackManager } from './clipStack'
 import {
   BLOCK_SEPARATOR,
@@ -1130,6 +1131,34 @@ export function activate(context: vscode.ExtensionContext) {
     qp.show()
   })
 
+  let ideBridge: VsCodeIdeBridge | undefined
+  const syncBridgeLifecycle = () => {
+    const enabled = vscode.workspace.getConfiguration('blockClip').get<boolean>('enableBrowserBridge', true)
+    if (enabled && !ideBridge) {
+      ideBridge = new VsCodeIdeBridge(stackManager)
+      void ideBridge.start()
+    } else if (!enabled && ideBridge) {
+      ideBridge.dispose()
+      ideBridge = undefined
+    }
+  }
+  syncBridgeLifecycle()
+
+  const bridgeConfigWatcher = vscode.workspace.onDidChangeConfiguration((e) => {
+    if (e.affectsConfiguration('blockClip.enableBrowserBridge')) {
+      syncBridgeLifecycle()
+    }
+  })
+
+  const showBridgeInfoCommand = vscode.commands.registerCommand('copy-code-with-path.showBrowserBridgeInfo', () => {
+    const enabled = vscode.workspace.getConfiguration('blockClip').get<boolean>('enableBrowserBridge', true)
+    const dir = ideBridge?.getBridgeRoot() ?? '(disabled)'
+    const statusText = enabled
+      ? `BlockClip Browser Bridge is active (zero-network local IPC). Bridge dir: ${dir}`
+      : 'BlockClip Browser Bridge is currently disabled in settings (blockClip.enableBrowserBridge).'
+    vscode.window.showInformationMessage(statusText)
+  })
+
   context.subscriptions.push(
     copySelectionCommand,
     copyCodeCommand,
@@ -1141,6 +1170,14 @@ export function activate(context: vscode.ExtensionContext) {
     copyStackCommand,
     clearStackCommand,
     manageStackCommand,
+    showBridgeInfoCommand,
+    bridgeConfigWatcher,
+    {
+      dispose: () => {
+        ideBridge?.dispose()
+        ideBridge = undefined
+      }
+    },
     stackManager.getStatusBarItem()
   )
 }

@@ -23,3 +23,9 @@ lint-staged.config.js
 intellij-plugin/**
 dist/test/**
 userscript/**
+browser-extension/**
+native-host/**
+shared/**
+scripts/**
+test/**
+release-artifacts/**

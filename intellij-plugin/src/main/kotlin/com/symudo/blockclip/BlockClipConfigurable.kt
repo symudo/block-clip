@@ -1,9 +1,12 @@
 package com.symudo.blockclip
 
 import com.intellij.openapi.options.Configurable
+import com.intellij.openapi.project.ProjectManager
+import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.FormBuilder
 import com.intellij.util.ui.UIUtil
+import com.symudo.blockclip.bridge.IdeBridgeService
 import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.JSpinner
@@ -13,6 +16,7 @@ class BlockClipConfigurable : Configurable {
 
     private var mainPanel: JPanel? = null
     private var maxSizeSpinner: JSpinner? = null
+    private var bridgeCheckBox: JBCheckBox? = null
 
     override fun getDisplayName(): String = BlockClipBundle.message("settings.display.name")
 
@@ -27,9 +31,22 @@ class BlockClipConfigurable : Configurable {
             font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
         }
 
+        val checkBox = JBCheckBox(
+            BlockClipBundle.message("settings.browserBridge.label"),
+            BlockClipSettings.isBrowserBridgeEnabled()
+        )
+        bridgeCheckBox = checkBox
+
+        val bridgeHint = JBLabel(BlockClipBundle.message("settings.browserBridge.hint")).apply {
+            foreground = UIUtil.getContextHelpForeground()
+            font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
+        }
+
         val panel = FormBuilder.createFormBuilder()
             .addLabeledComponent(JBLabel(BlockClipBundle.message("settings.maxSizeMB.label")), spinner, 1, false)
             .addComponent(hintLabel, 4)
+            .addComponent(checkBox, 12)
+            .addComponent(bridgeHint, 4)
             .addComponentFillVertically(JPanel(), 0)
             .panel
 
@@ -39,12 +56,24 @@ class BlockClipConfigurable : Configurable {
 
     override fun isModified(): Boolean {
         val spinnerVal = (maxSizeSpinner?.value as? Number)?.toInt() ?: return false
-        return spinnerVal != BlockClipSettings.getCurrentMaxSizeMB()
+        val bridgeVal = bridgeCheckBox?.isSelected ?: return false
+        return spinnerVal != BlockClipSettings.getCurrentMaxSizeMB() ||
+            bridgeVal != BlockClipSettings.isBrowserBridgeEnabled()
     }
 
     override fun apply() {
         val spinnerVal = (maxSizeSpinner?.value as? Number)?.toInt() ?: BlockClipSettings.DEFAULT_MAX_CONTENT_SIZE_MB
-        BlockClipSettings.getInstance()?.maxContentSizeMB = spinnerVal.coerceAtLeast(0)
+        val bridgeEnabled = bridgeCheckBox?.isSelected ?: true
+        BlockClipSettings.getInstance()?.let { settings ->
+            settings.maxContentSizeMB = spinnerVal.coerceAtLeast(0)
+            settings.enableBrowserBridge = bridgeEnabled
+        }
+        for (project in ProjectManager.getInstance().openProjects) {
+            if (!project.isDisposed) {
+                val bridge = IdeBridgeService.getInstance(project)
+                if (bridgeEnabled) bridge.startIfEnabled() else bridge.stop()
+            }
+        }
     }
 
     override fun reset() {
@@ -58,11 +87,13 @@ class BlockClipConfigurable : Configurable {
             }
         }
         spinner.value = currentVal
+        bridgeCheckBox?.isSelected = BlockClipSettings.isBrowserBridgeEnabled()
     }
 
     override fun disposeUIResources() {
         mainPanel = null
         maxSizeSpinner = null
+        bridgeCheckBox = null
     }
 
     companion object {

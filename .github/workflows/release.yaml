@@ -31,11 +31,19 @@ jobs:
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Test & Lint VS Code Extension
-        run: pnpm test
+      - name: Test & Lint All Targets
+        run: |
+          pnpm run test:all
+          pnpm run build:all -- --production
 
       - name: Package VS Code Extension
         run: pnpm exec vsce package --no-dependencies
+
+      - name: Package Browser Extensions & Native Host
+        run: |
+          (cd browser-extension/dist/chrome && zip -r ../../../blockclip-chrome-extension.zip .)
+          (cd browser-extension/dist/firefox && zip -r ../../../blockclip-firefox-extension.zip .)
+          (cd native-host/dist && zip -r ../../blockclip-native-host-windows.zip .)
 
       - name: Get VSIX Path
         id: vsix_path
@@ -110,3 +118,6 @@ jobs:
           files: |
             ${{ steps.vsix_path.outputs.path }}
             ${{ steps.intellij_zip_path.outputs.path }}
+            blockclip-chrome-extension.zip
+            blockclip-firefox-extension.zip
+            blockclip-native-host-windows.zip

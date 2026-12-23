@@ -60,6 +60,10 @@
       {
         "command": "copy-code-with-path.clearStack",
         "title": "%command.clearStack%"
+      },
+      {
+        "command": "copy-code-with-path.showBrowserBridgeInfo",
+        "title": "%command.showBrowserBridgeInfo%"
       }
     ],
     "keybindings": [
@@ -176,6 +180,11 @@
           "default": 50,
           "minimum": 0,
           "description": "%config.maxContentSizeMB.description%"
+        },
+        "blockClip.enableBrowserBridge": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.enableBrowserBridge.description%"
         }
       }
     }
@@ -183,11 +192,16 @@
   "scripts": {
     "vscode:prepublish": "node esbuild.config.js --production",
     "build": "node esbuild.config.js",
+    "build:host": "node scripts/build-all.mjs --only=host",
+    "build:ext": "node scripts/build-all.mjs --only=ext",
+    "build:all": "node scripts/build-all.mjs",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "pretest": "pnpm run compile && pnpm run check",
     "lint": "pnpm exec biome check",
-    "test": "pnpm run compile && node --test out/test/*.test.js",
+    "test": "pnpm run compile && node --test out/src/test/*.test.js",
+    "test:bridge": "pnpm run build:host && node scripts/build-all.mjs --only=tests && node --test out/bridge-tests/*.test.cjs",
+    "test:all": "pnpm run test && pnpm run test:bridge",
     "check": "pnpm exec biome check",
     "format": "pnpm exec biome format --write",
     "prepare": "simple-git-hooks",
@@ -199,10 +213,10 @@
     "commit-msg": "pnpm exec commitlint --edit $1"
   },
   "lint-staged": {
-    "*.{js,ts,tsx,jsx,mjs,cjs}": "biome check --write",
-    "*.{json,graphql,grit}": "biome format --write",
-    "*.{css,scss}": "biome format --write",
-    "*.html": "biome format --write"
+    "*.{js,ts,tsx,jsx,mjs,cjs}": "biome check --write --no-errors-on-unmatched",
+    "*.{json,graphql,grit}": "biome format --write --no-errors-on-unmatched",
+    "*.{css,scss}": "biome format --write --no-errors-on-unmatched",
+    "*.html": "biome format --write --no-errors-on-unmatched"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.2.4",

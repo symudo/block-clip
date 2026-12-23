@@ -9,6 +9,7 @@ on:
     branches:
       - main
       - dev
+  workflow_dispatch:
 
 jobs:
   ci:
@@ -28,7 +29,9 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
-          if [ "$EVENT_NAME" = "pull_request" ]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            CHANGED="intellij-plugin/"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
             CHANGED=$(git diff --name-only "origin/${BASE_REF}...HEAD")
           elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
             CHANGED=$(git diff --name-only "$BEFORE_SHA" HEAD)
@@ -43,7 +46,7 @@ jobs:
             echo "intellij=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # ------------------- 1. VS Code & 全仓库代码规范校验 -------------------
+      # ------------------- 1. VS Code、Native Host 与浏览器扩展校验及打包 -------------------
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -58,12 +61,15 @@ jobs:
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Type Check, Lint, Test & Build
+      - name: Type Check, Lint, Test & Build All Targets
         run: |
-          pnpm test
-          pnpm run build
+          pnpm run test:all
+          pnpm run build:all -- --production
 
-      # ------------------- 2. IntelliJ 插件端校验（按需执行 + Gradle 缓存） -------------------
+      - name: Package VS Code VSIX
+        run: pnpm exec vsce package --no-dependencies
+
+      # ------------------- 2. IntelliJ 插件端校验与打包（按需执行 + Gradle 缓存） -------------------
       - name: Setup Java
         if: steps.changes.outputs.intellij == 'true'
         uses: actions/setup-java@v5
@@ -76,9 +82,107 @@ jobs:
             intellij-plugin/settings.gradle.kts
             intellij-plugin/gradle/wrapper/gradle-wrapper.properties
 
-      - name: Test IntelliJ Plugin
+      - name: Test & Build IntelliJ Plugin
         if: steps.changes.outputs.intellij == 'true'
         run: |
           cd intellij-plugin
           chmod +x ./gradlew
-          ./gradlew test
+          ./gradlew test buildPlugin
+
+      # ------------------- 3. 整理并上传可直接下载的成品包 -------------------
+      - name: Assemble All-in-One Download Bundle
+        run: |
+          BUNDLE="release-artifacts/blockclip-all-in-one"
+          mkdir -p "$BUNDLE/chrome-extension" "$BUNDLE/firefox-extension" "$BUNDLE/native-host" "$BUNDLE/vscode" "$BUNDLE/intellij"
+          cp -r browser-extension/dist/chrome/* "$BUNDLE/chrome-extension/"
+          cp -r browser-extension/dist/firefox/* "$BUNDLE/firefox-extension/"
+          cp -r native-host/dist/* "$BUNDLE/native-host/"
+          cp ./*.vsix "$BUNDLE/vscode/"
+          if ls intellij-plugin/build/distributions/*.zip 1>/dev/null 2>&1; then
+            cp intellij-plugin/build/distributions/*.zip "$BUNDLE/intellij/"
+          fi
+          cat <<'EOF' > "$BUNDLE/Windows免构建安装说明.txt"
+          BlockClip 一体化 MV3 浏览器扩展（纯本地零依赖版）- 免构建成品包
+          ==================================================================
+
+          目录说明：
+          - chrome-extension/   Chrome / Edge / Brave 浏览器扩展（直接加载，即装即用）
+          - firefox-extension/  Firefox 浏览器扩展（加载其中的 manifest.json，即装即用）
+          - native-host/        [可选] 本地 IDE 直连宿主与 Windows 注册脚本（仅无策略限制的个人机需要）
+          - vscode/             [可选] VS Code 插件安装包（.vsix）
+          - intellij/           [可选] JetBrains (IDEA/WebStorm/PyCharm 等) 插件安装包（.zip）
+
+          ==================================================================
+          模式一：纯剪贴板内存打包模式（推荐，无需 Node.js、无需本地文件读取权限、无需网络/局域网权限）
+          ==================================================================
+
+          1. 加载浏览器扩展
+             - Chrome / Edge：打开 chrome://extensions（或 edge://extensions）-> 开启右上角「开发者模式」
+               -> 点击「加载已解压的扩展程序」-> 选择本包中的 chrome-extension 文件夹。
+             - Firefox：打开 about:debugging#/runtime/this-firefox -> 「临时载入附加组件」
+               -> 选择 firefox-extension\manifest.json。
+
+          2. 直接使用（支持 Gemini / AI Studio / ChatGPT / WorkBuddy 及任意网页）
+             - 方式 A（网页内直接 Ctrl+V，最快捷）：
+               * 在 AI 网页输入框直接 Ctrl+V 粘贴 BlockClip 代码，会弹出轻量胶囊一键转成 ZIP 或单文件 .md 附件（纯内存生成并注入，不读本地磁盘），同时自动清理输入框原文；
+               * 可在侧边栏「设置 & 进阶」勾选「BlockClip 代码 Ctrl+V 直接按默认格式转附件」，后续粘贴直接自动转附件（支持一键「改贴原文」）；
+               * 粘贴超长纯文本（默认 >= 4000 字）自动转为附件，同样支持一键「改贴原文」。
+             - 方式 B（打开工具栏 BlockClip 原生侧边栏，适合分批拼接 & 精细筛选）：
+               * 【代码打包】顶部粘贴框常驻打开，支持多次 Ctrl+V 分批粘贴 BlockClip 代码并自动合并成完整文件树；自动高亮并默认取消勾选 .env / 密钥等敏感文件；
+               * 底部随时一键切换【📦 ZIP 目录树】或【📄 单文件 .md】（与网页 Ctrl+V 全局同步），点击「🚀 注入当前 AI 对话」纯内存打包并直注对话框；也支持「📋 MD」一键复制合并文本。
+               * 【长文本转文件】手动 Ctrl+V 粘贴任意长文本/日志，智能提取首行命名，一键内存注入 AI 对话。
+             （建议先暂停原有的 4 个油猴脚本以避免重复拦截 Ctrl+V。）
+
+          ==================================================================
+          模式二：[可选] 本地 IDE 直连（仅限允许 Native Messaging 的无策略限制环境）
+          ==================================================================
+          若您的环境未限制 Native Messaging 且希望从 IDE 暂存栈直接拉取代码：
+          1. 安装 vscode\*.vsix 或 intellij\*.zip 插件；
+          2. 在 native-host 文件夹打开 PowerShell 执行（仅用 Firefox 可省略参数）：
+             powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -ChromeExtensionId "<32位扩展ID>"
+          3. 在浏览器扩展侧边栏「设置 & 进阶」中展开「高级：本地 IDE 直连」并点击连接。
+          （卸载宿主运行：powershell -ExecutionPolicy Bypass -File .\uninstall-windows.ps1）
+          EOF
+
+      - name: Upload All-in-One Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: blockclip-windows-all-in-one
+          path: release-artifacts/blockclip-all-in-one
+          retention-days: 30
+
+      - name: Upload Individual Artifacts (Chrome Extension)
+        uses: actions/upload-artifact@v4
+        with:
+          name: blockclip-chrome-extension
+          path: browser-extension/dist/chrome
+          retention-days: 30
+
+      - name: Upload Individual Artifacts (Firefox Extension)
+        uses: actions/upload-artifact@v4
+        with:
+          name: blockclip-firefox-extension
+          path: browser-extension/dist/firefox
+          retention-days: 30
+
+      - name: Upload Individual Artifacts (Windows Native Host)
+        uses: actions/upload-artifact@v4
+        with:
+          name: blockclip-native-host-windows
+          path: native-host/dist
+          retention-days: 30
+
+      - name: Upload Individual Artifacts (VS Code VSIX)
+        uses: actions/upload-artifact@v4
+        with:
+          name: blockclip-vscode-vsix
+          path: ./*.vsix
+          retention-days: 30
+
+      - name: Upload Individual Artifacts (IntelliJ Plugin ZIP)
+        if: steps.changes.outputs.intellij == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: blockclip-intellij-plugin
+          path: intellij-plugin/build/distributions/*.zip
+          retention-days: 30

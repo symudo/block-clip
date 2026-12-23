@@ -1,6 +1,7 @@
 {
   "extension.description": "Copies file content with its relative path to the clipboard",
   "config.maxContentSizeMB.description": "Maximum total text size (in MB) allowed to copy to the clipboard. Set to 0 for unlimited.",
+  "config.enableBrowserBridge.description": "Enable zero-network local filesystem bridge so the BlockClip browser extension can sync Clip Stack and open files directly via Native Messaging.",
   "command.copySelection": "Copy Selected Code",
   "command.copyCode": "Copy Code",
   "command.copyFolderCode": "Copy Folder Code",
@@ -11,5 +12,6 @@
   "command.manageStack": "Manage Clip Stack...",
   "command.popFromStack": "Pop Last Item from Clip Stack",
   "command.removeFromStack": "Remove File/Folder from Clip Stack",
-  "command.clearStack": "Clear Entire Clip Stack"
+  "command.clearStack": "Clear Entire Clip Stack",
+  "command.showBrowserBridgeInfo": "Show Browser Bridge Status & Setup Info"
 }

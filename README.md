@@ -6,7 +6,9 @@
 
 无论是向 AI 助手提问（如 ChatGPT、Claude、DeepSeek）、编写技术文档，还是与团队同事分享代码，都能完整保留上下文与结构。
 
-> 💡 **配套油猴脚本集**：在浏览器端配合 **Google Gemini**、**Google AI Studio** 或 **ChatGPT 网页版** 使用时，可搭配 [userscript 四套油猴脚本](./userscript/README.md)（包含 **BlockClip to ZIP 代码树还原打包** 与 **剪贴板/长文本一键转文件粘贴助手**，双平台完整覆盖、同页双开零卡顿零冲突）！
+> 🚀 **推荐 · 新一代零网络 MV3 浏览器扩展（IDE 直连 + 智能粘贴）**：支持 **Chrome / Edge / Firefox**，通过 **Native Messaging（零端口、零局域网）** 在浏览器原生侧边栏直连 VS Code & JetBrains，覆盖 **Gemini、AI Studio、ChatGPT、WorkBuddy 国内/国际站**，详见 [browser-extension 使用指南](./browser-extension/README.md)。
+>
+> 💡 **传统油猴脚本（保留兼容）**：若不便安装扩展，仍可继续使用 [userscript 四套油猴脚本](./userscript/README.md)。
 
 ---
 
