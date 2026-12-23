@@ -18,7 +18,13 @@ export interface ZipBuildResult {
 
 const ZIP_MAX_ENTRIES = 65535
 const ZIP_MAX_UINT32 = 0xffffffff
-const SHARED_ENCODER = new TextEncoder()
+const SHARED_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
+
+function encodeUtf8Bytes(str: string): Uint8Array {
+  if (SHARED_ENCODER) return SHARED_ENCODER.encode(str)
+  const buf = Buffer.from(str, 'utf8')
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+}
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256)
@@ -84,7 +90,7 @@ export async function buildZipArchive(
   const cleaned = entries
     .map((entry) => ({
       path: normalizePath(entry.relativePath),
-      rawBytes: typeof entry.content === 'string' ? SHARED_ENCODER.encode(entry.content) : entry.content
+      rawBytes: typeof entry.content === 'string' ? encodeUtf8Bytes(entry.content) : entry.content
     }))
     .filter((entry) => entry.path.length > 0)
 
@@ -101,7 +107,7 @@ export async function buildZipArchive(
   let usedDeflate = false
 
   for (const item of cleaned) {
-    const nameBytes = SHARED_ENCODER.encode(item.path)
+    const nameBytes = encodeUtf8Bytes(item.path)
     const rawBytes = item.rawBytes
     if (rawBytes.byteLength > ZIP_MAX_UINT32) {
       throw new Error(`File exceeds 4GB ZIP32 limit: ${item.path}`)

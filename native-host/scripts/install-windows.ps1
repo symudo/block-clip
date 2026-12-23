@@ -144,48 +144,60 @@ Write-Host "[OK] Registered Firefox Native Host ($FirefoxAddonId)" -ForegroundCo
 Write-Host ""
 Write-Host "[TEST] Running live Native Messaging binary ping/pong self-test..." -ForegroundColor Cyan
 $SelfTestCode = @'
-const { spawn } = require('child_process');
-const bat = process.argv[1];
-const child = spawn(process.env.ComSpec || 'cmd.exe', ['/c', bat], { stdio: ['pipe', 'pipe', 'pipe'] });
-let out = Buffer.alloc(0);
-let err = '';
-child.stdout.on('data', (d) => { out = Buffer.concat([out, d]); });
-child.stderr.on('data', (d) => { err += d.toString('utf8'); });
-const payload = Buffer.from(JSON.stringify({ id: 'selftest', type: 'ping' }), 'utf8');
-const header = Buffer.alloc(4);
+var cp = require('child_process');
+var bat = process.argv[1];
+var child = cp.spawn(process.env.ComSpec || 'cmd.exe', ['/c', bat], { stdio: ['pipe', 'pipe', 'pipe'] });
+var out = Buffer.alloc(0);
+var err = '';
+child.stdout.on('data', function (d) { out = Buffer.concat([out, d]); });
+child.stderr.on('data', function (d) { err += d.toString('utf8'); });
+var payload = Buffer.from(JSON.stringify({ id: 'selftest', type: 'ping' }), 'utf8');
+var header = Buffer.alloc(4);
 header.writeUInt32LE(payload.length, 0);
 child.stdin.end(Buffer.concat([header, payload]));
-const timer = setTimeout(() => { child.kill(); console.error('SELF_TEST_TIMEOUT'); process.exit(2); }, 5000);
-child.on('close', (code) => {
+var timer = setTimeout(function () {
+  child.kill();
+  console.log('SELF_TEST_TIMEOUT (stderr=' + err.trim() + ')');
+  process.exit(2);
+}, 5000);
+child.on('close', function (code) {
   clearTimeout(timer);
   if (out.length < 4) {
-    console.error('SELF_TEST_FAIL: no stdout frame (exit=' + code + ', stderr=' + err.trim() + ')');
+    console.log('SELF_TEST_FAIL: no stdout frame (exit=' + code + ')');
+    if (err.trim()) console.log('STDERR:\n' + err.trim());
     process.exit(1);
   }
-  const len = out.readUInt32LE(0);
+  var len = out.readUInt32LE(0);
   if (len <= 0 || len > 65536 || out.length < 4 + len) {
-    console.error('SELF_TEST_FAIL: corrupted stdout header (maybe cmd.exe AutoRun printed text!). Raw prefix: ' + JSON.stringify(out.subarray(0, 80).toString('utf8')));
+    console.log('SELF_TEST_FAIL: corrupted stdout header (maybe cmd.exe AutoRun printed text!). Raw prefix: ' + JSON.stringify(out.slice(0, 80).toString('utf8')));
+    if (err.trim()) console.log('STDERR:\n' + err.trim());
     process.exit(1);
   }
-  const json = JSON.parse(out.subarray(4, 4 + len).toString('utf8'));
+  var json = JSON.parse(out.slice(4, 4 + len).toString('utf8'));
   if (json.type === 'pong') {
     console.log('SELF_TEST_OK: hostVersion=' + json.hostVersion + ' bridgeDir=' + json.bridgeDir);
     process.exit(0);
   }
-  console.error('SELF_TEST_FAIL: unexpected response ' + JSON.stringify(json));
+  console.log('SELF_TEST_FAIL: unexpected response ' + JSON.stringify(json));
   process.exit(1);
 });
 '@
 
-$TestResult = & $NodePath -e $SelfTestCode $LauncherPath 2>&1
-if ($LASTEXITCODE -eq 0) {
-  Write-Host "[PASS] $TestResult" -ForegroundColor Green
+$PrevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$TestLines = & $NodePath -e $SelfTestCode $LauncherPath 2>&1
+$TestExit = $LASTEXITCODE
+$ErrorActionPreference = $PrevEap
+
+$TestOutput = ($TestLines | ForEach-Object { $_.ToString() }) -join "`n"
+if ($TestExit -eq 0) {
+  Write-Host "[PASS] $TestOutput" -ForegroundColor Green
 } else {
-  Write-Host "[FAIL] $TestResult" -ForegroundColor Red
+  Write-Host "[FAIL] $TestOutput" -ForegroundColor Red
   Write-Host "       Check log: $(Join-Path $InstallDir 'host.log')" -ForegroundColor Yellow
 }
 
 Write-Host ""
 Write-Host "Installed files in: $InstallDir" -ForegroundColor Cyan
 Write-Host "Bridge directory:   $(Join-Path $env:LOCALAPPDATA 'BlockClip\bridge')" -ForegroundColor Cyan
-Write-Host "Tip: Click 'Reload' on the extension card or click '重新检测连接' in the BlockClip Side Panel." -ForegroundColor Gray
+Write-Host "Tip: Click 'Reload' on the extension card or click '重新检测' in the BlockClip Side Panel." -ForegroundColor Gray

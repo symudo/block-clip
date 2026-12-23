@@ -38,18 +38,57 @@ async function buildHost() {
   fs.rmSync(outDir, { recursive: true, force: true })
   fs.mkdirSync(outDir, { recursive: true })
 
+  // Compatibility shim so blockclip-host.cjs runs even on older Node 12/14 installations on Windows
+  const legacyNodeCompatPlugin = {
+    name: 'legacy-node-compat',
+    setup(build) {
+      build.onResolve({ filter: /^node:fs\/promises$/ }, () => ({
+        path: 'fs-promises-compat',
+        namespace: 'legacy-node'
+      }))
+      build.onLoad({ filter: /^fs-promises-compat$/, namespace: 'legacy-node' }, () => ({
+        contents: `
+          const fs = require('fs');
+          const fsp = fs.promises;
+          const compat = Object.assign({}, fsp);
+          if (typeof compat.rm !== 'function') {
+            compat.rm = async (p, opts) => {
+              try {
+                const st = await fsp.lstat(p);
+                if (st.isDirectory()) {
+                  await fsp.rmdir(p, { recursive: Boolean(opts && opts.recursive) });
+                } else {
+                  await fsp.unlink(p);
+                }
+              } catch (err) {
+                if (!(opts && opts.force)) throw err;
+              }
+            };
+          }
+          module.exports = compat;
+        `,
+        loader: 'js'
+      }))
+      build.onResolve({ filter: /^node:/ }, (args) => ({
+        path: args.path.slice(5),
+        external: true
+      }))
+    }
+  }
+
   await esbuild.build({
     entryPoints: [path.join(ROOT, 'native-host/src/index.ts')],
     bundle: true,
     format: 'cjs',
-    minify,
+    minify: false,
     platform: 'node',
-    target: 'node18',
+    target: 'node12',
+    plugins: [legacyNodeCompatPlugin],
     outfile: path.join(outDir, 'blockclip-host.cjs')
   })
 
   copyDirSync(path.join(ROOT, 'native-host/scripts'), outDir)
-  console.log('[build] Native Messaging Host -> native-host/dist/blockclip-host.cjs')
+  console.log('[build] Native Messaging Host -> native-host/dist/blockclip-host.cjs (Node 12+ compat)')
 }
 
 async function buildBrowserExtension() {
