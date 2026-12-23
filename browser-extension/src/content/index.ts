@@ -256,21 +256,27 @@ export function initContentScript(): void {
           e.preventDefault()
           e.stopPropagation()
           e.stopImmediatePropagation()
-          void packBlockClipTextAndDeliver(text, cachedSettings.exportFormat)
+          const fmt = cachedSettings.exportFormat
+          void packBlockClipTextAndDeliver(text, fmt).then(() => {
+            overlay.showToast(`已自动转为${fmt === 'single_md' ? '单文件 MD' : 'ZIP 压缩包'}附件`, 'success', 3600, {
+              label: '改贴原文',
+              onClick: () => insertPlainTextIntoEditor(editor, text)
+            })
+          })
         } else {
+          const zipBtn = {
+            label: '📦 打包 ZIP',
+            primary: cachedSettings.exportFormat !== 'single_md',
+            onClick: () => void packBlockClipTextAndDeliver(text, 'zip', editor)
+          }
+          const mdBtn = {
+            label: '📄 单文件 MD',
+            primary: cachedSettings.exportFormat === 'single_md',
+            onClick: () => void packBlockClipTextAndDeliver(text, 'single_md', editor)
+          }
           overlay.showActionPill(
             `检测到 BlockClip 代码 (${bcProbe.estimatedFiles} 个文件 · ${formatBytes(utf8ByteLength(text))})`,
-            [
-              {
-                label: '📦 打包 ZIP',
-                primary: true,
-                onClick: () => void packBlockClipTextAndDeliver(text, 'zip', editor)
-              },
-              {
-                label: '📄 单文件 MD',
-                onClick: () => void packBlockClipTextAndDeliver(text, 'single_md', editor)
-              }
-            ]
+            cachedSettings.exportFormat === 'single_md' ? [mdBtn, zipBtn] : [zipBtn, mdBtn]
           )
         }
         return

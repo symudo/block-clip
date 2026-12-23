@@ -22,60 +22,6 @@ import { DEFAULT_SETTINGS, type ExtensionSettings } from '../shared/settings'
 
 const isDemoMode = new URLSearchParams(location.search).get('demo') === '1'
 
-const IGNORED_DIRS = new Set([
-  '.git',
-  'node_modules',
-  'dist',
-  'build',
-  'out',
-  'coverage',
-  '.vscode',
-  '.idea',
-  '.next',
-  '.nuxt',
-  '__pycache__',
-  '.venv',
-  'venv',
-  'target'
-])
-
-const BINARY_EXTS = new Set([
-  'png',
-  'jpg',
-  'jpeg',
-  'gif',
-  'webp',
-  'ico',
-  'bmp',
-  'mp3',
-  'wav',
-  'mp4',
-  'webm',
-  'mov',
-  'pdf',
-  'zip',
-  'rar',
-  '7z',
-  'gz',
-  'tar',
-  'exe',
-  'dll',
-  'so',
-  'dylib',
-  'class',
-  'jar',
-  'woff',
-  'woff2',
-  'ttf',
-  'otf',
-  'db',
-  'sqlite',
-  'wasm',
-  'pyc',
-  'lockb',
-  'ds_store'
-])
-
 interface WorkspaceFileItem {
   id: string
   relativePath: string
@@ -153,59 +99,29 @@ function buildInstallCommand(): string {
 
 function inferLanguage(relPath: string): string {
   const base = (relPath.split('/').pop() || '').toLowerCase()
-  if (base === 'dockerfile' || base.startsWith('dockerfile.')) return 'dockerfile'
-  if (base === 'makefile') return 'makefile'
   const ext = base.includes('.') ? base.split('.').pop() || '' : ''
   const map: Record<string, string> = {
     ts: 'typescript',
     tsx: 'tsx',
     js: 'javascript',
     jsx: 'jsx',
-    mjs: 'javascript',
-    cjs: 'javascript',
     py: 'python',
     java: 'java',
     kt: 'kotlin',
     go: 'go',
     rs: 'rust',
-    c: 'c',
-    cpp: 'cpp',
-    h: 'c',
-    cs: 'csharp',
     json: 'json',
     md: 'markdown',
     yml: 'yaml',
     yaml: 'yaml',
     html: 'html',
     css: 'css',
-    scss: 'scss',
-    vue: 'vue',
     sql: 'sql',
     sh: 'bash',
-    ps1: 'powershell',
-    xml: 'xml',
-    toml: 'toml'
+    txt: 'plaintext',
+    log: 'plaintext'
   }
   return map[ext] || ext || 'plaintext'
-}
-
-function shouldIgnoreRelativePath(relPath: string): boolean {
-  const parts = normalizePath(relPath).split('/')
-  return parts.some((seg) => IGNORED_DIRS.has(seg))
-}
-
-function looksBinaryByName(relPath: string): boolean {
-  const base = (relPath.split('/').pop() || '').toLowerCase()
-  const ext = base.includes('.') ? base.split('.').pop() || '' : ''
-  return BINARY_EXTS.has(ext)
-}
-
-function hasNullByte(bytes: Uint8Array): boolean {
-  const len = Math.min(bytes.byteLength, 8192)
-  for (let i = 0; i < len; i++) {
-    if (bytes[i] === 0) return true
-  }
-  return false
 }
 
 function triggerDownload(bytes: Uint8Array, fileName: string, mimeType: string): void {
@@ -267,152 +183,33 @@ function importBlockClipText(rawText: string, switchToPackTab = false): number {
   }))
   mergeIntoWorkspace(nextItems)
 
+  $('plain-fallback-bar').classList.add('hidden')
   if (switchToPackTab) {
     activateTab('pack')
   }
-  setStatus(`✅ 已解析 ${merged.length} 个代码文件到文件树（当前共 ${items.length} 个）`)
+  setStatus(`✅ 已解析 ${merged.length} 个代码文件到列表（当前共 ${items.length} 个，可继续粘贴追加）`)
   return merged.length
 }
 
-async function importLocalFiles(fileList: FileList | File[]): Promise<void> {
-  const list = Array.from(fileList)
-  if (list.length === 0) return
-
-  // If a single .txt/.md file contains BlockClip formatted text, offer/auto-parse it!
-  if (list.length === 1 && /\.(txt|md|markdown)$/i.test(list[0].name)) {
-    const singleText = await list[0].text()
-    const probe = estimateBlockClipForChat(singleText, 120)
-    if (probe.match) {
-      importBlockClipText(singleText)
-      return
-    }
-  }
-
-  const incoming: WorkspaceFileItem[] = []
-  let skippedIgnored = 0
-
-  for (const file of list) {
-    const rawRel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name
-    const rel = normalizePath(rawRel)
-    if (!rel) continue
-    if (shouldIgnoreRelativePath(rel)) {
-      skippedIgnored++
-      continue
-    }
-
-    if (looksBinaryByName(rel)) {
-      if (settings.skipBinaryPlaceholders) {
-        skippedIgnored++
-        continue
-      }
-      incoming.push({
-        id: `file_${++itemSeq}`,
-        relativePath: rel,
-        language: 'plaintext',
-        content: `[Binary file omitted: ${rel}]\n`,
-        isBinary: true,
-        isSensitive: isSensitivePath(rel),
-        snippetCount: 1,
-        byteLength: file.size
-      })
-      continue
-    }
-
-    const buf = new Uint8Array(await file.arrayBuffer())
-    if (hasNullByte(buf)) {
-      if (settings.skipBinaryPlaceholders) {
-        skippedIgnored++
-        continue
-      }
-      incoming.push({
-        id: `file_${++itemSeq}`,
-        relativePath: rel,
-        language: 'plaintext',
-        content: `[Binary file omitted: ${rel}]\n`,
-        isBinary: true,
-        isSensitive: isSensitivePath(rel),
-        snippetCount: 1,
-        byteLength: buf.byteLength
-      })
-      continue
-    }
-
-    const content = new TextDecoder('utf-8').decode(buf)
-    incoming.push({
-      id: `file_${++itemSeq}`,
-      relativePath: rel,
-      language: inferLanguage(rel),
-      content,
+function addPlainTextAsSingleWorkspaceFile(rawText: string): void {
+  const text = rawText.trim()
+  if (!text) return
+  const { fileName } = makeTextFileName(rawText, '', settings.defaultTextExt, settings.smartFileName)
+  mergeIntoWorkspace([
+    {
+      id: `raw_${++itemSeq}`,
+      relativePath: fileName,
+      language: inferLanguage(fileName),
+      content: rawText,
       isBinary: false,
-      isSensitive: isSensitivePath(rel),
+      isSensitive: isSensitivePath(fileName),
       snippetCount: 1,
-      byteLength: buf.byteLength
-    })
-  }
-
-  mergeIntoWorkspace(incoming)
-  setStatus(
-    `✅ 已导入 ${incoming.length} 个文件${skippedIgnored > 0 ? `（已自动过滤 ${skippedIgnored} 个忽略/二进制文件）` : ''}`
-  )
-}
-
-async function readDroppedEntries(dataTransfer: DataTransfer): Promise<File[]> {
-  const dtItems = Array.from(dataTransfer.items || [])
-  const collected: File[] = []
-
-  const walkEntry = async (entry: any, prefix: string): Promise<void> => {
-    if (!entry) return
-    if (entry.isFile) {
-      const file = await new Promise<File | null>((resolve) => {
-        try {
-          entry.file(
-            (f: File) => {
-              const rel = prefix ? `${prefix}/${f.name}` : f.name
-              try {
-                Object.defineProperty(f, 'webkitRelativePath', { value: rel, configurable: true })
-              } catch {}
-              resolve(f)
-            },
-            () => resolve(null)
-          )
-        } catch {
-          resolve(null)
-        }
-      })
-      if (file) collected.push(file)
-      return
+      byteLength: utf8ByteLength(rawText)
     }
-    if (entry.isDirectory) {
-      if (IGNORED_DIRS.has(entry.name)) return
-      const reader = entry.createReader()
-      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name
-      const readBatch = (): Promise<any[]> =>
-        new Promise((resolve) => {
-          reader.readEntries(
-            (entries: any[]) => resolve(entries || []),
-            () => resolve([])
-          )
-        })
-      for (;;) {
-        const batch = await readBatch()
-        if (batch.length === 0) break
-        for (const child of batch) {
-          await walkEntry(child, nextPrefix)
-        }
-      }
-    }
-  }
-
-  let usedEntries = false
-  for (const item of dtItems) {
-    const entry = (item as any).webkitGetAsEntry?.()
-    if (entry) {
-      usedEntries = true
-      await walkEntry(entry, '')
-    }
-  }
-  if (usedEntries) return collected
-  return Array.from(dataTransfer.files || [])
+  ])
+  $<HTMLTextAreaElement>('bc-paste-input').value = ''
+  $('plain-fallback-bar').classList.add('hidden')
+  setStatus(`✅ 已作为单文件 ${fileName} 加入列表（当前共 ${items.length} 个）`)
 }
 
 function syncFormatUi(): void {
@@ -420,6 +217,10 @@ function syncFormatUi(): void {
     btn.classList.toggle('active', btn.dataset.format === settings.exportFormat)
   })
   $<HTMLSelectElement>('set-export-format').value = settings.exportFormat
+}
+
+function getChosenItems(): WorkspaceFileItem[] {
+  return items.filter((i) => !uncheckedIds.has(i.id) && (!settings.skipBinaryPlaceholders || !i.isBinary))
 }
 
 function renderFileList(): void {
@@ -445,7 +246,7 @@ function renderFileList(): void {
     const empty = document.createElement('div')
     empty.className = 'card muted'
     empty.textContent =
-      '暂无待打包文件。点击上方「📄 选文件 / 📁 选文件夹」、直接拖入目录，或点「⌨ 手动粘贴框」粘贴 BlockClip 代码即可开始。'
+      '暂无待打包文件。点击上方粘贴框按 Ctrl+V 粘贴 BlockClip 代码（支持分批多次粘贴），即可在此预览文件树并一键注入 AI 对话。'
     container.appendChild(empty)
     return
   }
@@ -512,9 +313,9 @@ async function buildPackArtifact(): Promise<{
   fileCount: number
   engine: string
 } | null> {
-  const chosen = items.filter((i) => !uncheckedIds.has(i.id) && (!settings.skipBinaryPlaceholders || !i.isBinary))
+  const chosen = getChosenItems()
   if (chosen.length === 0) {
-    setStatus('请先导入并至少勾选 1 个文件')
+    setStatus('请先粘贴并至少勾选 1 个文件')
     return null
   }
   const customName = $<HTMLInputElement>('pack-custom-name').value.trim()
@@ -547,7 +348,7 @@ async function injectBytesIntoActiveTab(
   sourceLabel = 'BlockClip'
 ): Promise<boolean> {
   if (isDemoMode) {
-    setStatus(`演示模式：已生成 ${fileName} (${fileCount} 文件 · ${formatBytes(bytes.byteLength)})`)
+    setStatus(`演示模式：已内存生成 ${fileName} (${fileCount} 文件 · ${formatBytes(bytes.byteLength)})`)
     return true
   }
   try {
@@ -569,10 +370,10 @@ async function injectBytesIntoActiveTab(
       )
       return true
     }
-    setStatus(`⚠️ 页面未接受注入：${injectRes?.error || '请刷新 AI 网页后重试，或点击「⬇ 下载」'}`)
+    setStatus(`⚠️ 页面未接受注入：${injectRes?.error || '请刷新 AI 网页后重试'}`)
     return false
   } catch {
-    setStatus('⚠️ 当前页面未接受注入（请刷新 AI 网页，或直接点「⬇ 下载」手动上传）')
+    setStatus('⚠️ 当前页面未接受注入（请先打开并刷新 Gemini / ChatGPT / WorkBuddy 网页后重试）')
     return false
   }
 }
@@ -586,13 +387,32 @@ async function handlePackAction(downloadOnly: boolean): Promise<void> {
     if (downloadOnly) {
       triggerDownload(artifact.bytes, artifact.fileName, artifact.mimeType)
       setStatus(
-        `✅ 已下载 ${artifact.fileName} (${artifact.fileCount} 文件 · ${formatBytes(artifact.bytes.byteLength)})`
+        `✅ 已导出 ${artifact.fileName} (${artifact.fileCount} 文件 · ${formatBytes(artifact.bytes.byteLength)})`
       )
     } else {
       await injectBytesIntoActiveTab(artifact.bytes, artifact.fileName, artifact.mimeType, artifact.fileCount, 'Pack')
     }
   } finally {
     btn.disabled = false
+  }
+}
+
+async function handleCopyMergedMarkdown(): Promise<void> {
+  const chosen = getChosenItems()
+  if (chosen.length === 0) {
+    setStatus('请先粘贴并至少勾选 1 个文件')
+    return
+  }
+  const md = buildSingleMarkdownText(chosen, 'BlockClip Code Bundle')
+  try {
+    await navigator.clipboard.writeText(md)
+    setStatus(`✅ 已复制单文件 Markdown (${chosen.length} 文件 · ${formatBytes(utf8ByteLength(md))})`)
+  } catch {
+    // Fallback: populate Tab 2 text area so user can Ctrl+A Ctrl+C manually
+    $<HTMLTextAreaElement>('text-input').value = md
+    updateTextStats()
+    activateTab('text')
+    setStatus('自动写剪贴板受限，已将合并后的 Markdown 放入文本框，可直接 Ctrl+A / Ctrl+C 或注入对话')
   }
 }
 
@@ -648,7 +468,7 @@ async function handleTextBlockClipQuick(format: ExportFormat): Promise<void> {
 async function handlePlainTextAction(downloadOnly: boolean): Promise<void> {
   const text = $<HTMLTextAreaElement>('text-input').value
   if (!text.trim()) {
-    setStatus('请先输入或粘贴文本内容')
+    setStatus('请先粘贴文本内容')
     return
   }
   const customName = $<HTMLInputElement>('text-custom-name').value.trim()
@@ -659,7 +479,7 @@ async function handlePlainTextAction(downloadOnly: boolean): Promise<void> {
 
   if (downloadOnly) {
     triggerDownload(bytes, fileName, mimeType)
-    setStatus(`✅ 已下载 ${fileName} (${formatBytes(bytes.byteLength)})`)
+    setStatus(`✅ 已导出 ${fileName} (${formatBytes(bytes.byteLength)})`)
     return
   }
 
@@ -674,9 +494,7 @@ async function handlePlainTextAction(downloadOnly: boolean): Promise<void> {
     fileName: customName,
     ext
   })
-  setStatus(
-    res?.ok ? `✅ 已转为文件注入：${res.fileName}` : `❌ 注入失败：${res?.error || '请刷新 AI 网页或点下载按钮'}`
-  )
+  setStatus(res?.ok ? `✅ 已转为文件注入：${res.fileName}` : `❌ 注入失败：${res?.error || '请刷新 AI 网页后重试'}`)
 }
 
 function activateTab(tabName: string): void {
@@ -733,7 +551,7 @@ async function connectOptionalIdeBridge(): Promise<void> {
   try {
     const ping = await sendRuntimeMessage<HostStatusResponse>({ type: 'bg:pingHost' })
     if (!ping?.connected) {
-      statusEl.textContent = '未连接到 Native Host（不影响纯本地打包功能）'
+      statusEl.textContent = '未连接到 Native Host（不影响纯剪贴板打包注入功能）'
       errEl.classList.remove('hidden')
       errEl.textContent = `扩展 ID：${getExtensionId()}\n浏览器返回：${ping?.error || '连接被策略拒绝或未注册'}`
       barEl.classList.add('hidden')
@@ -790,6 +608,23 @@ async function pullAndInjectFromIde(source: PackSource): Promise<void> {
   )
 }
 
+function tryParsePasteBox(): void {
+  const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')
+  const raw = pasteInput.value
+  if (!raw.trim()) {
+    $('plain-fallback-bar').classList.add('hidden')
+    return
+  }
+  const count = importBlockClipText(raw)
+  if (count > 0) {
+    pasteInput.value = ''
+    $('plain-fallback-bar').classList.add('hidden')
+  } else {
+    $('plain-fallback-bar').classList.remove('hidden')
+    setStatus('未检测到 File: 路径与代码围栏，可选择「作为单文件加入列表」或转到「长文本转文件」')
+  }
+}
+
 function bindEvents(): void {
   // Top-level tabs
   document.querySelectorAll<HTMLButtonElement>('.tabs .tab').forEach((btn) => {
@@ -800,48 +635,14 @@ function bindEvents(): void {
   $('btn-clear-all').addEventListener('click', () => {
     items = []
     uncheckedIds.clear()
+    $<HTMLTextAreaElement>('bc-paste-input').value = ''
+    $('plain-fallback-bar').classList.add('hidden')
     renderFileList()
     setStatus('已清空待打包文件列表')
   })
 
-  // Local file & folder pickers
-  const fileInput = $<HTMLInputElement>('input-pick-files')
-  const folderInput = $<HTMLInputElement>('input-pick-folder')
-  $('btn-pick-files').addEventListener('click', () => fileInput.click())
-  $('btn-pick-folder').addEventListener('click', () => folderInput.click())
-  fileInput.addEventListener('change', () => {
-    if (fileInput.files?.length) void importLocalFiles(fileInput.files)
-    fileInput.value = ''
-  })
-  folderInput.addEventListener('change', () => {
-    if (folderInput.files?.length) void importLocalFiles(folderInput.files)
-    folderInput.value = ''
-  })
-
-  // Drag & drop zone
-  const dropZone = $('drop-zone')
-  dropZone.addEventListener('dragover', (e) => {
-    e.preventDefault()
-    dropZone.classList.add('dragover')
-  })
-  dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'))
-  dropZone.addEventListener('drop', (e) => {
-    e.preventDefault()
-    dropZone.classList.remove('dragover')
-    if (e.dataTransfer) {
-      void readDroppedEntries(e.dataTransfer).then((files) => {
-        if (files.length > 0) void importLocalFiles(files)
-      })
-    }
-  })
-
-  // Clipboard & manual paste box for BlockClip
-  const pasteWrap = $('bc-paste-wrap')
+  // Clipboard & always-open paste box for BlockClip
   const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')
-  $('btn-toggle-paste-box').addEventListener('click', () => {
-    pasteWrap.classList.toggle('hidden')
-    if (!pasteWrap.classList.contains('hidden')) pasteInput.focus()
-  })
 
   $('btn-paste-bc').addEventListener('click', async () => {
     try {
@@ -852,43 +653,47 @@ function bindEvents(): void {
       }
       const count = importBlockClipText(txt)
       if (count === 0) {
-        $<HTMLTextAreaElement>('text-input').value = txt
-        updateTextStats()
-        activateTab('text')
-        setStatus('未识别为 BlockClip 多文件格式，已自动载入「长文本转文件」')
+        pasteInput.value = txt
+        $('plain-fallback-bar').classList.remove('hidden')
+        setStatus('未识别为 BlockClip 多文件格式，可点「作为单文件加入列表」或转到「长文本转文件」')
       }
     } catch {
-      pasteWrap.classList.remove('hidden')
       pasteInput.focus()
-      setStatus('浏览器限制了自动读剪贴板，请直接在此输入框按 Ctrl+V 粘贴')
+      setStatus('自动读剪贴板受限，请直接点击上方粘贴框按 Ctrl+V 粘贴')
     }
   })
 
   pasteInput.addEventListener('paste', () => {
-    setTimeout(() => {
-      const raw = pasteInput.value
-      if (!raw.trim()) return
-      const count = importBlockClipText(raw)
-      if (count > 0) {
-        pasteInput.value = ''
-        pasteWrap.classList.add('hidden')
-      }
-    }, 30)
+    setTimeout(() => tryParsePasteBox(), 30)
+  })
+
+  pasteInput.addEventListener('input', () => {
+    if (!pasteInput.value.trim()) {
+      $('plain-fallback-bar').classList.add('hidden')
+    }
   })
 
   $('btn-parse-bc').addEventListener('click', () => {
-    const raw = pasteInput.value
-    if (!raw.trim()) {
-      setStatus('请先粘贴 BlockClip 代码内容')
+    if (!pasteInput.value.trim()) {
+      pasteInput.focus()
+      setStatus('请先在输入框中按 Ctrl+V 粘贴 BlockClip 代码')
       return
     }
-    const count = importBlockClipText(raw)
-    if (count > 0) {
-      pasteInput.value = ''
-      pasteWrap.classList.add('hidden')
-    } else {
-      setStatus('未检测到 File: 路径与代码围栏，普通长文本请使用「长文本转文件」')
-    }
+    tryParsePasteBox()
+  })
+
+  $('btn-add-raw-as-file').addEventListener('click', () => {
+    addPlainTextAsSingleWorkspaceFile(pasteInput.value)
+  })
+
+  $('btn-move-raw-to-text').addEventListener('click', () => {
+    const raw = pasteInput.value
+    pasteInput.value = ''
+    $('plain-fallback-bar').classList.add('hidden')
+    $<HTMLTextAreaElement>('text-input').value = raw
+    updateTextStats()
+    activateTab('text')
+    setStatus('已转入「长文本转文件」')
   })
 
   // List selection controls
@@ -923,6 +728,7 @@ function bindEvents(): void {
   })
 
   $('btn-inject-pack').addEventListener('click', () => void handlePackAction(false))
+  $('btn-copy-md').addEventListener('click', () => void handleCopyMergedMarkdown())
   $('btn-download-pack').addEventListener('click', () => void handlePackAction(true))
 
   // Tab 2: Long Text
@@ -995,7 +801,7 @@ async function boot(): Promise<void> {
   await syncSettingsToUi()
   if (isDemoMode) {
     mergeIntoWorkspace(DEMO_ITEMS)
-    setStatus('演示模式：纯本地文件树就绪（无需任何宿主连接）')
+    setStatus('演示模式：纯剪贴板内存打包就绪（无需本地文件权限）')
   } else {
     renderFileList()
   }
