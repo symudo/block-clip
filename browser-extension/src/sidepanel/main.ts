@@ -127,7 +127,39 @@ function getExtensionId(): string {
 
 function buildInstallCommand(): string {
   const extId = getExtensionId()
-  return `powershell -ExecutionPolicy Bypass -File .\\native-host\\scripts\\install-windows.ps1 -ChromeExtensionId "${extId}"`
+  if (/firefox/i.test(navigator.userAgent)) {
+    return 'powershell -ExecutionPolicy Bypass -File .\\install-windows.ps1'
+  }
+  return `powershell -ExecutionPolicy Bypass -File .\\install-windows.ps1 -ChromeExtensionId "${extId}"`
+}
+
+function diagnoseHostError(rawErr: string): string {
+  const lower = (rawErr || '').toLowerCase()
+  if (lower.includes('not found') || lower.includes('no such native application')) {
+    return '建议：浏览器未找到注册表项 com.symudo.blockclip。请确认运行了 install-windows.ps1，若使用的是非 Chrome/Edge 浏览器或刚注册完，请点扩展卡片「重新加载」或重启浏览器。'
+  }
+  if (lower.includes('forbidden') || lower.includes('not allowed') || lower.includes('access')) {
+    return `建议：扩展 ID 与注册表清单不匹配！请用下方当前扩展 ID (${getExtensionId()}) 重新运行 install-windows.ps1。`
+  }
+  if (lower.includes('exited')) {
+    return '建议：宿主进程启动后立刻退出（常见原因：Node.js 路径失效、旧版 .cmd 中文用户名路径乱码、或 cmd.exe AutoRun 输出干扰）。请重新运行新版 install-windows.ps1 查看自检结果，并检查 %LOCALAPPDATA%\\BlockClip\\native-host\\host.log。'
+  }
+  if (lower.includes('timed out')) {
+    return '建议：宿主已拉起但未收到 pong（通常是 cmd.exe AutoRun 往 stdout 打印了杂项文字破坏了 4 字节协议头）。请运行新版 install-windows.ps1 查看 [TEST] 自检输出。'
+  }
+  return '建议：请重新运行新版 install-windows.ps1，观察末尾 [TEST] 自检是否输出 [PASS]，或点击「复制诊断信息」反馈排查。'
+}
+
+function buildDiagnosticsText(): string {
+  return [
+    `Browser: ${navigator.userAgent}`,
+    `Extension ID: ${getExtensionId()}`,
+    `Host Connected: ${hostStatus.connected}`,
+    `Host Version: ${hostStatus.hostVersion || 'N/A'}`,
+    `Host Error: ${hostStatus.error || 'None'}`,
+    `Bridge Dir: ${hostStatus.bridgeDir || '%LOCALAPPDATA%\\BlockClip\\bridge'}`,
+    `IDE Instances: ${instances.length}`
+  ].join('\n')
 }
 
 function getCurrentInstance(): IdeInstanceSummary | null {
@@ -175,16 +207,21 @@ function getActiveItems(inst: IdeInstanceSummary | null): BridgeFileRef[] {
 
 function renderHostBadge(): void {
   const pill = $('host-status')
+  const errBox = $('host-error-box')
   if (hostStatus.connected) {
     pill.dataset.state = 'connected'
     pill.textContent = `已连接宿主 v${hostStatus.hostVersion || '1.0'} · ${instances.length} 个 IDE`
     $('setup-card').classList.add('hidden')
     $('ide-connected-view').classList.remove('hidden')
+    errBox.classList.add('hidden')
   } else {
     pill.dataset.state = 'disconnected'
     pill.textContent = '未连接 Native Host'
     $('setup-card').classList.remove('hidden')
     $('ide-connected-view').classList.add('hidden')
+    const rawErr = hostStatus.error || '未知错误（未收到浏览器返回详情）'
+    errBox.classList.remove('hidden')
+    errBox.textContent = `当前扩展 ID：${getExtensionId()}\n浏览器报错：${rawErr}\n${diagnoseHostError(rawErr)}`
   }
 
   const cmd = buildInstallCommand()
@@ -613,6 +650,14 @@ function bindEvents(): void {
   }
   $('btn-copy-install').addEventListener('click', () => void copyInstallCmd())
   $('btn-copy-diag-cmd').addEventListener('click', () => void copyInstallCmd())
+  $('btn-copy-diag').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(buildDiagnosticsText())
+      setStatus('已复制完整诊断信息到剪贴板')
+    } catch {
+      setStatus('无法自动复制，请直接框选上方报错文本复制')
+    }
+  })
 
   $('btn-select-all').addEventListener('click', () => {
     for (const item of getActiveItems(getCurrentInstance())) uncheckedIds.delete(item.id)

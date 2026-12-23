@@ -482,6 +482,20 @@ body {
   color: var(--muted);
 }
 
+.error-detail-box {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--danger-bg);
+  border: 1px solid var(--danger);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
 .status-bar {
   padding: 8px 12px;
   font-size: 11.5px;

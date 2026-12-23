@@ -5,6 +5,9 @@ $RegKeys = @(
   "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$HostName",
   "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$HostName",
   "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\Chromium\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\Vivaldi\NativeMessagingHosts\$HostName",
+  "HKCU:\Software\Opera Software\Opera Stable\NativeMessagingHosts\$HostName",
   "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
 )
 

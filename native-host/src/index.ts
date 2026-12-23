@@ -1,9 +1,39 @@
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
 import { bytesToBase64, MAX_BINARY_CHUNK_BYTES, splitBytesIntoChunks } from '../../shared/chunkCodec'
 import { BRIDGE_PROTOCOL_VERSION, type NativeRequestMessage, type NativeResponseMessage } from '../../shared/protocol'
 import { LocalBridgeClient } from './bridgeClient'
 import { attachNativeReader, NativeMessageWriter } from './framing'
 
-const HOST_VERSION = '1.0.0'
+const HOST_VERSION = '1.0.1'
+
+function resolveLogFilePath(): string {
+  const override = process.env.BLOCKCLIP_HOST_LOG?.trim()
+  if (override) return path.resolve(override)
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA?.trim() || path.join(os.homedir(), 'AppData', 'Local')
+    return path.join(localAppData, 'BlockClip', 'native-host', 'host.log')
+  }
+  return path.join(os.homedir(), '.blockclip', 'host.log')
+}
+
+function appendHostLog(line: string): void {
+  try {
+    const logPath = resolveLogFilePath()
+    fs.mkdirSync(path.dirname(logPath), { recursive: true })
+    // Rotate if log exceeds 512 KB
+    try {
+      const stat = fs.statSync(logPath)
+      if (stat.size > 512 * 1024) {
+        fs.writeFileSync(logPath, '', 'utf8')
+      }
+    } catch {}
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] [pid:${process.pid}] ${line}\n`, 'utf8')
+  } catch {
+    // Logging must never crash stdio framing
+  }
+}
 
 async function handleRequest(rawMsg: unknown, client: LocalBridgeClient, writer: NativeMessageWriter): Promise<void> {
   const msg = rawMsg as Partial<NativeRequestMessage> | null
@@ -109,10 +139,12 @@ async function handleRequest(rawMsg: unknown, client: LocalBridgeClient, writer:
       }
     }
   } catch (err) {
+    const errText = err instanceof Error ? err.message : String(err)
+    appendHostLog(`request error (${String(msg?.type)}): ${errText}`)
     await send({
       id,
       type: 'error',
-      error: err instanceof Error ? err.message : String(err)
+      error: errText
     })
   }
 }
@@ -120,15 +152,25 @@ async function handleRequest(rawMsg: unknown, client: LocalBridgeClient, writer:
 export function startNativeHost(bridgeRoot?: string): void {
   const client = new LocalBridgeClient(bridgeRoot)
   const writer = new NativeMessageWriter(process.stdout)
+  appendHostLog(`started v${HOST_VERSION} node=${process.version} bridgeDir=${client.bridgeRoot}`)
+
+  process.on('uncaughtException', (err) => {
+    appendHostLog(`uncaughtException: ${err.stack || err.message}`)
+  })
+  process.on('unhandledRejection', (reason) => {
+    appendHostLog(`unhandledRejection: ${String(reason)}`)
+  })
 
   attachNativeReader(
     process.stdin,
     (msg) => handleRequest(msg, client, writer),
     (err) => {
+      appendHostLog(`fatal read error: ${err.message}`)
       process.stderr.write(`[blockclip-host] fatal read error: ${err.message}\n`)
       process.exit(1)
     },
     () => {
+      appendHostLog('stdin closed, exiting cleanly')
       process.exit(0)
     }
   )

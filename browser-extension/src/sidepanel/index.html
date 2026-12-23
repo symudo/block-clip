@@ -30,14 +30,16 @@
         <section id="panel-ide" class="tab-panel active">
           <div id="setup-card" class="card warning-card hidden">
             <div class="card-title">尚未连接本地 Native Messaging 宿主</div>
+            <div id="host-error-box" class="error-detail-box hidden"></div>
             <p class="muted">
-              本扩展采用 <strong>100% 零网络/零局域网</strong> 的 Native Messaging 管道直连本地 VS Code / JetBrains。请先在 Windows
-              运行一次注册脚本（无需管理员权限）：
+              本扩展采用 <strong>100% 零网络/零局域网</strong> 的 Native Messaging 管道直连本地 VS Code / JetBrains。请确保已在
+              <code>native-host</code> 目录执行注册脚本（无需管理员权限）：
             </p>
             <div class="code-box" id="install-cmd-box"></div>
             <div class="row gap-sm">
               <button id="btn-copy-install" class="btn secondary" type="button">复制安装命令</button>
-              <button id="btn-retry-host" class="btn primary" type="button">重新检测连接</button>
+              <button id="btn-copy-diag" class="btn secondary" type="button">复制诊断信息</button>
+              <button id="btn-retry-host" class="btn primary flex-1" type="button">重新检测</button>
             </div>
           </div>
 

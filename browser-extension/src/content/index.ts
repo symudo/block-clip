@@ -231,11 +231,14 @@ export function initContentScript(): void {
   )
 
   // Handle commands from Background / Side Panel
+  const useFirefoxPromise = typeof (globalThis as any).browser !== 'undefined'
   extApi?.runtime?.onMessage?.addListener?.((msg: ContentRequest, _sender: any, sendResponse: (resp: any) => void) => {
     if (!msg || typeof msg.type !== 'string' || !msg.type.startsWith('cs:')) return false
 
     if (msg.type === 'cs:ping') {
-      sendResponse({ ok: true, siteId: adapter.id, displayName: adapter.displayName })
+      const pong = { ok: true, siteId: adapter.id, displayName: adapter.displayName }
+      if (useFirefoxPromise) return Promise.resolve(pong)
+      sendResponse(pong)
       return false
     }
 
@@ -247,18 +250,19 @@ export function initContentScript(): void {
         msg.sourceLabel === 'IDE'
           ? `IDE 直连注入${msg.fileCount ? ` (${msg.fileCount} 文件)` : ''}${msg.fallbackDisk ? ' [磁盘兜底]' : ''}`
           : '已注入文件'
-      void deliverFileWithFeedback(file, label).then(sendResponse)
+      const promise = deliverFileWithFeedback(file, label)
+      if (useFirefoxPromise) return promise
+      void promise.then(sendResponse)
       return true
     }
 
     if (msg.type === 'cs:triggerClipboardAsFile') {
-      void (async () => {
+      const promise = (async () => {
         try {
           const text = await navigator.clipboard.readText()
           if (!text || !text.trim()) {
             overlay.showToast('剪贴板为空，未检测到文本', 'info', 2200)
-            sendResponse({ ok: false, error: 'Empty clipboard' })
-            return
+            return { ok: false, error: 'Empty clipboard' }
           }
           const probe = estimateBlockClipForChat(text)
           if (probe.match) {
@@ -266,13 +270,15 @@ export function initContentScript(): void {
           } else {
             await deliverPlainTextAsFile(text, msg.customName || '')
           }
-          sendResponse({ ok: true, siteId: adapter.id })
+          return { ok: true, siteId: adapter.id }
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err)
           overlay.showToast('剪贴板读取受阻，请在页面直接按 Ctrl+V 或打开 BlockClip 侧边栏粘贴', 'error', 3500)
-          sendResponse({ ok: false, error: errMsg })
+          return { ok: false, error: errMsg }
         }
       })()
+      if (useFirefoxPromise) return promise
+      void promise.then(sendResponse)
       return true
     }
 

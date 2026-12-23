@@ -57,9 +57,10 @@ describe('Windows Native Host Registration & Chrome/Firefox Manifest Validation'
         platform: 'win32'
       })
 
-      assert.ok(files.launcherPath.endsWith('blockclip-host.cmd'))
+      assert.ok(files.launcherPath.endsWith('blockclip-host.bat'))
       const cmdBody = fs.readFileSync(files.launcherPath, 'utf8')
       assert.match(cmdBody, /node\.exe/)
+      assert.match(cmdBody, /%~dp0blockclip-host\.cjs/)
 
       const chromeJson = JSON.parse(fs.readFileSync(files.chromeManifestPath, 'utf8'))
       assert.equal(chromeJson.name, 'com.symudo.blockclip')

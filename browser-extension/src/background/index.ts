@@ -32,8 +32,12 @@ class NativeBridgePool {
     if (this.port) return this.port
     const port = extApi.runtime.connectNative(NATIVE_HOST_NAME)
     port.onMessage.addListener((raw: NativeResponseMessage) => this.handleMessage(raw))
-    port.onDisconnect.addListener(() => {
-      const errMsg = extApi.runtime?.lastError?.message || 'Native Messaging host disconnected'
+    port.onDisconnect.addListener((disconnectedPort?: any) => {
+      const p = disconnectedPort || port
+      const errMsg =
+        p?.error?.message ||
+        extApi.runtime?.lastError?.message ||
+        'Native Messaging host disconnected (no error message from browser)'
       this.port = null
       for (const [id, entry] of this.pending.entries()) {
         clearTimeout(entry.timer)
@@ -423,6 +427,10 @@ extApi.commands?.onCommand?.addListener(async (command: string) => {
 
 extApi.runtime?.onMessage?.addListener((msg: BgRequest, _sender: any, sendResponse: (res: any) => void) => {
   if (!msg || typeof msg.type !== 'string' || !msg.type.startsWith('bg:')) return false
-  void handleBgRequest(msg).then(sendResponse)
+  const promise = handleBgRequest(msg)
+  if (isFirefoxRuntime()) {
+    return promise
+  }
+  void promise.then(sendResponse)
   return true
 })

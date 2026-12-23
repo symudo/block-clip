@@ -27,8 +27,8 @@ export function generateHostRegistrationFiles(options: ManifestGenerationOptions
 
   let launcherPath: string
   if (platform === 'win32') {
-    launcherPath = path.join(outDir, 'blockclip-host.cmd')
-    const cmdContent = `@echo off\r\n"${nodeExe}" "${absHostScript}" %*\r\n`
+    launcherPath = path.join(outDir, 'blockclip-host.bat')
+    const cmdContent = `@echo off\r\n"${nodeExe}" "%~dp0blockclip-host.cjs" %*\r\n`
     fs.writeFileSync(launcherPath, cmdContent, 'utf8')
   } else {
     launcherPath = path.join(outDir, 'blockclip-host.sh')
