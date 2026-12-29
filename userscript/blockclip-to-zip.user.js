@@ -3843,11 +3843,12 @@
       }
       if (!sweepTimer) {
         sweepTimer = setInterval(() => {
-          if (document.visibilityState !== 'visible') return
+          if (document.hidden || document.visibilityState !== 'visible') return
           if (location.href !== lastHref) {
             onRouteOrWake(OBSERVER_WINDOW_MS, true)
             return
           }
+          if (isDockHealthy() && performance.now() >= forceWatchUntil) return
           const state = runMountCheck()
           if (state !== 'docked') startWatchWindow(OBSERVER_WINDOW_MS, false)
         }, SWEEP_MS)
