@@ -141,4 +141,54 @@ describe('targetCollector', () => {
     assert.deepStrictEqual(res.files, [])
     assert.strictEqual(secondDirCalled, false)
   })
+
+  it('scans multiple folders concurrently while preserving deterministic selection order and live unique counts', async () => {
+    const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+    const discoveredCounts: number[] = []
+    let activeDirs = 0
+    let peakActiveDirs = 0
+
+    const res = await collectMixedTargets(
+      [
+        { item: '/repo/slow-dir', kind: 'directory' },
+        { item: '/repo/middle.ts', kind: 'file' },
+        { item: '/repo/fast-dir', kind: 'directory' }
+      ],
+      {
+        getPath: (p) => p,
+        collectDirectory: async (dir, onDiscoverFile) => {
+          activeDirs++
+          peakActiveDirs = Math.max(peakActiveDirs, activeDirs)
+          try {
+            if (dir === '/repo/slow-dir') {
+              await delay(30)
+              onDiscoverFile?.('/repo/slow-dir/a.ts')
+              onDiscoverFile?.('/repo/shared.ts')
+              return ['/repo/slow-dir/a.ts', '/repo/shared.ts']
+            }
+            await delay(5)
+            onDiscoverFile?.('/repo/fast-dir/b.ts')
+            onDiscoverFile?.('/repo/shared.ts')
+            return ['/repo/fast-dir/b.ts', '/repo/shared.ts']
+          } finally {
+            activeDirs--
+          }
+        },
+        onFileFound: (count) => discoveredCounts.push(count),
+        isCaseInsensitive: false,
+        concurrency: 4
+      }
+    )
+
+    assert.strictEqual(res.cancelled, false)
+    assert.strictEqual(peakActiveDirs, 2)
+    // 即使 fast-dir 先完成，最终顺序仍严格保持选择顺序（slow-dir -> middle.ts -> fast-dir），重复文件按首次出现位置保留
+    assert.deepStrictEqual(res.files, [
+      '/repo/slow-dir/a.ts',
+      '/repo/shared.ts',
+      '/repo/middle.ts',
+      '/repo/fast-dir/b.ts'
+    ])
+    assert.deepStrictEqual(discoveredCounts, [1, 2, 3, 4])
+  })
 })

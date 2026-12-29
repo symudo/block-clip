@@ -4,6 +4,13 @@ import ignore from 'ignore'
 import * as vscode from 'vscode'
 import { ClipStackManager } from './clipStack'
 import {
+  type ConcurrencyLimiter,
+  createConcurrencyLimiter,
+  DEFAULT_SCAN_CONCURRENCY,
+  loadAncestorIgnoreScopes,
+  scanDirectoryTree
+} from './directoryScanner'
+import {
   BLOCK_SEPARATOR,
   DEFAULT_MAX_CONTENT_SIZE_MB,
   formatFileBlock,
@@ -12,7 +19,6 @@ import {
   getLanguage,
   isBinaryBuffer,
   isBinaryFile,
-  isSensitiveFile,
   normalizePathKey,
   resolveMaxContentLength,
   sanitizeForClipboard
@@ -135,72 +141,32 @@ async function getAllFileUris(
   visitedRealDirs: Set<string>,
   onFileFound?: (totalFound: number, fileUri: vscode.Uri) => void,
   token?: vscode.CancellationToken,
-  counter: { count: number } = { count: 0 }
+  counter: { count: number } = { count: 0 },
+  limiter: ConcurrencyLimiter = createConcurrencyLimiter(DEFAULT_SCAN_CONCURRENCY)
 ): Promise<vscode.Uri[]> {
-  if (token?.isCancellationRequested) {
-    return []
-  }
-
-  try {
-    const realDir = normalizePathKey(await fs.realpath(directoryUri.fsPath))
-    if (visitedRealDirs.has(realDir)) {
-      return []
+  return scanDirectoryTree({
+    rootDir: directoryUri,
+    initialScopes: scopes,
+    visitedRealDirs,
+    limiter,
+    isCancelled: () => Boolean(token?.isCancellationRequested),
+    onFileFound,
+    counter,
+    fs: {
+      getFsPath: (uri) => uri.fsPath,
+      joinPath: (dir, name) => vscode.Uri.joinPath(dir, name),
+      readDirectory: async (dir) => {
+        const entries = await vscode.workspace.fs.readDirectory(dir)
+        return entries.map(([name, type]) => ({
+          name,
+          isDirectory: (type & vscode.FileType.Directory) !== 0,
+          isFile: (type & vscode.FileType.File) !== 0
+        }))
+      },
+      loadIgnoreScope: (dir) => readGitIgnoreScope(dir, false),
+      realpath: (fsPath) => fs.realpath(fsPath)
     }
-    visitedRealDirs.add(realDir)
-  } catch {
-    const fallbackKey = normalizePathKey(directoryUri.fsPath)
-    if (visitedRealDirs.has(fallbackKey)) {
-      return []
-    }
-    visitedRealDirs.add(fallbackKey)
-  }
-
-  let activeScopes = scopes
-  const dirKey = normalizePathKey(directoryUri.fsPath)
-  if (!scopes.some((s) => normalizePathKey(s.baseDir) === dirKey)) {
-    const localScope = await readGitIgnoreScope(directoryUri, false)
-    if (localScope) {
-      activeScopes = [...scopes, localScope]
-    }
-  }
-
-  const allFiles: vscode.Uri[] = []
-  let entries: [string, vscode.FileType][]
-  try {
-    entries = await vscode.workspace.fs.readDirectory(directoryUri)
-  } catch {
-    return []
-  }
-
-  for (const [name, type] of entries) {
-    if (token?.isCancellationRequested) {
-      return []
-    }
-
-    const entryUri = vscode.Uri.joinPath(directoryUri, name)
-    const isDir = (type & vscode.FileType.Directory) !== 0
-    const isFile = (type & vscode.FileType.File) !== 0
-
-    if (isIgnoredByScopes(entryUri.fsPath, isDir, activeScopes)) {
-      continue
-    }
-
-    if (isDir) {
-      const subFiles = await getAllFileUris(entryUri, activeScopes, visitedRealDirs, onFileFound, token, counter)
-      for (const file of subFiles) {
-        allFiles.push(file)
-      }
-    } else if (isFile) {
-      if (isSensitiveFile(entryUri.fsPath)) {
-        continue
-      }
-      allFiles.push(entryUri)
-      counter.count++
-      onFileFound?.(counter.count, entryUri)
-    }
-  }
-
-  return allFiles
+  })
 }
 
 async function collectFolderFileUris(
@@ -208,7 +174,8 @@ async function collectFolderFileUris(
   workspaceFolder: vscode.WorkspaceFolder | undefined,
   onFileFound?: (totalFound: number, fileUri: vscode.Uri) => void,
   token?: vscode.CancellationToken,
-  counter: { count: number } = { count: 0 }
+  counter: { count: number } = { count: 0 },
+  limiter: ConcurrencyLimiter = createConcurrencyLimiter(DEFAULT_SCAN_CONCURRENCY)
 ): Promise<vscode.Uri[]> {
   if (token?.isCancellationRequested) {
     return []
@@ -217,7 +184,12 @@ async function collectFolderFileUris(
   const scopes: ScopedIgnore[] = []
 
   if (workspaceFolder) {
-    const rootScope = await readGitIgnoreScope(workspaceFolder.uri, true)
+    const rootScope = await limiter.run(() =>
+      token?.isCancellationRequested ? Promise.resolve(null) : readGitIgnoreScope(workspaceFolder.uri, true)
+    )
+    if (token?.isCancellationRequested) {
+      return []
+    }
     if (rootScope) {
       scopes.push(rootScope)
     }
@@ -225,41 +197,59 @@ async function collectFolderFileUris(
     const relToRoot = getRelativeSubpath(workspaceFolder.uri.fsPath, folderUri.fsPath)
     if (relToRoot) {
       const parts = relToRoot.split('/').filter(Boolean)
+      const ancestorUris: vscode.Uri[] = []
       let currentUri = workspaceFolder.uri
-      // 先加载严格父级目录的 .gitignore，不含目标目录自身
+      // 并发加载严格父级目录的 .gitignore，不含目标目录自身（目标目录交由 getAllFileUris 按目录项按需加载）
       for (let i = 0; i < parts.length - 1; i++) {
-        if (token?.isCancellationRequested) {
-          return []
-        }
         currentUri = vscode.Uri.joinPath(currentUri, parts[i])
-        const midScope = await readGitIgnoreScope(currentUri, false)
-        if (midScope) {
-          scopes.push(midScope)
-        }
+        ancestorUris.push(currentUri)
       }
+
+      const ancestorScopes = await loadAncestorIgnoreScopes(
+        ancestorUris,
+        (ancestorUri) => readGitIgnoreScope(ancestorUri, false),
+        {
+          limiter,
+          isCancelled: () => Boolean(token?.isCancellationRequested)
+        }
+      )
+      if (!ancestorScopes || token?.isCancellationRequested) {
+        return []
+      }
+      scopes.push(...ancestorScopes)
 
       // 若用户显式选中了被父级规则或默认规则忽略的目录（如 .vscode、dist），以该目录自身为根应用忽略规则
       if (isIgnoredByScopes(folderUri.fsPath, true, scopes)) {
-        const selfScope = await readGitIgnoreScope(folderUri, true)
-        return getAllFileUris(folderUri, selfScope ? [selfScope] : [], new Set<string>(), onFileFound, token, counter)
-      }
-
-      if (token?.isCancellationRequested) {
-        return []
-      }
-      const targetScope = await readGitIgnoreScope(folderUri, false)
-      if (targetScope) {
-        scopes.push(targetScope)
+        const selfScope = await limiter.run(() =>
+          token?.isCancellationRequested ? Promise.resolve(null) : readGitIgnoreScope(folderUri, true)
+        )
+        if (token?.isCancellationRequested) {
+          return []
+        }
+        return getAllFileUris(
+          folderUri,
+          selfScope ? [selfScope] : [],
+          new Set<string>(),
+          onFileFound,
+          token,
+          counter,
+          limiter
+        )
       }
     }
   } else {
-    const localScope = await readGitIgnoreScope(folderUri, true)
+    const localScope = await limiter.run(() =>
+      token?.isCancellationRequested ? Promise.resolve(null) : readGitIgnoreScope(folderUri, true)
+    )
+    if (token?.isCancellationRequested) {
+      return []
+    }
     if (localScope) {
       scopes.push(localScope)
     }
   }
 
-  return getAllFileUris(folderUri, scopes, new Set<string>(), onFileFound, token, counter)
+  return getAllFileUris(folderUri, scopes, new Set<string>(), onFileFound, token, counter, limiter)
 }
 
 function findOpenDocument(fileUri: vscode.Uri): vscode.TextDocument | undefined {
@@ -491,6 +481,7 @@ async function collectTargetFileUris(
   token?: vscode.CancellationToken
 ): Promise<{ files: vscode.Uri[]; cancelled: boolean }> {
   const onScanFile = progress ? createScanProgressCallback(progress) : undefined
+  const sharedLimiter = createConcurrencyLimiter(DEFAULT_SCAN_CONCURRENCY)
   return collectMixedTargets(resolvedTargets, {
     getPath: (uri) => (uri.scheme === 'file' ? uri.fsPath : uri.toString()),
     collectDirectory: (dirUri, onDiscoverFile) =>
@@ -498,10 +489,13 @@ async function collectTargetFileUris(
         dirUri,
         vscode.workspace.getWorkspaceFolder(dirUri),
         onDiscoverFile ? (_count, fileUri) => onDiscoverFile(fileUri) : undefined,
-        token
+        token,
+        undefined,
+        sharedLimiter
       ),
     isCancelled: () => Boolean(token?.isCancellationRequested),
-    onFileFound: onScanFile
+    onFileFound: onScanFile,
+    concurrency: DEFAULT_SCAN_CONCURRENCY
   })
 }
 
