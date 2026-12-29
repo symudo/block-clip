@@ -1,11 +1,5 @@
-import {
-  BLOCK_SEPARATOR,
-  formatFileBlock,
-  isBinaryFile,
-  MAX_CONTENT_LENGTH,
-  normalizePathKey,
-  sanitizeForClipboard
-} from './formatter'
+import { processItemsWithBoundedConcurrency } from './fileReader'
+import { formatFileBlock, isBinaryFile, MAX_CONTENT_LENGTH, normalizePathKey } from './formatter'
 
 export interface StackEntry {
   id: string
@@ -37,6 +31,7 @@ export interface FormatAllResult {
 export interface FormatAllOptions<T> {
   isCancelled?: () => boolean
   onProgress?: (processed: number, total: number, item: T) => void
+  concurrency?: number
 }
 
 export class ClipStackStore<T extends StackEntry = StackEntry> {
@@ -136,84 +131,40 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
   ): Promise<FormatAllResult> {
     // 拷贝快照，防止异步读盘期间暂存栈被修改/清空导致遍历越界
     const itemsSnapshot = [...this.items]
-    const formattedBlocks: string[] = []
-    let currentLength = 0
-    let stoppedEarly = false
-    let skippedMissingCount = 0
-    let firstProcessedPath: string | undefined
-    const total = itemsSnapshot.length
 
-    for (let i = 0; i < total; i++) {
-      if (options?.isCancelled?.()) {
-        return {
-          content: '',
-          processedCount: 0,
-          stoppedEarly: false,
-          skippedMissingCount,
-          cancelled: true
+    return processItemsWithBoundedConcurrency(itemsSnapshot, {
+      maxLength,
+      concurrency: options?.concurrency,
+      isCancelled: options?.isCancelled,
+      onProgress: options?.onProgress,
+      getFirstProcessedPath: (item) => item.fsPath,
+      canResolveSync: (item) => item.isSnippet || isBinaryFile(item.fsPath),
+      resolveSync: (item) => {
+        if (!item.isSnippet && isBinaryFile(item.fsPath)) {
+          return { status: 'block', block: `File: ${item.relativePath}\n` }
         }
-      }
-
-      const item = itemsSnapshot[i]
-      options?.onProgress?.(i + 1, total, item)
-
-      const separatorLength = formattedBlocks.length > 0 ? BLOCK_SEPARATOR.length : 0
-      const remaining = maxLength - currentLength - separatorLength
-      if (remaining <= 0) {
-        stoppedEarly = true
-        break
-      }
-
-      let block: string
-      if (!item.isSnippet && isBinaryFile(item.fsPath)) {
-        block = `File: ${item.relativePath}\n`
-      } else if (item.isSnippet) {
-        block = formatFileBlock(item.relativePath, item.language, item.snippetContent ?? '', item.lineRange)
-      } else {
-        const readResult = await readFileContent(item, remaining)
-        if (options?.isCancelled?.()) {
+        if (item.isSnippet) {
           return {
-            content: '',
-            processedCount: 0,
-            stoppedEarly: false,
-            skippedMissingCount,
-            cancelled: true
+            status: 'block',
+            block: formatFileBlock(item.relativePath, item.language, item.snippetContent ?? '', item.lineRange)
           }
         }
+        return undefined
+      },
+      readAsync: async (item, remainingBudget) => {
+        const readResult = await readFileContent(item, remainingBudget)
         if (readResult.status === 'missing') {
-          skippedMissingCount++
-          continue
+          return { status: 'missing' }
         }
         if (readResult.status === 'too_large') {
-          stoppedEarly = true
-          break
+          return { status: 'too_large' }
         }
-        block =
+        const block =
           readResult.status === 'binary'
             ? `File: ${item.relativePath}\n`
             : formatFileBlock(item.relativePath, item.language, readResult.content, item.lineRange)
+        return { status: 'block', block }
       }
-
-      if (block.length > remaining) {
-        stoppedEarly = true
-        break
-      }
-
-      if (!firstProcessedPath) {
-        firstProcessedPath = item.fsPath
-      }
-      formattedBlocks.push(block)
-      currentLength += separatorLength + block.length
-    }
-
-    const finalContent = sanitizeForClipboard(formattedBlocks.join(BLOCK_SEPARATOR))
-    return {
-      content: finalContent,
-      processedCount: formattedBlocks.length,
-      stoppedEarly,
-      skippedMissingCount,
-      firstProcessedPath,
-      cancelled: false
-    }
+    })
   }
 }

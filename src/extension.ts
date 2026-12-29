@@ -3,14 +3,13 @@ import * as path from 'node:path'
 import ignore from 'ignore'
 import * as vscode from 'vscode'
 import { ClipStackManager } from './clipStack'
+import { processItemsWithBoundedConcurrency } from './fileReader'
 import {
-  BLOCK_SEPARATOR,
   DEFAULT_MAX_CONTENT_SIZE_MB,
   formatFileBlock,
   formatLineRange,
   formatStats,
   getLanguage,
-  isBinaryBuffer,
   isBinaryFile,
   isSensitiveFile,
   normalizePathKey,
@@ -19,6 +18,7 @@ import {
 } from './formatter'
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
+import { findOpenDocument, readVscodeFileWithBudget } from './vscodeFileReader'
 
 interface ProcessUrisResult {
   content: string
@@ -262,86 +262,6 @@ async function collectFolderFileUris(
   return getAllFileUris(folderUri, scopes, new Set<string>(), onFileFound, token, counter)
 }
 
-function findOpenDocument(fileUri: vscode.Uri): vscode.TextDocument | undefined {
-  const targetUriStr = fileUri.toString()
-  const targetKey = normalizePathKey(fileUri.fsPath)
-  return vscode.workspace.textDocuments.find(
-    (d) =>
-      d.uri.toString() === targetUriStr ||
-      (d.uri.scheme === fileUri.scheme && normalizePathKey(d.uri.fsPath) === targetKey)
-  )
-}
-
-async function isFileHeaderBinary(fileUri: vscode.Uri, sampleSize = 8192): Promise<boolean> {
-  if (fileUri.scheme !== 'file') {
-    return false
-  }
-  let handle: fs.FileHandle | undefined
-  try {
-    handle = await fs.open(fileUri.fsPath, 'r')
-    const buffer = Buffer.alloc(sampleSize)
-    const { bytesRead } = await handle.read(buffer, 0, sampleSize, 0)
-    return isBinaryBuffer(buffer.subarray(0, bytesRead), sampleSize)
-  } catch {
-    return false
-  } finally {
-    await handle?.close().catch(() => {})
-  }
-}
-
-async function getFormattedFileString(
-  fileUri: vscode.Uri,
-  remainingBudget: number
-): Promise<{ status: 'ok'; block: string } | { status: 'missing' } | { status: 'too_large' }> {
-  const relativePath = getRelativePath(fileUri)
-
-  if (fileUri.scheme !== 'untitled' && isBinaryFile(fileUri.fsPath)) {
-    const block = `File: ${relativePath}\n`
-    return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block }
-  }
-
-  let fileContent: string
-  let language: string
-
-  const openDoc = findOpenDocument(fileUri)
-  if (openDoc) {
-    fileContent = openDoc.getText()
-    if (fileContent.length > remainingBudget) {
-      return { status: 'too_large' }
-    }
-    language = getLanguage(fileUri.fsPath, openDoc.languageId)
-  } else if (fileUri.scheme === 'untitled') {
-    return { status: 'missing' }
-  } else {
-    try {
-      const stat = await vscode.workspace.fs.stat(fileUri)
-      // 大文件在检查大小上限与全量读盘前，先仅读前 8KB 探测二进制，避免超大未知二进制文件误中断后续复制
-      if (stat.size > 8192 && (await isFileHeaderBinary(fileUri))) {
-        const block = `File: ${relativePath}\n`
-        return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block }
-      }
-      if (stat.size > remainingBudget) {
-        return { status: 'too_large' }
-      }
-      const fileContentBytes = await vscode.workspace.fs.readFile(fileUri)
-      if (isBinaryBuffer(fileContentBytes)) {
-        const block = `File: ${relativePath}\n`
-        return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block }
-      }
-      fileContent = Buffer.from(fileContentBytes).toString('utf8')
-    } catch {
-      return { status: 'missing' }
-    }
-    language = getLanguage(fileUri.fsPath)
-  }
-
-  const block = formatFileBlock(relativePath, language, fileContent)
-  if (block.length > remainingBudget) {
-    return { status: 'too_large' }
-  }
-  return { status: 'ok', block }
-}
-
 function createScanProgressCallback(progress: ProgressReporter): (totalFound: number) => void {
   let lastReportTime = 0
   return (totalFound: number) => {
@@ -380,73 +300,57 @@ async function processUris(
   progress?: ProgressReporter,
   token?: vscode.CancellationToken
 ): Promise<ProcessUrisResult> {
-  const allFormattedContents: string[] = []
-  let currentLength = 0
-  let stoppedEarly = false
-  let skippedMissingCount = 0
-  let firstProcessedPath: string | undefined
-  const total = uris.length
   const reportItem = progress ? createItemProgressCallback(progress) : undefined
 
-  for (let i = 0; i < total; i++) {
-    if (token?.isCancellationRequested) {
-      return {
-        content: '',
-        processedCount: 0,
-        stoppedEarly: false,
-        skippedMissingCount,
-        cancelled: true
+  return processItemsWithBoundedConcurrency(uris, {
+    maxLength,
+    isCancelled: () => Boolean(token?.isCancellationRequested),
+    onProgress: reportItem
+      ? (processed, total, uri) => {
+          const displayName = uri.scheme === 'untitled' ? getRelativePath(uri) : path.basename(uri.fsPath)
+          reportItem(processed, total, displayName)
+        }
+      : undefined,
+    getFirstProcessedPath: (uri) => (uri.scheme === 'untitled' ? getRelativePath(uri) : uri.fsPath),
+    canResolveSync: (uri) =>
+      (uri.scheme !== 'untitled' && isBinaryFile(uri.fsPath)) ||
+      uri.scheme === 'untitled' ||
+      findOpenDocument(uri) !== undefined,
+    resolveSync: (uri, remainingBudget) => {
+      const relativePath = getRelativePath(uri)
+      if (uri.scheme !== 'untitled' && isBinaryFile(uri.fsPath)) {
+        return { status: 'block', block: `File: ${relativePath}\n` }
       }
-    }
-
-    const uri = uris[i]
-    const displayName = uri.scheme === 'untitled' ? getRelativePath(uri) : path.basename(uri.fsPath)
-    reportItem?.(i + 1, total, displayName)
-
-    const separatorLength = allFormattedContents.length > 0 ? BLOCK_SEPARATOR.length : 0
-    const remaining = maxLength - currentLength - separatorLength
-    if (remaining <= 0) {
-      stoppedEarly = true
-      break
-    }
-
-    const result = await getFormattedFileString(uri, remaining)
-
-    if (token?.isCancellationRequested) {
-      return {
-        content: '',
-        processedCount: 0,
-        stoppedEarly: false,
-        skippedMissingCount,
-        cancelled: true
+      const openDoc = findOpenDocument(uri)
+      if (openDoc) {
+        const fileContent = openDoc.getText()
+        if (fileContent.length > remainingBudget) {
+          return { status: 'too_large' }
+        }
+        const language = getLanguage(uri.fsPath, openDoc.languageId)
+        return { status: 'block', block: formatFileBlock(relativePath, language, fileContent) }
       }
+      if (uri.scheme === 'untitled') {
+        return { status: 'missing' }
+      }
+      return undefined
+    },
+    readAsync: async (uri, remainingBudget) => {
+      const relativePath = getRelativePath(uri)
+      const readResult = await readVscodeFileWithBudget(uri, remainingBudget)
+      if (readResult.status === 'missing') {
+        return { status: 'missing' }
+      }
+      if (readResult.status === 'too_large') {
+        return { status: 'too_large' }
+      }
+      if (readResult.status === 'binary') {
+        return { status: 'block', block: `File: ${relativePath}\n` }
+      }
+      const language = getLanguage(uri.fsPath, readResult.languageId)
+      return { status: 'block', block: formatFileBlock(relativePath, language, readResult.content) }
     }
-
-    if (result.status === 'missing') {
-      skippedMissingCount++
-      continue
-    }
-    if (result.status === 'too_large') {
-      stoppedEarly = true
-      break
-    }
-
-    if (!firstProcessedPath) {
-      firstProcessedPath = uri.scheme === 'untitled' ? getRelativePath(uri) : uri.fsPath
-    }
-    allFormattedContents.push(result.block)
-    currentLength += separatorLength + result.block.length
-  }
-
-  const finalContent = sanitizeForClipboard(allFormattedContents.join(BLOCK_SEPARATOR))
-  return {
-    content: finalContent,
-    processedCount: allFormattedContents.length,
-    stoppedEarly,
-    skippedMissingCount,
-    firstProcessedPath,
-    cancelled: false
-  }
+  })
 }
 
 function resolveTargetUris(clickedUri?: vscode.Uri, allSelectedUris?: vscode.Uri[]): vscode.Uri[] {
