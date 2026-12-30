@@ -134,7 +134,7 @@
       : '剪贴板访问被拒绝，请点击地址栏左侧图标允许本站访问剪贴板。',
     empty: '剪贴板为空，未检测到文本。',
     attached: '已转为文件附件',
-    failed: '未检测到附件挂载，请在右侧【TXT 助手】面板切换投递模式后重试。',
+    failed: '未检测到附件挂载，请在右侧【TXT 助手】高级设置中切换上传方式后重试。',
     busy: '正在处理上一个附件，请稍候…',
     ffTip:
       '💡 提示：Firefox 下按 Ctrl+Shift+V 可免点第二次直接秒传；或在 about:config 将 dom.events.testing.asyncClipboard 设为 true 永久解锁鼠标一键秒传。'
@@ -1683,10 +1683,10 @@
     )
 
     const modeMeta = [
-      { id: 'paste', label: '⚡ 粘贴', tip: '向 ProseMirror 编辑器派发带 File 的 paste 事件，零遮罩闪烁' },
-      { id: 'drop', label: '🖱️ 拖拽', tip: '向 composer 派发 dragenter/dragover/drop 事件' },
-      { id: 'input', label: '📎 文件框', tip: '直接给 ChatGPT 隐藏的 input[type=file] 赋值并触发 change（最稳）' },
-      { id: 'auto', label: '🔄 自动', tip: '自动检测挂载状态并依次尝试 文件框 → 粘贴 → 拖拽' }
+      { id: 'auto', label: '🔄 自动', tip: '自动按文件上传、快速粘贴、拖放依次尝试并记住可用方式（推荐）' },
+      { id: 'paste', label: '⚡ 快速粘贴', tip: '以剪贴板粘贴方式直接添加附件，界面无闪烁' },
+      { id: 'input', label: '📂 文件上传', tip: '通过页面的附件上传通道直接添加文件（推荐）' },
+      { id: 'drop', label: '🧲 拖放', tip: '模拟将文件拖放到对话框中上传' }
     ]
 
     const segContainer = h('div', {
@@ -1720,10 +1720,56 @@
     const modeRow = h(
       'div',
       {
-        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' }
+        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }
       },
-      [h('span', { text: '文件投递模式' }), segContainer]
+      [h('span', { text: '上传方式' }), segContainer]
     )
+
+    let isAdvancedOpen = false
+    const advancedArrow = h('span', { text: '▸', style: { fontSize: '11px' } })
+    const advancedToggleBtn = h(
+      'button',
+      {
+        type: 'button',
+        title: '展开或收起高级上传设置',
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          width: '100%',
+          background: 'transparent',
+          border: 'none',
+          padding: '4px 0 0',
+          cursor: 'pointer',
+          fontSize: '11.5px',
+          color: 'inherit',
+          opacity: '0.85'
+        }
+      },
+      [h('span', { text: '高级设置' }), advancedArrow]
+    )
+    advancedToggleBtn.setAttribute('aria-expanded', 'false')
+
+    const advancedBox = h(
+      'div',
+      {
+        style: {
+          display: 'none',
+          flexDirection: 'column',
+          gap: '8px',
+          paddingTop: '6px'
+        }
+      },
+      [modeRow]
+    )
+
+    advancedToggleBtn.addEventListener('click', () => {
+      isAdvancedOpen = !isAdvancedOpen
+      advancedBox.style.display = isAdvancedOpen ? 'flex' : 'none'
+      advancedArrow.textContent = isAdvancedOpen ? '▾' : '▸'
+      advancedToggleBtn.setAttribute('aria-expanded', String(isAdvancedOpen))
+      requestAnimationFrame(() => positionPanelNearDock())
+    })
 
     const autoCheckbox = h('input', { type: 'checkbox', checked: config.autoIntercept })
     const autoLabel = h(
@@ -1781,7 +1827,7 @@
           fontSize: '12px'
         }
       },
-      [modeRow, autoRow]
+      [autoRow, advancedToggleBtn, advancedBox]
     )
 
     const clipBtn = h('button', {
@@ -1903,6 +1949,8 @@
       textArea.style.colorScheme = dark ? 'dark' : 'light'
 
       settingBox.style.backgroundColor = bgSubtle
+      advancedToggleBtn.style.color = textMuted
+      advancedToggleBtn.style.borderTop = `1px solid ${borderCol}`
       segContainer.style.backgroundColor = segBg
 
       clipBtn.style.backgroundColor = bgSubtle
@@ -1922,7 +1970,7 @@
         config.uploadMode === 'drop'
           ? '转为文件拖入框内'
           : config.uploadMode === 'input'
-            ? '写入文件框上传'
+            ? '转为文件上传附件'
             : '转为文件放入输入框'
       applyTheme()
     }
@@ -2202,7 +2250,7 @@
           autoCloseTimer = setTimeout(closePanel, 550)
         },
         onFail: () => {
-          setStatus('未检测到附件挂载，内容已保留，请重试或切换投递模式', true)
+          setStatus('未检测到附件挂载，内容已保留，请重试或在高级设置中切换上传方式', true)
         }
       })
     }
@@ -2219,7 +2267,7 @@
           autoCloseTimer = setTimeout(closePanel, 550)
         },
         () => {
-          setStatus('未检测到附件挂载，请切换投递模式后重试', true)
+          setStatus('未检测到附件挂载，请在高级设置中切换上传方式后重试', true)
         }
       )
     })

@@ -62,7 +62,7 @@
   const VALID_EDGES = new Set(['left', 'right', 'top', 'bottom'])
 
   const DEFAULT_PREFS = {
-    uploadMode: 'paste',
+    uploadMode: 'auto',
     exportMode: 'zip',
     autoPackOnPaste: true,
     skipBinaryPlaceholders: true,
@@ -1890,7 +1890,7 @@
     .bc-quick-btn { border: 1px solid rgba(16, 185, 129, 0.42); background: rgba(16, 185, 129, 0.14); color: #10b981; border-radius: 7px; padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer; transition: all 0.15s; }
     .bc-quick-btn:hover:not(:disabled) { background: rgba(16, 185, 129, 0.24); }
     .bc-quick-btn:disabled { opacity: 0.55; cursor: not-allowed; }
-    .bc-delivery-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 9px; border-radius: 8px; background: var(--bc-surface); border: 1px solid var(--bc-border); font-size: 11.5px; }
+    .bc-delivery-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 6px; margin-top: 2px; border-top: 1px solid var(--bc-border); font-size: 11.5px; flex-wrap: wrap; }
     .bc-input-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--bc-text-dim); margin-bottom: 4px; }
     .bc-paste-btn { color: #3b82f6; background: transparent; border: none; cursor: pointer; font-size: 11px; font-weight: 500; padding: 2px 4px; border-radius: 4px; }
     .bc-paste-btn:hover:not(:disabled) { text-decoration: underline; }
@@ -2454,7 +2454,7 @@
       const prepared = await prepareBinaryPayload(artifact.file)
 
       const runPaste = async (timeoutMs) => {
-        showProgress('正在粘贴注入附件...', 90, `${artifact.name} (${formatBytes(artifact.blob.size)}) · 粘贴模式`)
+        showProgress('正在粘贴附件...', 90, `${artifact.name} (${formatBytes(artifact.blob.size)}) · 快速粘贴`)
         const watcher = createAttachmentWatcher(scope, artifact.name, artifact.timeStem, timeoutMs, hostEl, editor)
         if (!dispatchPasteEvent(editor, prepared)) {
           watcher.cancel()
@@ -2466,7 +2466,7 @@
       const runFileInput = async (timeoutMs) => {
         const inputs = findValidFileInputs(artifact.file, scope)
         if (inputs.length === 0) return false
-        showProgress('正在通过文件域上传...', 92, `${artifact.name} (${formatBytes(artifact.blob.size)}) · 原生 Input`)
+        showProgress('正在上传附件...', 92, `${artifact.name} (${formatBytes(artifact.blob.size)}) · 文件上传`)
         for (const inp of inputs) {
           const watcher = createAttachmentWatcher(scope, artifact.name, artifact.timeStem, timeoutMs, hostEl, editor)
           if (!dispatchNativeFileInput(inp, prepared)) {
@@ -2484,13 +2484,13 @@
           const ok = await runPaste(SINGLE_MODE_VERIFY_MS)
           return ok
             ? { ok: true, method: 'paste' }
-            : { ok: false, reason: '未检测到附件挂载，请在右侧【ZIP 助手】面板切换投递模式或下载后上传。' }
+            : { ok: false, reason: '未检测到附件挂载，请在右侧【ZIP 助手】设置中切换上传方式或下载后上传。' }
         }
         if (prefs.uploadMode === 'input') {
           const ok = await runFileInput(SINGLE_MODE_VERIFY_MS)
           return ok
             ? { ok: true, method: 'input' }
-            : { ok: false, reason: '未检测到有效上传文件域，请切换为「粘贴」或「自动兜底」模式重试。' }
+            : { ok: false, reason: '当前页面暂不支持文件上传方式，请在设置中切换为「自动」或「快速粘贴」重试。' }
         }
 
         const order = preferredStrategy === 'input' ? ['input', 'paste'] : ['paste', 'input']
@@ -2570,9 +2570,9 @@
     const modeMdBtn = safeEl('button', { type: 'button', className: 'bc-seg-btn' }, '📄 单文件 .md')
 
     const deliveryMeta = [
-      { id: 'paste', label: '⚡ 粘贴(无闪烁)', tip: '直接向主输入框派发文件粘贴事件，零遮罩闪烁' },
-      { id: 'input', label: '📂 原生上传', tip: '通过页面原生 file input 上传' },
-      { id: 'auto', label: '🔄 自动兜底', tip: '自动检测挂载状态并在 粘贴 ↔ 原生上传 间兜底切换' }
+      { id: 'auto', label: '🔄 自动', tip: '自动选择最稳妥的上传方式，失败时自动切换重试（推荐）' },
+      { id: 'paste', label: '⚡ 快速粘贴', tip: '以剪贴板粘贴方式直接添加附件，不弹出选择窗口' },
+      { id: 'input', label: '📂 文件上传', tip: '通过页面的附件上传通道直接添加文件' }
     ]
     const deliveryBtns = deliveryMeta.map((m) =>
       safeEl(
@@ -2666,6 +2666,12 @@
         IS_FIREFOX ? '聊天框粘贴 BlockClip 自动转附件（Firefox 推荐）' : '聊天框粘贴 BlockClip 自动转附件',
         'autoInterceptChatPaste',
         () => syncAutoInterceptAttr()
+      ),
+      safeEl(
+        'div',
+        { className: 'bc-delivery-row' },
+        safeEl('span', {}, '上传方式'),
+        safeEl('div', { className: 'bc-seg' }, deliveryBtns)
       )
     )
 
@@ -2932,7 +2938,7 @@
       if (!artifact) return false
       const res = await injectAttachmentToPage(artifact)
       if (res.ok) {
-        const modeLabel = res.method === 'paste' ? '粘贴模式' : '原生上传'
+        const modeLabel = res.method === 'paste' ? '快速粘贴' : '文件上传'
         showNotice(
           `已秒传附件：${artifact.name}`,
           'success',
@@ -2954,7 +2960,7 @@
         }
         return true
       }
-      showNotice('未检测到附件挂载', 'error', res.reason || '请切换投递模式或下载后手动上传', 3800)
+      showNotice('未检测到附件挂载', 'error', res.reason || '请在设置中切换上传方式或下载后手动上传', 3800)
       return false
     }
 
@@ -3275,6 +3281,31 @@
       }
     }
 
+    function countSelectedSensitiveFiles() {
+      let count = 0
+      for (const f of parsedFiles) {
+        if (f.selected && f.isSensitive) count++
+      }
+      return count
+    }
+
+    function pauseInstantInjectForSensitiveReview(sensitiveCount) {
+      inlineProgBox.classList.remove('show')
+      updateAlerts(sensitiveCount)
+      setPanelOpen(true)
+      showNotice(
+        `检测到 ${sensitiveCount} 个疑似敏感文件，已暂停自动上传`,
+        'warn',
+        '请在面板中确认，或点击「一键排除」后重新注入',
+        4200
+      )
+      requestAnimationFrame(() => {
+        try {
+          sensitiveAlertEl.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+        } catch {}
+      })
+    }
+
     async function runInstantPackAndInject(rawText) {
       if (busy) {
         showNotice('正在处理上一个任务，请稍候…', 'warn', '', 1600)
@@ -3285,6 +3316,11 @@
         setRawText(rawText)
         const artifact = await processRawText(rawText, false, true)
         if (!artifact) return false
+        const sensitiveCount = countSelectedSensitiveFiles()
+        if (sensitiveCount > 0) {
+          pauseInstantInjectForSensitiveReview(sensitiveCount)
+          return false
+        }
         return await performInjectArtifact(artifact)
       } catch (err) {
         console.error('[BlockClip] 秒传出错:', err)
@@ -3331,6 +3367,11 @@
         setRawText(clipText)
         const artifact = await processRawText(clipText, false, true)
         if (!artifact) return false
+        const sensitiveCount = countSelectedSensitiveFiles()
+        if (sensitiveCount > 0) {
+          pauseInstantInjectForSensitiveReview(sensitiveCount)
+          return false
+        }
         return await performInjectArtifact(artifact)
       } catch (err) {
         console.error('[BlockClip] 一键剪贴板秒传异常:', err)
@@ -3379,12 +3420,6 @@
           { className: 'bc-toolbar' },
           safeEl('div', { className: 'bc-seg' }, modeZipBtn, modeMdBtn),
           instantClipboardBtn
-        ),
-        safeEl(
-          'div',
-          { className: 'bc-delivery-row' },
-          safeEl('span', {}, '附件投递模式'),
-          safeEl('div', { className: 'bc-seg' }, deliveryBtns)
         ),
         safeEl(
           'div',
