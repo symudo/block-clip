@@ -30,9 +30,6 @@
         "noConfusingVoidType": "off",
         "useIterableCallbackReturn": "off"
       },
-      "correctness": {
-        "noUnusedVariables": "off"
-      },
       "complexity": {
         "noBannedTypes": "off",
         "noArguments": "off"

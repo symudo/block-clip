@@ -298,10 +298,6 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         return evaluatePath(relativePath, virtualFile.isDirectory, initialIgnored)
     }
 
-    fun isIgnored(virtualFile: VirtualFile): Boolean {
-        return evaluate(virtualFile, initialIgnored = false)
-    }
-
     companion object {
         private const val OP_LITERAL: Byte = 0
         private const val OP_QUESTION: Byte = 1
