@@ -1,5 +1,6 @@
 import * as vscode from 'vscode'
 import { ClipStackStore, type FormatAllOptions, type FormatAllResult, type StackEntry } from './clipStackStore'
+import { formatTokenCount } from './formatter'
 import { readVscodeFileWithBudget } from './vscodeFileReader'
 
 export interface ClipItem extends StackEntry {
@@ -90,12 +91,21 @@ export class ClipStackManager {
     return this.store.count()
   }
 
+  public totalEstimatedTokens(): number {
+    return this.store.totalEstimatedTokens()
+  }
+
   public updateStatusBar(): void {
     const count = this.store.count()
     void vscode.commands.executeCommand('setContext', 'blockClip.hasStackItems', count > 0)
     if (count > 0) {
-      this.statusBarItem.text = `$(layers) ${vscode.l10n.t('Clip Stack: {0}', count)}`
-      this.statusBarItem.tooltip = vscode.l10n.t('Clip Stack contains {0} item(s). Click to manage or copy.', count)
+      const tokenLabel = formatTokenCount(this.store.totalEstimatedTokens())
+      this.statusBarItem.text = `$(layers) ${vscode.l10n.t('Clip Stack: {0} ({1})', count, tokenLabel)}`
+      this.statusBarItem.tooltip = vscode.l10n.t(
+        'Clip Stack contains {0} item(s) ({1}). Click to manage or copy.',
+        count,
+        tokenLabel
+      )
       this.statusBarItem.show()
     } else {
       this.statusBarItem.hide()

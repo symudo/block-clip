@@ -4,6 +4,9 @@ import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
@@ -91,12 +94,14 @@ class AddToStackAction : AnAction(), DumbAware {
 
         val wholeFileLabel = BlockClipBundle.message("label.whole.file")
         val itemsToAdd = files.map { file ->
+            val relativePath = MarkdownFormatter.getRelativePath(file, project)
             ClipItem(
                 file = file,
-                relativePath = MarkdownFormatter.getRelativePath(file, project),
+                relativePath = relativePath,
                 language = MarkdownFormatter.getLanguage(file),
                 isSnippet = false,
-                previewText = wholeFileLabel
+                previewText = wholeFileLabel,
+                estimatedTokens = estimateWholeFileTokens(file, relativePath)
             )
         }
         val addedUniqueCount = stackService.addItems(itemsToAdd)
@@ -106,5 +111,35 @@ class AddToStackAction : AnAction(), DumbAware {
             BlockClipBundle.message("notification.stack.added.files", addedUniqueCount, stackService.count()),
             NotificationType.INFORMATION
         )
+    }
+
+    private fun estimateWholeFileTokens(file: VirtualFile, relativePath: String): Int {
+        if (!file.isValid) return 0
+        if (MarkdownFormatter.isBinaryFile(file)) {
+            return MarkdownFormatter.estimateTokens("File: $relativePath\n")
+        }
+        val app = ApplicationManager.getApplication()
+        if (app != null) {
+            val docText = try {
+                ReadAction.compute<String?, Throwable> {
+                    if (!file.isValid) return@compute null
+                    val fdm = FileDocumentManager.getInstance()
+                    val doc = fdm.getCachedDocument(file) ?: return@compute null
+                    if (fdm.isPartialPreviewOfALargeFile(doc)) null else doc.text
+                }
+            } catch (ex: Exception) {
+                if (ex is ProcessCanceledException) throw ex
+                null
+            }
+            if (docText != null) {
+                return MarkdownFormatter.estimateTokens(docText)
+            }
+        }
+        return try {
+            if (!file.isValid) 0 else MarkdownFormatter.estimateTokensFromBytes(file.length)
+        } catch (ex: Exception) {
+            if (ex is ProcessCanceledException) throw ex
+            0
+        }
     }
 }

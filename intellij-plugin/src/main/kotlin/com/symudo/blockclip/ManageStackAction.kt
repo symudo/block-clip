@@ -40,17 +40,20 @@ class ManageStackAction : AnAction(), DumbAware {
 
             data class PopupEntry(val title: String, val item: ClipItem?, val actionId: String? = null)
 
+            val totalTokensLabel = MarkdownFormatter.formatTokenCount(stackService.totalEstimatedTokens())
             val entries = mutableListOf<PopupEntry>()
             entries.add(PopupEntry(BlockClipBundle.message("action.CopyStack.text"), null, "copy"))
             entries.add(PopupEntry(BlockClipBundle.message("action.ClearStack.text"), null, "clear"))
 
             items.forEachIndexed { index, item ->
                 val tag = if (item.isSnippet) "(${item.lineRange})" else "(${BlockClipBundle.message("label.whole.file")})"
-                entries.add(PopupEntry("${index + 1}. ${item.relativePath} $tag - ${item.previewText}", item))
+                val itemTokenLabel = MarkdownFormatter.formatTokenCount(item.estimatedTokens)
+                val suffix = if (item.previewText.isNotBlank()) " - ${item.previewText}" else ""
+                entries.add(PopupEntry("${index + 1}. ${item.relativePath} $tag [$itemTokenLabel]$suffix", item))
             }
 
             val step = object : BaseListPopupStep<PopupEntry>(
-                BlockClipBundle.message("title.manage.stack", items.size),
+                BlockClipBundle.message("title.manage.stack", items.size, totalTokensLabel),
                 entries
             ) {
                 override fun getTextFor(value: PopupEntry): String = value.title

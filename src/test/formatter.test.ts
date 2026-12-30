@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import {
   DEFAULT_MAX_CONTENT_SIZE_MB,
   estimateTokens,
+  estimateTokensFromBytes,
   formatBytes,
   formatFileBlock,
   formatLineRange,
@@ -97,6 +98,18 @@ describe('Formatter & Helpers', () => {
 
     const stats = formatStats('console.log("hello world");')
     assert.match(stats, /\d+(\.\d+)? (B|KB|MB), ~\d+(\.\d+k)? tokens/)
+  })
+
+  it('estimates tokens from byte sizes with boundary handling', () => {
+    assert.strictEqual(estimateTokensFromBytes(0), 0)
+    assert.strictEqual(estimateTokensFromBytes(-10), 0)
+    assert.strictEqual(estimateTokensFromBytes(Number.NaN), 0)
+    assert.strictEqual(estimateTokensFromBytes(Number.POSITIVE_INFINITY), 0)
+    assert.strictEqual(estimateTokensFromBytes(1), 1)
+    assert.strictEqual(estimateTokensFromBytes(4), 1)
+    assert.strictEqual(estimateTokensFromBytes(5), 2)
+    assert.strictEqual(estimateTokensFromBytes(400), 100)
+    assert.strictEqual(estimateTokensFromBytes(4001), 1001)
   })
 
   it('formats whole file block properly', () => {

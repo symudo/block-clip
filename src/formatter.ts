@@ -278,6 +278,17 @@ export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(asciiCount / 4 + nonAsciiCount / 1.5))
 }
 
+/**
+ * 基于文件字节数的轻量级 Token 粗略估算（不读取文件内容）：
+ * 非正字节数返回 0，正字节数按 ceil(bytes / 4) 估算且最小为 1。
+ */
+export function estimateTokensFromBytes(bytes: number): number {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return 0
+  }
+  return Math.max(1, Math.ceil(bytes / 4))
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) {
     return `${bytes} B`

@@ -53,7 +53,8 @@ class AddSelectionToStackAction : AnAction(), DumbAware {
                     isSnippet = true,
                     lineRange = lineRange,
                     snippetContent = selectedText,
-                    previewText = preview
+                    previewText = preview,
+                    estimatedTokens = MarkdownFormatter.estimateTokens(selectedText)
                 )
             )
             ActionHelpers.notify(

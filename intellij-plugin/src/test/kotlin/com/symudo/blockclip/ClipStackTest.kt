@@ -1,6 +1,7 @@
 package com.symudo.blockclip
 
 import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -10,6 +11,7 @@ import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.lang.reflect.Proxy
 
 class ClipStackTest {
 
@@ -241,5 +243,133 @@ class ClipStackTest {
         assertThrows(ProcessCanceledException::class.java) {
             MarkdownFormatter.processFiles(listOf(pceOnHeaderFile), null, maxLength = 1024)
         }
+    }
+
+    @Test
+    fun testClipStackServiceTotalEstimatedTokensLifecycle() {
+        val dummyProject = Proxy.newProxyInstance(
+            Project::class.java.classLoader,
+            arrayOf(Project::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "isDisposed" -> false
+                "toString" -> "DummyProject"
+                "hashCode" -> 0
+                "equals" -> false
+                else -> null
+            }
+        } as Project
+
+        val service = ClipStackService(dummyProject)
+        assertEquals(0, service.totalEstimatedTokens())
+
+        val fileA = DummyVirtualFile("A.kt")
+        val fileB = DummyVirtualFile("B.kt")
+        val fileC = DummyVirtualFile("C.kt")
+
+        service.addItem(
+            ClipItem(
+                id = "a1",
+                file = fileA,
+                relativePath = "A.kt",
+                language = "kotlin",
+                isSnippet = false,
+                estimatedTokens = 120
+            )
+        )
+        assertEquals(120, service.totalEstimatedTokens())
+
+        // Deduplicate-replace whole file updates the token total
+        service.addItem(
+            ClipItem(
+                id = "a2",
+                file = fileA,
+                relativePath = "A.kt",
+                language = "kotlin",
+                isSnippet = false,
+                estimatedTokens = 250
+            )
+        )
+        assertEquals(1, service.count())
+        assertEquals(250, service.totalEstimatedTokens())
+
+        // Batch add with deduplication + snippet + default 0
+        service.addItems(
+            listOf(
+                ClipItem(
+                    id = "b1",
+                    file = fileB,
+                    relativePath = "B.kt",
+                    language = "kotlin",
+                    isSnippet = false,
+                    estimatedTokens = 300
+                ),
+                ClipItem(
+                    id = "b2",
+                    file = fileB,
+                    relativePath = "B.kt",
+                    language = "kotlin",
+                    isSnippet = false,
+                    estimatedTokens = 400
+                ),
+                ClipItem(
+                    id = "c-default",
+                    file = fileC,
+                    relativePath = "C.kt",
+                    language = "kotlin",
+                    isSnippet = false
+                ),
+                ClipItem(
+                    id = "s1",
+                    file = fileA,
+                    relativePath = "A.kt",
+                    language = "kotlin",
+                    isSnippet = true,
+                    lineRange = "lines 1-5",
+                    snippetContent = "val x = 1",
+                    estimatedTokens = 50
+                )
+            )
+        )
+        assertEquals(700, service.totalEstimatedTokens())
+
+        // Pop last item (s1: 50)
+        service.popItem()
+        assertEquals(650, service.totalEstimatedTokens())
+
+        // Remove by id (a2: 250)
+        assertTrue(service.removeById("a2"))
+        assertEquals(400, service.totalEstimatedTokens())
+
+        // Remove by file (fileB: 400)
+        assertEquals(1, service.removeByFile(fileB))
+        assertEquals(0, service.totalEstimatedTokens())
+
+        // Overflow clamping to Int.MAX_VALUE
+        service.addItem(
+            ClipItem(
+                id = "max1",
+                file = fileA,
+                relativePath = "A.kt",
+                language = "kotlin",
+                isSnippet = true,
+                estimatedTokens = Int.MAX_VALUE - 10
+            )
+        )
+        service.addItem(
+            ClipItem(
+                id = "max2",
+                file = fileB,
+                relativePath = "B.kt",
+                language = "kotlin",
+                isSnippet = true,
+                estimatedTokens = 100
+            )
+        )
+        assertEquals(Int.MAX_VALUE, service.totalEstimatedTokens())
+
+        // Clear resets to 0
+        service.clear()
+        assertEquals(0, service.totalEstimatedTokens())
     }
 }

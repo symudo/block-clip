@@ -113,6 +113,19 @@ class MarkdownFormatterTest {
     }
 
     @Test
+    fun testEstimateTokensFromBytesBoundariesAndClamping() {
+        assertEquals(0, MarkdownFormatter.estimateTokensFromBytes(0L))
+        assertEquals(0, MarkdownFormatter.estimateTokensFromBytes(-100L))
+        assertEquals(1, MarkdownFormatter.estimateTokensFromBytes(1L))
+        assertEquals(1, MarkdownFormatter.estimateTokensFromBytes(4L))
+        assertEquals(2, MarkdownFormatter.estimateTokensFromBytes(5L))
+        assertEquals(100, MarkdownFormatter.estimateTokensFromBytes(400L))
+        assertEquals(1001, MarkdownFormatter.estimateTokensFromBytes(4001L))
+        assertEquals(Int.MAX_VALUE, MarkdownFormatter.estimateTokensFromBytes(4L * Int.MAX_VALUE + 1L))
+        assertEquals(Int.MAX_VALUE, MarkdownFormatter.estimateTokensFromBytes(Long.MAX_VALUE))
+    }
+
+    @Test
     fun testResolveMaxContentLengthNoOverflow() {
         assertEquals(50L * 1024L * 1024L, MarkdownFormatter.resolveMaxContentLength(50))
         // 验证 2048MB 不会发生 32 位 Int 溢出变成负数
