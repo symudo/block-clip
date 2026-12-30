@@ -574,4 +574,94 @@ class GitIgnoreFilterTest {
         assertFalse(filter.isIgnoredPath(oversizedLine, false))
         assertFalse(filter.isIgnoredPath("rule_${GitIgnoreFilter.MAX_RULES_PER_FILE + 50}.gen", false))
     }
+
+    @Test
+    fun testBitmaskBoundaryAndScratchBufferFallbackPatterns(@TempDir tempDir: File) {
+        // 63-state pattern hits the upper bound of the 64-bit bitmask fast path (acceptState = 63, bit 63)
+        val exact63 = "a".repeat(63)
+        // 62-state + wildcard at boundary: "**/..." (2 states) + 61 literals = 63 states
+        val boundaryDoubleStar63 = "**/" + "b".repeat(61)
+        // 64-state pattern crosses into the reusable NfaScratch BooleanArray fallback
+        val exact64 = "c".repeat(64)
+        // >64-state pattern with wildcards exercises scratch buffer growth and reuse across rules
+        val longWildcard80 = "prefix/" + "d".repeat(35) + "/**/" + "e".repeat(35) + "*.log"
+
+        val gitignoreFile = File(tempDir, ".gitignore")
+        gitignoreFile.writeText(
+            listOf(exact63, boundaryDoubleStar63, exact64, longWildcard80).joinToString("\n")
+        )
+
+        val filter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(filter.loadGitIgnore(gitignoreFile))
+
+        assertTrue(filter.isIgnoredPath(exact63, false))
+        assertTrue(filter.isIgnoredPath("nested/$exact63", false))
+        assertFalse(filter.isIgnoredPath("a".repeat(62), false))
+        assertFalse(filter.isIgnoredPath("a".repeat(64), false))
+
+        val b61 = "b".repeat(61)
+        assertTrue(filter.isIgnoredPath(b61, false))
+        assertTrue(filter.isIgnoredPath("x/y/$b61", false))
+        assertFalse(filter.isIgnoredPath("x/y/" + "b".repeat(60), false))
+
+        assertTrue(filter.isIgnoredPath(exact64, false))
+        assertTrue(filter.isIgnoredPath("sub/$exact64", false))
+        assertFalse(filter.isIgnoredPath("c".repeat(63), false))
+
+        val d35 = "d".repeat(35)
+        val e35 = "e".repeat(35)
+        assertTrue(filter.isIgnoredPath("prefix/$d35/${e35}_ok.log", false))
+        assertTrue(filter.isIgnoredPath("prefix/$d35/mid/deep/${e35}_ok.log", false))
+        assertFalse(filter.isIgnoredPath("other/prefix/$d35/${e35}_ok.log", false))
+        assertFalse(filter.isIgnoredPath("prefix/$d35/${e35}_ok.txt", false))
+    }
+
+    @Test
+    fun testShortCircuitingPreservesNegationAndMultiLayerPrecedence(@TempDir tempDir: File) {
+        // Positive-only filter short-circuits when initialIgnored = true
+        val positiveOnly = GitIgnoreFilter(tempDir, includeDefaults = false)
+        File(tempDir, ".gitignore").writeText("*.tmp\n*.bak\n")
+        positiveOnly.loadGitIgnore(File(tempDir, ".gitignore"))
+        assertTrue(positiveOnly.evaluatePath("src/app.kt", isDirectory = false, initialIgnored = true))
+        assertFalse(positiveOnly.evaluatePath("src/app.kt", isDirectory = false, initialIgnored = false))
+        assertTrue(positiveOnly.evaluatePath("src/app.tmp", isDirectory = false, initialIgnored = false))
+
+        // Filter with negation rules must still unignore and allow later re-ignore
+        val mixedFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        val mixedFile = File(tempDir, "mixed.gitignore")
+        mixedFile.writeText(
+            """
+            *.log
+            !keep*.log
+            keep_secret.log
+            """.trimIndent()
+        )
+        mixedFilter.loadGitIgnore(mixedFile)
+        assertTrue(mixedFilter.evaluatePath("debug.log", isDirectory = false, initialIgnored = false))
+        assertFalse(mixedFilter.evaluatePath("keep_ok.log", isDirectory = false, initialIgnored = false))
+        assertFalse(mixedFilter.evaluatePath("keep_ok.log", isDirectory = false, initialIgnored = true))
+        assertTrue(mixedFilter.evaluatePath("keep_secret.log", isDirectory = false, initialIgnored = false))
+
+        // Multi-layer traversal: root ignores *.log -> level1 unignores !keep.log -> level2 re-ignores keep.log
+        val multiRoot = File(tempDir, "multi").apply { mkdirs() }
+        val level1 = File(multiRoot, "level1").apply { mkdirs() }
+        val level2 = File(level1, "level2").apply { mkdirs() }
+        File(multiRoot, ".gitignore").writeText("*.log\n")
+        File(level1, ".gitignore").writeText("!keep.log\n!.env\n")
+        File(level2, ".gitignore").writeText("keep.log\n")
+
+        File(level1, "keep.log").writeText("kept at level1")
+        File(level1, "drop.log").writeText("dropped at level1")
+        File(level1, ".env").writeText("SECRET=1")
+        File(level2, "keep.log").writeText("re-ignored at level2")
+        File(level2, "code.kt").writeText("val ok = true")
+
+        val collected = GitIgnoreFilter.collectAllFiles(FsVirtualFile(multiRoot), multiRoot)
+        val relPaths = collected
+            .filterNot { it.name == ".gitignore" }
+            .map { it.path.removePrefix(multiRoot.absolutePath.replace('\\', '/') + "/") }
+            .toSet()
+
+        assertEquals(setOf("level1/keep.log", "level1/level2/code.kt"), relPaths)
+    }
 }

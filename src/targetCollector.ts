@@ -52,14 +52,26 @@ export async function collectMixedTargets<T>(
 ): Promise<CollectMixedTargetsResult<T>> {
   const { getPath, collectDirectory, isCancelled, onFileFound, isCaseInsensitive } = options
   const seen = new Set<string>()
+  const progressSeen = new Set<string>()
   const files: T[] = []
+
+  const reportDiscovered = (file: T): void => {
+    const key = normalizePathKey(getPath(file), isCaseInsensitive)
+    if (!progressSeen.has(key)) {
+      progressSeen.add(key)
+      onFileFound?.(progressSeen.size)
+    }
+  }
 
   const addUnique = (file: T): void => {
     const key = normalizePathKey(getPath(file), isCaseInsensitive)
     if (!seen.has(key)) {
       seen.add(key)
       files.push(file)
-      onFileFound?.(files.length)
+    }
+    if (!progressSeen.has(key)) {
+      progressSeen.add(key)
+      onFileFound?.(progressSeen.size)
     }
   }
 
@@ -70,7 +82,7 @@ export async function collectMixedTargets<T>(
     if (target.kind === 'file') {
       addUnique(target.item)
     } else if (target.kind === 'directory') {
-      const dirFiles = await collectDirectory(target.item, addUnique)
+      const dirFiles = await collectDirectory(target.item, reportDiscovered)
       if (isCancelled?.()) {
         return { files: [], cancelled: true }
       }
