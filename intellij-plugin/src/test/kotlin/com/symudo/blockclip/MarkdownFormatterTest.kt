@@ -4,7 +4,10 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.xml.sax.InputSource
+import java.io.StringReader
 import java.util.Locale
+import javax.xml.parsers.DocumentBuilderFactory
 
 class MarkdownFormatterTest {
 
@@ -149,5 +152,116 @@ class MarkdownFormatterTest {
                 "Mismatch for sample: $sample"
             )
         }
+    }
+
+    @Test
+    fun testXmlEscapingAndCdataSafety() {
+        assertEquals("a&amp;b&lt;c&gt;d&quot;e&apos;f", MarkdownFormatter.escapeXmlAttr("a&b<c>d\"e'f"))
+        assertEquals("1 &lt; 2 &amp; 3 &gt; 0", MarkdownFormatter.escapeXmlText("1 < 2 & 3 > 0"))
+
+        val tricky = "val end = \"</file>\"\nval cdata = \"]]>\"\n"
+        val wrapped = MarkdownFormatter.wrapXmlCdata(tricky)
+        assertTrue(wrapped.startsWith("<![CDATA[\n"))
+        assertTrue(wrapped.endsWith("\n]]>"))
+        assertTrue(wrapped.contains("</file>"))
+        assertTrue(wrapped.contains("]]]]><![CDATA[>"))
+        assertEquals("<![CDATA[]]>", MarkdownFormatter.wrapXmlCdata(""))
+
+        val binaryXml = MarkdownFormatter.formatBinaryBlock(
+            "assets/logo&1.png",
+            MarkdownFormatter.OutputFormatOptions(outputStyle = MarkdownFormatter.OutputStyle.XML)
+        )
+        assertEquals("<file path=\"assets/logo&amp;1.png\" binary=\"true\" />", binaryXml)
+    }
+
+    @Test
+    fun testLineNumberPrefixing() {
+        assertEquals(1, MarkdownFormatter.parseStartLineOneBased(null))
+        assertEquals(1, MarkdownFormatter.parseStartLineOneBased("line 1"))
+        assertEquals(42, MarkdownFormatter.parseStartLineOneBased("lines 42-50"))
+
+        assertEquals("", MarkdownFormatter.addLineNumbers(""))
+        assertEquals("1: val a = 1\n2: val b = 2", MarkdownFormatter.addLineNumbers("val a = 1\nval b = 2"))
+        assertEquals("1: val a = 1\n2: val b = 2\n", MarkdownFormatter.addLineNumbers("val a = 1\nval b = 2\n"))
+        assertEquals("10: return x\n11: return y", MarkdownFormatter.addLineNumbers("return x\nreturn y", 10))
+        assertEquals("3: a\r\n4: b\r\n", MarkdownFormatter.addLineNumbers("a\r\nb\r\n", 3))
+    }
+
+    @Test
+    fun testDeterministicDirectoryTree() {
+        assertEquals("", MarkdownFormatter.buildDirectoryTree(emptyList()))
+        assertEquals("└── README.md", MarkdownFormatter.buildDirectoryTree(listOf("README.md")))
+
+        val tree = MarkdownFormatter.buildDirectoryTree(
+            listOf(
+                "src/b.kt",
+                "README.md",
+                "src/a.kt",
+                "src\\utils\\helper.kt",
+                "src/a.kt"
+            )
+        )
+        assertEquals(
+            listOf(
+                "├── src/",
+                "│   ├── utils/",
+                "│   │   └── helper.kt",
+                "│   ├── a.kt",
+                "│   └── b.kt",
+                "└── README.md"
+            ).joinToString("\n"),
+            tree
+        )
+    }
+
+    @Test
+    fun testOutputDocumentBuilderXmlWellFormedAndSizeLimitTruncation() {
+        val options = MarkdownFormatter.OutputFormatOptions(
+            outputStyle = MarkdownFormatter.OutputStyle.XML,
+            includeDirectoryTree = true,
+            showLineNumbers = true,
+            headerInstructions = "Review <security> & edge cases."
+        )
+        val block1 = MarkdownFormatter.formatFileBlock(
+            "src/\"a&b\".kt",
+            "kotlin",
+            "val tag = \"</file>\"\nval cdata = \"]]>\"",
+            null,
+            options
+        )
+        val block2 = MarkdownFormatter.formatFileBlock(
+            "src/b.kt",
+            "kotlin",
+            "val b = 2",
+            null,
+            options
+        )
+
+        val fullBuilder = MarkdownFormatter.OutputDocumentBuilder(Long.MAX_VALUE, options)
+        assertTrue(fullBuilder.tryAdd("src/\"a&b\".kt", block1))
+        assertTrue(fullBuilder.tryAdd("src/b.kt", block2))
+        val fullXml = fullBuilder.build()
+
+        // Parse with standard JDK XML parser to prove strict well-formedness
+        val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(InputSource(StringReader(fullXml)))
+        assertEquals("blockclip", doc.documentElement.tagName)
+        assertEquals(1, doc.getElementsByTagName("instruction").length)
+        assertEquals(1, doc.getElementsByTagName("file_summary").length)
+        assertEquals(1, doc.getElementsByTagName("directory_structure").length)
+        assertEquals(2, doc.getElementsByTagName("file").length)
+
+        val oneFileBuilder = MarkdownFormatter.OutputDocumentBuilder(Long.MAX_VALUE, options)
+        assertTrue(oneFileBuilder.tryAdd("src/\"a&b\".kt", block1))
+        val oneFileXml = oneFileBuilder.build()
+
+        val limitedBuilder = MarkdownFormatter.OutputDocumentBuilder(oneFileXml.length.toLong(), options)
+        assertTrue(limitedBuilder.tryAdd("src/\"a&b\".kt", block1))
+        assertFalse(limitedBuilder.tryAdd("src/b.kt", block2))
+        assertEquals(oneFileXml, limitedBuilder.build())
+
+        val tooSmallBuilder = MarkdownFormatter.OutputDocumentBuilder(oneFileXml.length.toLong() - 1L, options)
+        assertFalse(tooSmallBuilder.tryAdd("src/\"a&b\".kt", block1))
+        assertEquals(0, tooSmallBuilder.count())
+        assertEquals("", tooSmallBuilder.build())
     }
 }

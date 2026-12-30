@@ -242,4 +242,79 @@ class ClipStackTest {
             MarkdownFormatter.processFiles(listOf(pceOnHeaderFile), null, maxLength = 1024)
         }
     }
+
+    @Test
+    fun testXmlAndMarkdownOutputPipelineAcrossSelectionFilesAndClipStack() {
+        val codeFile = DummyVirtualFile("App.kt", rawContent = "fun main() {\n    println(\"hi\")\n}")
+        val binFile = DummyVirtualFile("logo.png")
+        val xmlOptions = MarkdownFormatter.OutputFormatOptions(
+            outputStyle = MarkdownFormatter.OutputStyle.XML,
+            includeDirectoryTree = true,
+            showLineNumbers = true,
+            headerInstructions = "Inspect <App> & assets."
+        )
+
+        // 1. formatSelection in XML mode with line numbers
+        val selXml = MarkdownFormatter.formatSelection(
+            codeFile,
+            null,
+            "val x = \"</file>\"\nval y = \"]]>\"",
+            "lines 10-11",
+            xmlOptions
+        )
+        assertTrue(selXml.startsWith("<blockclip>\n"))
+        assertTrue(selXml.contains("<instruction>\nInspect &lt;App&gt; &amp; assets.\n</instruction>"))
+        assertTrue(selXml.contains("<file_summary>\n"))
+        assertTrue(selXml.contains("<directory_structure>\n└── App.kt\n</directory_structure>"))
+        assertTrue(
+            selXml.contains(
+                "<file path=\"App.kt\" line_range=\"lines 10-11\">\n<![CDATA[\n10: val x = \"</file>\"\n11: val y = \"]]]]><![CDATA[>\"\n]]>\n</file>"
+            )
+        )
+
+        // 2. processFiles in XML mode (text + binary)
+        val filesXml = MarkdownFormatter.processFiles(listOf(codeFile, binFile), null, options = xmlOptions)
+        assertEquals(2, filesXml.processedCount)
+        assertFalse(filesXml.stoppedEarly)
+        assertTrue(filesXml.content.contains("<file path=\"App.kt\">\n<![CDATA[\n1: fun main() {\n2:     println(\"hi\")\n3: }\n]]>\n</file>"))
+        assertTrue(filesXml.content.contains("<file path=\"logo.png\" binary=\"true\" />"))
+
+        // 3. processClipItems in XML mode + budget truncation
+        val items = listOf(
+            ClipItem(file = codeFile, relativePath = "src/App.kt", language = "kotlin", isSnippet = false),
+            ClipItem(
+                file = codeFile,
+                relativePath = "src/App.kt",
+                language = "kotlin",
+                isSnippet = true,
+                lineRange = "lines 20-21",
+                snippetContent = "return 1\nreturn 2"
+            ),
+            ClipItem(file = binFile, relativePath = "assets/logo.png", language = "plaintext", isSnippet = false)
+        )
+        val stackXml = MarkdownFormatter.processClipItems(items, null, options = xmlOptions)
+        assertEquals(3, stackXml.processedCount)
+        assertFalse(stackXml.stoppedEarly)
+        assertTrue(stackXml.content.contains("├── assets/\n│   └── logo.png\n└── src/\n    └── App.kt"))
+        assertTrue(stackXml.content.contains("20: return 1\n21: return 2"))
+        assertTrue(stackXml.content.contains("<file path=\"assets/logo.png\" binary=\"true\" />"))
+
+        val budget = stackXml.content.length.toLong() - 10L
+        val truncatedXml = MarkdownFormatter.processClipItems(items, null, maxLength = budget, options = xmlOptions)
+        assertTrue(truncatedXml.stoppedEarly)
+        assertTrue(truncatedXml.processedCount < 3)
+        assertTrue(truncatedXml.content.length.toLong() <= budget)
+
+        // 4. Markdown mode with tree & instructions
+        val mdOptions = MarkdownFormatter.OutputFormatOptions(
+            outputStyle = MarkdownFormatter.OutputStyle.MARKDOWN,
+            includeDirectoryTree = true,
+            showLineNumbers = true,
+            headerInstructions = "Check Kotlin files."
+        )
+        val stackMd = MarkdownFormatter.processClipItems(items, null, options = mdOptions)
+        assertEquals(3, stackMd.processedCount)
+        assertTrue(stackMd.content.startsWith("# Instructions\n\nCheck Kotlin files.\n\n---\n\nDirectory Structure\n\n```text\n"))
+        assertTrue(stackMd.content.contains("20: return 1\n21: return 2"))
+    }
 }

@@ -1,11 +1,17 @@
 import assert from 'node:assert'
 import { describe, it } from 'node:test'
 import {
+  addLineNumbers,
+  buildDirectoryTree,
   DEFAULT_MAX_CONTENT_SIZE_MB,
+  escapeXmlAttr,
+  escapeXmlText,
   estimateTokens,
+  formatBinaryBlock,
   formatBytes,
   formatFileBlock,
   formatLineRange,
+  formatSingleBlockDocument,
   formatStats,
   getCodeFence,
   getLanguage,
@@ -13,8 +19,11 @@ import {
   isBinaryFile,
   isSensitiveFile,
   normalizePathKey,
+  OutputDocumentBuilder,
+  parseStartLineOneBased,
   resolveMaxContentLength,
-  sanitizeForClipboard
+  sanitizeForClipboard,
+  wrapXmlCdata
 } from '../formatter'
 
 describe('Formatter & Helpers', () => {
@@ -117,5 +126,123 @@ describe('Formatter & Helpers', () => {
     assert.strictEqual(resolveMaxContentLength(0), Number.MAX_SAFE_INTEGER)
     assert.strictEqual(resolveMaxContentLength(-5), Number.MAX_SAFE_INTEGER)
     assert.strictEqual(resolveMaxContentLength(Number.NaN), DEFAULT_MAX_CONTENT_SIZE_MB * 1024 * 1024)
+  })
+
+  it('escapes XML attributes, text, and CDATA safely including </file> and ]]>', () => {
+    assert.strictEqual(escapeXmlAttr('a&b<c>d"e\'f'), 'a&amp;b&lt;c&gt;d&quot;e&apos;f')
+    assert.strictEqual(escapeXmlText('1 < 2 & 3 > 0'), '1 &lt; 2 &amp; 3 &gt; 0')
+
+    const tricky = 'const end = "</file>";\nconst cdata = "]]>";'
+    const wrapped = wrapXmlCdata(tricky)
+    assert.ok(wrapped.startsWith('<![CDATA[\n'))
+    assert.ok(wrapped.endsWith('\n]]>'))
+    assert.ok(wrapped.includes('</file>'))
+    assert.ok(wrapped.includes(']]]]><![CDATA[>'))
+    assert.strictEqual(wrapXmlCdata(''), '<![CDATA[]]>')
+
+    const xmlBlock = formatFileBlock('src/"a&b".ts', 'typescript', tricky, 'lines 5-6', { outputStyle: 'xml' })
+    assert.ok(xmlBlock.startsWith('<file path="src/&quot;a&amp;b&quot;.ts" line_range="lines 5-6">\n'))
+    assert.ok(xmlBlock.endsWith('\n</file>'))
+    assert.ok(xmlBlock.includes(']]]]><![CDATA[>'))
+
+    const binaryXml = formatBinaryBlock('assets/logo&1.png', { outputStyle: 'xml' })
+    assert.strictEqual(binaryXml, '<file path="assets/logo&amp;1.png" binary="true" />')
+  })
+
+  it('prefixes 1-based line numbers for full files and snippets without phantom trailing lines', () => {
+    assert.strictEqual(parseStartLineOneBased(undefined), 1)
+    assert.strictEqual(parseStartLineOneBased('line 1'), 1)
+    assert.strictEqual(parseStartLineOneBased('lines 42-50'), 42)
+
+    assert.strictEqual(addLineNumbers(''), '')
+    assert.strictEqual(addLineNumbers('const a = 1;\nconst b = 2;'), '1: const a = 1;\n2: const b = 2;')
+    assert.strictEqual(addLineNumbers('const a = 1;\nconst b = 2;\n'), '1: const a = 1;\n2: const b = 2;\n')
+    assert.strictEqual(addLineNumbers('return x;\nreturn y;', 10), '10: return x;\n11: return y;')
+    assert.strictEqual(addLineNumbers('a\r\nb\r\n', 3), '3: a\r\n4: b\r\n')
+
+    const mdSnippet = formatFileBlock('src/app.ts', 'typescript', 'const a = 1;\nconst b = 2;', 'lines 10-11', {
+      showLineNumbers: true
+    })
+    assert.strictEqual(
+      mdSnippet,
+      'File: src/app.ts (lines 10-11)\n\n```typescript\n10: const a = 1;\n11: const b = 2;\n```\n'
+    )
+  })
+
+  it('builds deterministic ASCII directory trees with directories first and deduplication', () => {
+    assert.strictEqual(buildDirectoryTree([]), '')
+    assert.strictEqual(buildDirectoryTree(['README.md']), '└── README.md')
+
+    const tree = buildDirectoryTree(['src/b.ts', 'README.md', 'src/a.ts', 'src\\utils\\helper.ts', 'src/a.ts'])
+    assert.strictEqual(
+      tree,
+      ['├── src/', '│   ├── utils/', '│   │   └── helper.ts', '│   ├── a.ts', '│   └── b.ts', '└── README.md'].join(
+        '\n'
+      )
+    )
+  })
+
+  it('formats single snippet document identically to legacy Markdown under defaults and emits full XML when configured', () => {
+    const legacy = formatFileBlock('src/app.ts', 'typescript', 'const x = 1;', 'line 7')
+    const defaultDoc = formatSingleBlockDocument('src/app.ts', 'typescript', 'const x = 1;', 'line 7')
+    assert.strictEqual(defaultDoc, legacy)
+
+    const xmlDoc = formatSingleBlockDocument('src/app.ts', 'typescript', 'const x = 1;\nconst y = 2;', 'lines 7-8', {
+      outputStyle: 'xml',
+      includeDirectoryTree: true,
+      showLineNumbers: true,
+      headerInstructions: 'Focus on <performance> & safety.'
+    })
+    assert.ok(xmlDoc.startsWith('<blockclip>\n'))
+    assert.ok(xmlDoc.includes('<instruction>\nFocus on &lt;performance&gt; &amp; safety.\n</instruction>'))
+    assert.ok(xmlDoc.includes('<file_summary>\n'))
+    assert.ok(xmlDoc.includes('<directory_structure>\n└── src/\n    └── app.ts\n</directory_structure>'))
+    assert.ok(
+      xmlDoc.includes(
+        '<file path="src/app.ts" line_range="lines 7-8">\n<![CDATA[\n7: const x = 1;\n8: const y = 2;\n]]>\n</file>'
+      )
+    )
+    assert.ok(xmlDoc.endsWith('\n</files>\n</blockclip>\n'))
+  })
+
+  it('accounts for headers, directory tree, XML wrappers, and line numbers against maxLength', () => {
+    const options = {
+      outputStyle: 'xml' as const,
+      includeDirectoryTree: true,
+      showLineNumbers: true,
+      headerInstructions: 'Review carefully.'
+    }
+    const block1 = formatFileBlock('src/a.ts', 'typescript', 'const a = 1;', undefined, options)
+    const block2 = formatFileBlock('src/b.ts', 'typescript', 'const b = 2;', undefined, options)
+
+    const fullBuilder = new OutputDocumentBuilder(Number.MAX_SAFE_INTEGER, options)
+    assert.strictEqual(fullBuilder.tryAdd('src/a.ts', block1), true)
+    assert.strictEqual(fullBuilder.tryAdd('src/b.ts', block2), true)
+    const fullOutput = fullBuilder.build()
+
+    const oneFileBuilder = new OutputDocumentBuilder(Number.MAX_SAFE_INTEGER, options)
+    assert.strictEqual(oneFileBuilder.tryAdd('src/a.ts', block1), true)
+    const oneFileOutput = oneFileBuilder.build()
+
+    // Exact budget for 1 file -> 2nd file rejected, total length <= budget, tree only contains a.ts
+    const limitedBuilder = new OutputDocumentBuilder(oneFileOutput.length, options)
+    assert.strictEqual(limitedBuilder.tryAdd('src/a.ts', block1), true)
+    assert.strictEqual(limitedBuilder.tryAdd('src/b.ts', block2), false)
+    const limitedOutput = limitedBuilder.build()
+    assert.strictEqual(limitedOutput.length, oneFileOutput.length)
+    assert.ok(limitedOutput.includes('a.ts'))
+    assert.ok(!limitedOutput.includes('b.ts'))
+
+    // Budget 1 char smaller than 1 file -> 0 files accepted
+    const tooSmallBuilder = new OutputDocumentBuilder(oneFileOutput.length - 1, options)
+    assert.strictEqual(tooSmallBuilder.tryAdd('src/a.ts', block1), false)
+    assert.strictEqual(tooSmallBuilder.count(), 0)
+    assert.strictEqual(tooSmallBuilder.build(), '')
+
+    // Exact budget for both files -> both accepted
+    const exactBothBuilder = new OutputDocumentBuilder(fullOutput.length, options)
+    assert.strictEqual(exactBothBuilder.tryAdd('src/a.ts', block1), true)
+    assert.strictEqual(exactBothBuilder.tryAdd('src/b.ts', block2), true)
+    assert.strictEqual(exactBothBuilder.build(), fullOutput)
   })
 })

@@ -432,4 +432,102 @@ describe('ClipStackStore', () => {
     assert.strictEqual(exactTwoWithSep.stoppedEarly, false)
     assert.strictEqual(exactTwoWithSep.content.length, 55)
   })
+
+  it('formats ClipStackStore items in XML mode with tree, line numbers, instructions, binary tags, and size budget', async () => {
+    const store = new ClipStackStore()
+    store.addItems([
+      {
+        id: '1',
+        fsPath: '/proj/src/app.ts',
+        relativePath: 'src/app.ts',
+        language: 'typescript',
+        isSnippet: false,
+        previewText: 'app',
+        addedAt: 1
+      },
+      {
+        id: '2',
+        fsPath: '/proj/src/app.ts#s1',
+        relativePath: 'src/app.ts',
+        language: 'typescript',
+        isSnippet: true,
+        lineRange: 'lines 20-21',
+        snippetContent: 'const end = "</file>";\nconst cdata = "]]>";',
+        previewText: 'snippet',
+        addedAt: 2
+      },
+      {
+        id: '3',
+        fsPath: '/proj/assets/logo.png',
+        relativePath: 'assets/logo.png',
+        language: 'plaintext',
+        isSnippet: false,
+        previewText: 'logo',
+        addedAt: 3
+      }
+    ])
+
+    const xmlOptions = {
+      outputStyle: 'xml' as const,
+      includeDirectoryTree: true,
+      showLineNumbers: true,
+      headerInstructions: 'Summarize bugs & fixes.'
+    }
+
+    const res = await store.formatAll(
+      async () => ({ status: 'ok', content: 'export const a = 1;\nexport const b = 2;' }),
+      undefined,
+      { formatOptions: xmlOptions }
+    )
+
+    assert.strictEqual(res.processedCount, 3)
+    assert.strictEqual(res.stoppedEarly, false)
+    assert.ok(res.content.startsWith('<blockclip>\n'))
+    assert.ok(res.content.includes('<instruction>\nSummarize bugs &amp; fixes.\n</instruction>'))
+    assert.ok(res.content.includes('<file_summary>\n'))
+    assert.ok(
+      res.content.includes(
+        '<directory_structure>\n├── assets/\n│   └── logo.png\n└── src/\n    └── app.ts\n</directory_structure>'
+      )
+    )
+    assert.ok(
+      res.content.includes(
+        '<file path="src/app.ts">\n<![CDATA[\n1: export const a = 1;\n2: export const b = 2;\n]]>\n</file>'
+      )
+    )
+    assert.ok(
+      res.content.includes(
+        '<file path="src/app.ts" line_range="lines 20-21">\n<![CDATA[\n20: const end = "</file>";\n21: const cdata = "]]]]><![CDATA[>";\n]]>\n</file>'
+      )
+    )
+    assert.ok(res.content.includes('<file path="assets/logo.png" binary="true" />'))
+    assert.ok(res.content.endsWith('\n</files>\n</blockclip>\n'))
+
+    // Markdown mode with tree & instructions
+    const mdRes = await store.formatAll(async () => ({ status: 'ok', content: 'export const a = 1;' }), undefined, {
+      formatOptions: {
+        outputStyle: 'markdown',
+        includeDirectoryTree: true,
+        showLineNumbers: true,
+        headerInstructions: 'Analyze these files.'
+      }
+    })
+    assert.strictEqual(mdRes.processedCount, 3)
+    assert.ok(
+      mdRes.content.startsWith('# Instructions\n\nAnalyze these files.\n\n---\n\nDirectory Structure\n\n```text\n')
+    )
+    assert.ok(mdRes.content.includes('1: export const a = 1;'))
+    assert.ok(mdRes.content.includes('20: const end = "</file>";'))
+
+    // Enforce tight size budget with XML + tree + instructions
+    const budget = res.content.length - 10
+    const truncated = await store.formatAll(
+      async () => ({ status: 'ok', content: 'export const a = 1;\nexport const b = 2;' }),
+      budget,
+      { formatOptions: xmlOptions }
+    )
+    assert.strictEqual(truncated.stoppedEarly, true)
+    assert.ok(truncated.processedCount < 3)
+    assert.ok(truncated.content.length <= budget)
+  })
 })

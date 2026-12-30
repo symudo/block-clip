@@ -1,6 +1,12 @@
 {
   "extension.description": "将文件内容及其相对路径复制到剪贴板",
   "config.maxContentSizeMB.description": "允许复制到剪贴板的最大文本总大小（单位：MB）。设为 0 表示不限制上限。",
+  "config.outputStyle.description": "复制内容的输出格式样式。",
+  "config.outputStyle.markdown.description": "Markdown 代码块格式（默认，完全兼容配套油猴脚本）。",
+  "config.outputStyle.xml.description": "结构化 XML 文档，包含 <file_summary>、可选 <directory_structure>、<files> 及可选 <instruction>。",
+  "config.includeDirectoryTree.description": "在文件内容前附带所有已复制文件的 ASCII 目录树。",
+  "config.showLineNumbers.description": "为每行代码添加从 1 开始的行号前缀。",
+  "config.headerInstructions.description": "可选的提示词指令，非空时将附加在复制输出的顶部。",
   "command.copySelection": "复制选中代码",
   "command.copyCode": "复制文件代码",
   "command.copyFolderCode": "复制文件夹代码",

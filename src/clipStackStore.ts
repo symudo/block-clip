@@ -1,10 +1,12 @@
 import {
-  BLOCK_SEPARATOR,
+  formatBinaryBlock,
   formatFileBlock,
   isBinaryFile,
   MAX_CONTENT_LENGTH,
+  normalizeOutputFormatOptions,
   normalizePathKey,
-  sanitizeForClipboard
+  OutputDocumentBuilder,
+  type OutputFormatOptions
 } from './formatter'
 
 export interface StackEntry {
@@ -37,6 +39,7 @@ export interface FormatAllResult {
 export interface FormatAllOptions<T> {
   isCancelled?: () => boolean
   onProgress?: (processed: number, total: number, item: T) => void
+  formatOptions?: Partial<OutputFormatOptions>
 }
 
 export class ClipStackStore<T extends StackEntry = StackEntry> {
@@ -136,8 +139,8 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
   ): Promise<FormatAllResult> {
     // 拷贝快照，防止异步读盘期间暂存栈被修改/清空导致遍历越界
     const itemsSnapshot = [...this.items]
-    const formattedBlocks: string[] = []
-    let currentLength = 0
+    const formatOptions = normalizeOutputFormatOptions(options?.formatOptions)
+    const builder = new OutputDocumentBuilder(maxLength, formatOptions)
     let stoppedEarly = false
     let skippedMissingCount = 0
     let firstProcessedPath: string | undefined
@@ -157,8 +160,7 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
       const item = itemsSnapshot[i]
       options?.onProgress?.(i + 1, total, item)
 
-      const separatorLength = formattedBlocks.length > 0 ? BLOCK_SEPARATOR.length : 0
-      const remaining = maxLength - currentLength - separatorLength
+      const remaining = builder.getRemainingBudgetForNextItem()
       if (remaining <= 0) {
         stoppedEarly = true
         break
@@ -166,9 +168,15 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
 
       let block: string
       if (!item.isSnippet && isBinaryFile(item.fsPath)) {
-        block = `File: ${item.relativePath}\n`
+        block = formatBinaryBlock(item.relativePath, formatOptions)
       } else if (item.isSnippet) {
-        block = formatFileBlock(item.relativePath, item.language, item.snippetContent ?? '', item.lineRange)
+        block = formatFileBlock(
+          item.relativePath,
+          item.language,
+          item.snippetContent ?? '',
+          item.lineRange,
+          formatOptions
+        )
       } else {
         const readResult = await readFileContent(item, remaining)
         if (options?.isCancelled?.()) {
@@ -190,11 +198,11 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
         }
         block =
           readResult.status === 'binary'
-            ? `File: ${item.relativePath}\n`
-            : formatFileBlock(item.relativePath, item.language, readResult.content, item.lineRange)
+            ? formatBinaryBlock(item.relativePath, formatOptions)
+            : formatFileBlock(item.relativePath, item.language, readResult.content, item.lineRange, formatOptions)
       }
 
-      if (block.length > remaining) {
+      if (!builder.tryAdd(item.relativePath, block)) {
         stoppedEarly = true
         break
       }
@@ -202,14 +210,11 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
       if (!firstProcessedPath) {
         firstProcessedPath = item.fsPath
       }
-      formattedBlocks.push(block)
-      currentLength += separatorLength + block.length
     }
 
-    const finalContent = sanitizeForClipboard(formattedBlocks.join(BLOCK_SEPARATOR))
     return {
-      content: finalContent,
-      processedCount: formattedBlocks.length,
+      content: builder.build(),
+      processedCount: builder.count(),
       stoppedEarly,
       skippedMissingCount,
       firstProcessedPath,
