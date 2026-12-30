@@ -42,12 +42,28 @@
         "title": "%command.addToStack%"
       },
       {
+        "command": "copy-code-with-path.addAllOpenTabs",
+        "title": "%command.addAllOpenTabs%"
+      },
+      {
         "command": "copy-code-with-path.copyStack",
         "title": "%command.copyStack%"
       },
       {
         "command": "copy-code-with-path.manageStack",
         "title": "%command.manageStack%"
+      },
+      {
+        "command": "copy-code-with-path.saveBundle",
+        "title": "%command.saveBundle%"
+      },
+      {
+        "command": "copy-code-with-path.loadBundle",
+        "title": "%command.loadBundle%"
+      },
+      {
+        "command": "copy-code-with-path.deleteBundle",
+        "title": "%command.deleteBundle%"
       },
       {
         "command": "copy-code-with-path.popFromStack",
@@ -96,12 +112,28 @@
           "group": "1_action@1"
         },
         {
-          "command": "copy-code-with-path.copyStack",
+          "command": "copy-code-with-path.addAllOpenTabs",
           "group": "1_action@2"
+        },
+        {
+          "command": "copy-code-with-path.copyStack",
+          "group": "1_action@3"
         },
         {
           "command": "copy-code-with-path.manageStack",
           "group": "2_manage@1"
+        },
+        {
+          "command": "copy-code-with-path.saveBundle",
+          "group": "2_bundles@1"
+        },
+        {
+          "command": "copy-code-with-path.loadBundle",
+          "group": "2_bundles@2"
+        },
+        {
+          "command": "copy-code-with-path.deleteBundle",
+          "group": "2_bundles@3"
         },
         {
           "command": "copy-code-with-path.popFromStack",

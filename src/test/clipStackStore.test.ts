@@ -432,4 +432,102 @@ describe('ClipStackStore', () => {
     assert.strictEqual(exactTwoWithSep.stoppedEarly, false)
     assert.strictEqual(exactTwoWithSep.content.length, 55)
   })
+
+  it('serializes and hydrates stack entries while excluding untitled and malformed records', () => {
+    const store = new ClipStackStore()
+    store.addItems([
+      {
+        id: '/proj/a.ts',
+        fsPath: '/proj/a.ts',
+        relativePath: 'a.ts',
+        language: 'typescript',
+        isSnippet: false,
+        previewText: 'Whole file',
+        addedAt: 100
+      },
+      {
+        id: 'untitled:Untitled-1',
+        fsPath: 'untitled:Untitled-1',
+        relativePath: 'Untitled-1',
+        language: 'plaintext',
+        isSnippet: false,
+        previewText: 'Unsaved',
+        addedAt: 101
+      },
+      {
+        id: '/proj/b.ts#1',
+        fsPath: '/proj/b.ts',
+        relativePath: 'b.ts',
+        language: 'typescript',
+        isSnippet: true,
+        lineRange: 'lines 3-7',
+        snippetContent: 'export const b = 2;',
+        previewText: 'export const b = 2;',
+        addedAt: 102
+      }
+    ])
+
+    const serialized = store.serializeEntries()
+    assert.strictEqual(serialized.length, 2)
+    assert.strictEqual(serialized[0].fsPath, '/proj/a.ts')
+    assert.strictEqual(serialized[1].isSnippet, true)
+    assert.strictEqual(serialized[1].snippetContent, 'export const b = 2;')
+
+    const restored = new ClipStackStore()
+    const hydratedCount = restored.hydrate(
+      [...serialized, null, { fsPath: '' }, { fsPath: 'untitled:Untitled-2' }, 'bad'],
+      (entry) => {
+        if (!entry.isSnippet && entry.fsPath.includes('missing')) {
+          return null
+        }
+        return entry
+      }
+    )
+
+    assert.strictEqual(hydratedCount, 2)
+    assert.strictEqual(restored.count(), 2)
+    assert.strictEqual(restored.getItems()[0].fsPath, '/proj/a.ts')
+    assert.strictEqual(restored.getItems()[1].lineRange, 'lines 3-7')
+  })
+
+  it('replaces items cleanly and skips missing files during hydration callback', () => {
+    const store = new ClipStackStore()
+    store.addItem({
+      id: 'old',
+      fsPath: '/proj/old.ts',
+      relativePath: 'old.ts',
+      language: 'typescript',
+      isSnippet: false,
+      previewText: 'old',
+      addedAt: 1
+    })
+
+    const count = store.hydrate(
+      [
+        {
+          id: '/proj/deleted.ts',
+          fsPath: '/proj/deleted.ts',
+          relativePath: 'deleted.ts',
+          language: 'typescript',
+          isSnippet: false,
+          previewText: 'deleted',
+          addedAt: 2
+        },
+        {
+          id: '/proj/kept.ts',
+          fsPath: '/proj/kept.ts',
+          relativePath: 'kept.ts',
+          language: 'typescript',
+          isSnippet: false,
+          previewText: 'kept',
+          addedAt: 3
+        }
+      ],
+      (entry) => (entry.fsPath.includes('deleted') ? null : entry)
+    )
+
+    assert.strictEqual(count, 1)
+    assert.strictEqual(store.count(), 1)
+    assert.strictEqual(store.getItems()[0].fsPath, '/proj/kept.ts')
+  })
 })

@@ -121,6 +121,96 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
     this.items = []
   }
 
+  public replaceItems(newItems: T[]): number {
+    this.items = []
+    return this.addItems(newItems)
+  }
+
+  public serializeEntries(filter?: (item: T) => boolean): StackEntry[] {
+    const serialized: StackEntry[] = []
+    for (const item of this.items) {
+      if (filter && !filter(item)) {
+        continue
+      }
+      if (!item.fsPath || item.fsPath.startsWith('untitled:')) {
+        continue
+      }
+      const entry: StackEntry = {
+        id: item.id,
+        fsPath: item.fsPath,
+        relativePath: item.relativePath,
+        language: item.language,
+        isSnippet: item.isSnippet,
+        previewText: item.previewText,
+        addedAt: item.addedAt
+      }
+      if (item.lineRange !== undefined) {
+        entry.lineRange = item.lineRange
+      }
+      if (item.snippetContent !== undefined) {
+        entry.snippetContent = item.snippetContent
+      }
+      serialized.push(entry)
+    }
+    return serialized
+  }
+
+  public static parseSerializedEntries(raw: unknown): StackEntry[] {
+    if (!Array.isArray(raw)) {
+      return []
+    }
+    const entries: StackEntry[] = []
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') {
+        continue
+      }
+      const record = item as Record<string, unknown>
+      const fsPath = typeof record.fsPath === 'string' ? record.fsPath.trim() : ''
+      if (!fsPath || fsPath.startsWith('untitled:')) {
+        continue
+      }
+      const isSnippet = record.isSnippet === true
+      const id = typeof record.id === 'string' && record.id.trim().length > 0 ? record.id : normalizePathKey(fsPath)
+      const relativePath =
+        typeof record.relativePath === 'string' && record.relativePath.trim().length > 0 ? record.relativePath : fsPath
+      const language =
+        typeof record.language === 'string' && record.language.trim().length > 0 ? record.language : 'plaintext'
+      const previewText = typeof record.previewText === 'string' ? record.previewText : ''
+      const addedAt =
+        typeof record.addedAt === 'number' && Number.isFinite(record.addedAt) ? record.addedAt : Date.now()
+
+      const entry: StackEntry = {
+        id,
+        fsPath,
+        relativePath,
+        language,
+        isSnippet,
+        previewText,
+        addedAt
+      }
+      if (typeof record.lineRange === 'string' && record.lineRange.trim().length > 0) {
+        entry.lineRange = record.lineRange
+      }
+      if (isSnippet) {
+        entry.snippetContent = typeof record.snippetContent === 'string' ? record.snippetContent : ''
+      }
+      entries.push(entry)
+    }
+    return entries
+  }
+
+  public hydrate(raw: unknown, mapEntry: (entry: StackEntry) => T | null | undefined): number {
+    const parsed = ClipStackStore.parseSerializedEntries(raw)
+    const hydrated: T[] = []
+    for (const entry of parsed) {
+      const mapped = mapEntry(entry)
+      if (mapped) {
+        hydrated.push(mapped)
+      }
+    }
+    return this.replaceItems(hydrated)
+  }
+
   public getItems(): T[] {
     return [...this.items]
   }

@@ -19,8 +19,7 @@ class ManageStackAction : AnAction(), DumbAware {
 
     override fun update(e: AnActionEvent) {
         val project = e.project
-        val count = if (project != null && !project.isDisposed) ClipStackService.getInstance(project).count() else 0
-        e.presentation.isEnabled = count > 0
+        e.presentation.isEnabled = project != null && !project.isDisposed
         e.presentation.text = BlockClipBundle.message("action.ManageStack.text")
     }
 
@@ -33,21 +32,36 @@ class ManageStackAction : AnAction(), DumbAware {
         fun showManagePopup(project: Project) {
             val stackService = ClipStackService.getInstance(project)
             val items = stackService.getItems()
+            val bundles = BundleActionHelper.loadBundlesWithWarning(project) ?: emptyList()
 
-            if (items.isEmpty()) {
-                notify(project, BlockClipBundle.message("notification.stack.empty"), NotificationType.WARNING)
-                return
-            }
-
-            data class PopupEntry(val title: String, val item: ClipItem?, val actionId: String? = null)
+            data class PopupEntry(
+                val title: String,
+                val item: ClipItem? = null,
+                val bundle: BundleStore.ClipBundle? = null,
+                val actionId: String? = null
+            )
 
             val entries = mutableListOf<PopupEntry>()
-            entries.add(PopupEntry(BlockClipBundle.message("action.CopyStack.text"), null, "copy"))
-            entries.add(PopupEntry(BlockClipBundle.message("action.ClearStack.text"), null, "clear"))
+            if (items.isNotEmpty()) {
+                entries.add(PopupEntry(BlockClipBundle.message("action.CopyStack.text"), actionId = "copy"))
+                entries.add(PopupEntry(BlockClipBundle.message("action.SaveBundle.text"), actionId = "saveBundle"))
+                entries.add(PopupEntry(BlockClipBundle.message("action.ClearStack.text"), actionId = "clear"))
+            }
+            entries.add(PopupEntry(BlockClipBundle.message("action.AddAllOpenTabs.text"), actionId = "addOpenTabs"))
+
+            for (bundle in bundles) {
+                val bundleCount = BlockClipBundle.message("label.item.count", bundle.entries.size)
+                entries.add(
+                    PopupEntry(
+                        title = "${BlockClipBundle.message("label.bundle.prefix")} ${bundle.name} ($bundleCount)",
+                        bundle = bundle
+                    )
+                )
+            }
 
             items.forEachIndexed { index, item ->
                 val tag = if (item.isSnippet) "(${item.lineRange})" else "(${BlockClipBundle.message("label.whole.file")})"
-                entries.add(PopupEntry("${index + 1}. ${item.relativePath} $tag - ${item.previewText}", item))
+                entries.add(PopupEntry("${index + 1}. ${item.relativePath} $tag - ${item.previewText}", item = item))
             }
 
             val step = object : BaseListPopupStep<PopupEntry>(
@@ -56,18 +70,25 @@ class ManageStackAction : AnAction(), DumbAware {
             ) {
                 override fun getTextFor(value: PopupEntry): String = value.title
 
-                // 必须覆写 hasSubstep，否则 IntelliJ Popup 框架不会展开二级“跳转 / 删除”子菜单
-                override fun hasSubstep(selectedValue: PopupEntry?): Boolean = selectedValue?.item != null
+                // 必须覆写 hasSubstep，否则 IntelliJ Popup 框架不会展开二级子菜单
+                override fun hasSubstep(selectedValue: PopupEntry?): Boolean =
+                    selectedValue?.item != null || selectedValue?.bundle != null
 
                 override fun onChosen(selectedValue: PopupEntry?, finalChoice: Boolean): PopupStep<*>? {
                     if (selectedValue == null) return FINAL_CHOICE
+
+                    if (selectedValue.bundle != null) {
+                        return BundleActionHelper.createBundleActionSubstep(project, selectedValue.bundle)
+                    }
 
                     if (selectedValue.item == null) {
                         return doFinalStep {
                             if (project.isDisposed) return@doFinalStep
                             when (selectedValue.actionId) {
                                 "copy" -> CopyStackAction.executeCopyStack(project)
+                                "saveBundle" -> BundleActionHelper.executeSaveBundle(project)
                                 "clear" -> ClearStackAction.executeClearStack(project)
+                                "addOpenTabs" -> AddAllOpenTabsAction.executeAddAllOpenTabs(project)
                             }
                         }
                     }

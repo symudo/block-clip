@@ -7,8 +7,12 @@
   "submenu.clipStack": "代码暂存栈",
   "command.addSelectionToStack": "加入选中代码到暂存栈",
   "command.addToStack": "加入文件/文件夹到暂存栈",
+  "command.addAllOpenTabs": "加入所有打开的标签页到暂存栈",
   "command.copyStack": "复制暂存栈中的所有代码",
   "command.manageStack": "管理暂存栈...",
+  "command.saveBundle": "将暂存栈保存为命名包...",
+  "command.loadBundle": "从命名包加载到暂存栈...",
+  "command.deleteBundle": "删除命名包...",
   "command.popFromStack": "撤销最后一条暂存项",
   "command.removeFromStack": "从暂存栈移除文件/文件夹相关项",
   "command.clearStack": "清空暂存栈"

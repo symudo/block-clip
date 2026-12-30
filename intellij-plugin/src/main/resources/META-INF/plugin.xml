@@ -76,6 +76,9 @@
                     text="Add to Clip Stack">
                 <keyboard-shortcut keymap="$default" first-keystroke="alt shift S"/>
             </action>
+            <action id="com.symudo.blockclip.AddAllOpenTabsAction"
+                    class="com.symudo.blockclip.AddAllOpenTabsAction"
+                    text="Add All Open Tabs to Clip Stack"/>
             <action id="com.symudo.blockclip.CopyStackAction"
                     class="com.symudo.blockclip.CopyStackAction"
                     text="Copy All in Clip Stack">
@@ -85,6 +88,16 @@
             <action id="com.symudo.blockclip.ManageStackAction"
                     class="com.symudo.blockclip.ManageStackAction"
                     text="Manage Clip Stack..."/>
+            <action id="com.symudo.blockclip.SaveBundleAction"
+                    class="com.symudo.blockclip.SaveBundleAction"
+                    text="Save Clip Stack as Named Bundle..."/>
+            <action id="com.symudo.blockclip.LoadBundleAction"
+                    class="com.symudo.blockclip.LoadBundleAction"
+                    text="Load Named Bundle..."/>
+            <action id="com.symudo.blockclip.DeleteBundleAction"
+                    class="com.symudo.blockclip.DeleteBundleAction"
+                    text="Delete Named Bundle..."/>
+            <separator/>
             <action id="com.symudo.blockclip.PopStackAction"
                     class="com.symudo.blockclip.PopStackAction"
                     text="Pop Last Item"/>

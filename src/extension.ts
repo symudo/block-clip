@@ -2,7 +2,15 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import ignore from 'ignore'
 import * as vscode from 'vscode'
-import { ClipStackManager } from './clipStack'
+import {
+  type ClipBundle,
+  createBundleEntriesFromStack,
+  deleteWorkspaceBundle,
+  readWorkspaceBundles,
+  resolveWorkspacePath,
+  saveWorkspaceBundle
+} from './bundleStore'
+import { type ClipItem, ClipStackManager } from './clipStack'
 import {
   BLOCK_SEPARATOR,
   DEFAULT_MAX_CONTENT_SIZE_MB,
@@ -18,6 +26,7 @@ import {
   sanitizeForClipboard
 } from './formatter'
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
+import { collectOpenFileTabUris } from './openTabs'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
 
 interface ProcessUrisResult {
@@ -603,8 +612,251 @@ async function copyMixedTargetUris(targetUris: vscode.Uri[]): Promise<void> {
   }
 }
 
+function getPrimaryWorkspaceFolder(): vscode.WorkspaceFolder | undefined {
+  const folders = vscode.workspace.workspaceFolders
+  if (!folders || folders.length === 0) {
+    return undefined
+  }
+  if (folders.length === 1) {
+    return folders[0]
+  }
+  const activeUri = vscode.window.activeTextEditor?.document.uri
+  if (activeUri) {
+    const activeFolder = vscode.workspace.getWorkspaceFolder(activeUri)
+    if (activeFolder) {
+      return activeFolder
+    }
+  }
+  return folders[0]
+}
+
+async function hydrateBundleToClipItems(
+  workspaceFolder: vscode.WorkspaceFolder,
+  bundle: ClipBundle
+): Promise<{ items: ClipItem[]; skippedMissingCount: number }> {
+  const now = Date.now()
+  const wholeFilePreview = vscode.l10n.t('Whole file content')
+  const items: ClipItem[] = []
+  let skippedMissingCount = 0
+
+  for (let i = 0; i < bundle.entries.length; i++) {
+    const entry = bundle.entries[i]
+    const fsPath = resolveWorkspacePath(workspaceFolder.uri.fsPath, entry.path)
+    if (!fsPath) {
+      skippedMissingCount++
+      continue
+    }
+    const uri = vscode.Uri.file(fsPath)
+    const relPath = getRelativePath(uri, workspaceFolder)
+
+    if (!entry.isSnippet) {
+      try {
+        const stat = await vscode.workspace.fs.stat(uri)
+        if ((stat.type & vscode.FileType.File) === 0) {
+          skippedMissingCount++
+          continue
+        }
+      } catch {
+        skippedMissingCount++
+        continue
+      }
+      const openDoc = findOpenDocument(uri)
+      const lang = getLanguage(uri.fsPath, openDoc?.languageId)
+      items.push({
+        id: normalizePathKey(uri.fsPath),
+        uri,
+        fsPath: uri.fsPath,
+        relativePath: relPath,
+        language: lang,
+        isSnippet: false,
+        previewText: wholeFilePreview,
+        addedAt: now + i
+      })
+    } else {
+      const lang = entry.language ?? getLanguage(uri.fsPath)
+      const snippetContent = entry.snippetContent ?? ''
+      const previewText = entry.previewText ?? snippetContent.trim().replace(/\s+/g, ' ').substring(0, 60)
+      items.push({
+        id: `${uri.fsPath}#${now + i}#${Math.random().toString(36).substring(2, 7)}`,
+        uri,
+        fsPath: uri.fsPath,
+        relativePath: relPath,
+        language: lang,
+        isSnippet: true,
+        lineRange: entry.lineRange,
+        snippetContent,
+        previewText,
+        addedAt: now + i
+      })
+    }
+  }
+
+  return { items, skippedMissingCount }
+}
+
+async function copyBundleDirectly(
+  stackManager: ClipStackManager,
+  workspaceFolder: vscode.WorkspaceFolder,
+  bundle: ClipBundle
+): Promise<void> {
+  const { items, skippedMissingCount: missingOnResolve } = await hydrateBundleToClipItems(workspaceFolder, bundle)
+  if (items.length === 0) {
+    vscode.window.showWarningMessage(vscode.l10n.t("No readable files remain in bundle '{0}'.", bundle.name))
+    return
+  }
+
+  const { sizeMB, maxLength } = getMaxContentConfig()
+  const {
+    content: finalContent,
+    processedCount,
+    stoppedEarly,
+    skippedMissingCount: missingOnRead,
+    cancelled
+  } = items.length > 1
+    ? await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: vscode.l10n.t("Formatting and copying bundle '{0}'...", bundle.name),
+          cancellable: true
+        },
+        (progress, token) => {
+          const reportItem = createItemProgressCallback(progress)
+          return stackManager.formatItems(items, maxLength, {
+            isCancelled: () => token.isCancellationRequested,
+            onProgress: (current, total, item) => reportItem(current, total, path.basename(item.relativePath))
+          })
+        }
+      )
+    : await stackManager.formatItems(items, maxLength)
+
+  if (cancelled) {
+    return
+  }
+
+  const totalSkippedMissing = missingOnResolve + missingOnRead
+  if (processedCount === 0) {
+    vscode.window.showWarningMessage(
+      stoppedEarly
+        ? vscode.l10n.t('No items copied from clip stack. Content exceeds the {0}MB limit.', sizeMB)
+        : vscode.l10n.t("No readable files remain in bundle '{0}'.", bundle.name)
+    )
+    return
+  }
+
+  await vscode.env.clipboard.writeText(finalContent)
+  const contentStats = formatStats(finalContent)
+  if (stoppedEarly) {
+    vscode.window.showWarningMessage(
+      vscode.l10n.t(
+        "Copied {1} item(s) from bundle '{0}' [{2}]. Some were skipped due to size limits.",
+        bundle.name,
+        processedCount,
+        contentStats
+      )
+    )
+  } else if (totalSkippedMissing > 0) {
+    vscode.window.showWarningMessage(
+      vscode.l10n.t(
+        "Copied {1} item(s) from bundle '{0}' [{2}]. Skipped {3} missing file(s).",
+        bundle.name,
+        processedCount,
+        contentStats,
+        totalSkippedMissing
+      )
+    )
+  } else {
+    vscode.window.showInformationMessage(
+      vscode.l10n.t("Copied bundle '{0}' ({1} item(s)) [{2}]!", bundle.name, processedCount, contentStats)
+    )
+  }
+}
+
+async function loadBundleIntoStack(
+  stackManager: ClipStackManager,
+  workspaceFolder: vscode.WorkspaceFolder,
+  bundle: ClipBundle,
+  mode: 'replace' | 'append'
+): Promise<void> {
+  const { items, skippedMissingCount } = await hydrateBundleToClipItems(workspaceFolder, bundle)
+  if (items.length === 0) {
+    vscode.window.showWarningMessage(vscode.l10n.t("No readable files remain in bundle '{0}'.", bundle.name))
+    return
+  }
+
+  const loadedCount = mode === 'replace' ? stackManager.replaceItems(items) : stackManager.addItems(items)
+  if (skippedMissingCount > 0) {
+    vscode.window.showWarningMessage(
+      vscode.l10n.t(
+        "Loaded {1} item(s) from bundle '{0}' (skipped {2} missing file(s)). Total: {3} item(s).",
+        bundle.name,
+        loadedCount,
+        skippedMissingCount,
+        stackManager.count()
+      )
+    )
+  } else {
+    vscode.window.showInformationMessage(
+      vscode.l10n.t(
+        "Loaded {1} item(s) from bundle '{0}'. Total: {2} item(s).",
+        bundle.name,
+        loadedCount,
+        stackManager.count()
+      )
+    )
+  }
+}
+
+async function promptBundleAction(
+  stackManager: ClipStackManager,
+  workspaceFolder: vscode.WorkspaceFolder,
+  bundle: ClipBundle
+): Promise<void> {
+  interface BundleModeItem extends vscode.QuickPickItem {
+    mode: 'replace' | 'append' | 'copy' | 'delete'
+  }
+  const picked = await vscode.window.showQuickPick<BundleModeItem>(
+    [
+      {
+        label: `$(replace-all) ${vscode.l10n.t('Replace Active Clip Stack')}`,
+        mode: 'replace'
+      },
+      {
+        label: `$(add) ${vscode.l10n.t('Append to Active Clip Stack')}`,
+        mode: 'append'
+      },
+      {
+        label: `$(copy) ${vscode.l10n.t('Copy Bundle Directly to Clipboard')}`,
+        mode: 'copy'
+      },
+      {
+        label: `$(trash) ${vscode.l10n.t('Delete Bundle')}`,
+        mode: 'delete'
+      }
+    ],
+    {
+      title: vscode.l10n.t("Bundle '{0}' ({1} item(s))", bundle.name, bundle.entries.length),
+      placeHolder: vscode.l10n.t('Choose an action for this bundle')
+    }
+  )
+  if (!picked) {
+    return
+  }
+  if (picked.mode === 'replace' || picked.mode === 'append') {
+    await loadBundleIntoStack(stackManager, workspaceFolder, bundle, picked.mode)
+  } else if (picked.mode === 'copy') {
+    await copyBundleDirectly(stackManager, workspaceFolder, bundle)
+  } else if (picked.mode === 'delete') {
+    const res = await deleteWorkspaceBundle(workspaceFolder.uri.fsPath, bundle.name)
+    if (!res.ok) {
+      vscode.window.showWarningMessage(vscode.l10n.t('Failed to update .blockclip/bundles.json: {0}', res.message))
+    } else if (res.removed) {
+      vscode.window.showInformationMessage(vscode.l10n.t("Deleted bundle '{0}'.", bundle.name))
+    }
+  }
+}
+
 export function activate(context: vscode.ExtensionContext) {
-  const stackManager = ClipStackManager.getInstance()
+  const stackManager = ClipStackManager.getInstance(context.workspaceState)
 
   // 0. 直接复制选中代码片段（带相对路径与行号）
   const copySelectionCommand = vscode.commands.registerCommand('copy-code-with-path.copySelection', async () => {
@@ -960,6 +1212,7 @@ export function activate(context: vscode.ExtensionContext) {
         content: finalContent,
         processedCount,
         stoppedEarly,
+        skippedMissingCount,
         cancelled
       } = stackManager.count() > 1
         ? await vscode.window.withProgress(
@@ -1004,10 +1257,20 @@ export function activate(context: vscode.ExtensionContext) {
             ),
             clearBtn
           )
-        : vscode.window.showInformationMessage(
-            vscode.l10n.t('Copied all {0} item(s) from clip stack [{1}]!', processedCount, contentStats),
-            clearBtn
-          )
+        : skippedMissingCount > 0
+          ? vscode.window.showWarningMessage(
+              vscode.l10n.t(
+                'Copied {0} item(s) from clip stack [{1}]. Skipped {2} missing file(s).',
+                processedCount,
+                contentStats,
+                skippedMissingCount
+              ),
+              clearBtn
+            )
+          : vscode.window.showInformationMessage(
+              vscode.l10n.t('Copied all {0} item(s) from clip stack [{1}]!', processedCount, contentStats),
+              clearBtn
+            )
 
       promptPromise.then((choice) => {
         if (choice === clearBtn) {
@@ -1032,65 +1295,309 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.window.showInformationMessage(vscode.l10n.t('Cleared clip stack.'))
   })
 
-  // 8. 交互式查看与管理暂存栈 (QuickPick)
+  // 8. 一键将所有打开的编辑器标签加入暂存栈
+  const addAllOpenTabsCommand = vscode.commands.registerCommand('copy-code-with-path.addAllOpenTabs', async () => {
+    try {
+      const candidateUris = collectOpenFileTabUris(
+        vscode.window.tabGroups.all,
+        (input): input is vscode.TabInputText => input instanceof vscode.TabInputText
+      )
+
+      if (candidateUris.length === 0) {
+        vscode.window.showWarningMessage(vscode.l10n.t('No open workspace file tabs found.'))
+        return
+      }
+
+      const statResults = await Promise.allSettled(candidateUris.map((uri) => vscode.workspace.fs.stat(uri)))
+      const validUris: vscode.Uri[] = []
+      for (let i = 0; i < candidateUris.length; i++) {
+        const res = statResults[i]
+        if (res.status === 'fulfilled' && (res.value.type & vscode.FileType.File) !== 0) {
+          validUris.push(candidateUris[i])
+        }
+      }
+
+      if (validUris.length === 0) {
+        vscode.window.showWarningMessage(vscode.l10n.t('No open workspace file tabs found.'))
+        return
+      }
+
+      const now = Date.now()
+      const wholeFilePreview = vscode.l10n.t('Whole file content')
+      const itemsToAdd: ClipItem[] = validUris.map((uri) => {
+        const relPath = getRelativePath(uri)
+        const openDoc = findOpenDocument(uri)
+        const lang = getLanguage(uri.fsPath, openDoc?.languageId)
+        return {
+          id: normalizePathKey(uri.fsPath),
+          uri,
+          fsPath: uri.fsPath,
+          relativePath: relPath,
+          language: lang,
+          isSnippet: false,
+          previewText: wholeFilePreview,
+          addedAt: now
+        }
+      })
+
+      const addedUniqueCount = stackManager.addItems(itemsToAdd)
+      vscode.window.showInformationMessage(
+        vscode.l10n.t(
+          'Added {0} open tab(s) to clip stack. Total: {1} item(s).',
+          addedUniqueCount,
+          stackManager.count()
+        )
+      )
+    } catch (error) {
+      console.error(error)
+      const message = getErrorMessage(error)
+      vscode.window.showErrorMessage(vscode.l10n.t('Failed to add to clip stack: {0}', message))
+    }
+  })
+
+  // 9. 保存当前暂存栈为命名上下文包 (.blockclip/bundles.json)
+  const saveBundleCommand = vscode.commands.registerCommand('copy-code-with-path.saveBundle', async () => {
+    if (stackManager.count() === 0) {
+      vscode.window.showWarningMessage(vscode.l10n.t('Clip stack is empty. Add files or snippets first.'))
+      return
+    }
+    const workspaceFolder = getPrimaryWorkspaceFolder()
+    if (!workspaceFolder) {
+      vscode.window.showErrorMessage(vscode.l10n.t('Cannot determine the workspace folder.'))
+      return
+    }
+
+    const entries = createBundleEntriesFromStack(workspaceFolder.uri.fsPath, stackManager.getItems())
+    if (entries.length === 0) {
+      vscode.window.showWarningMessage(vscode.l10n.t('No workspace files in clip stack to save as a bundle.'))
+      return
+    }
+
+    const bundleName = await vscode.window.showInputBox({
+      title: vscode.l10n.t('Save Clip Stack as Named Bundle'),
+      prompt: vscode.l10n.t('Enter a name for this bundle (saved in .blockclip/bundles.json)'),
+      placeHolder: vscode.l10n.t('e.g., auth-flow'),
+      validateInput: (value) => (value.trim().length === 0 ? vscode.l10n.t('Bundle name cannot be empty.') : null)
+    })
+    if (!bundleName) {
+      return
+    }
+
+    const saveRes = await saveWorkspaceBundle(workspaceFolder.uri.fsPath, bundleName, entries)
+    if (!saveRes.ok) {
+      vscode.window.showWarningMessage(vscode.l10n.t('Failed to update .blockclip/bundles.json: {0}', saveRes.message))
+      return
+    }
+
+    vscode.window.showInformationMessage(
+      vscode.l10n.t("Saved bundle '{0}' with {1} item(s).", bundleName.trim(), entries.length)
+    )
+  })
+
+  // 10. 加载命名上下文包
+  const loadBundleCommand = vscode.commands.registerCommand('copy-code-with-path.loadBundle', async () => {
+    const workspaceFolder = getPrimaryWorkspaceFolder()
+    if (!workspaceFolder) {
+      vscode.window.showErrorMessage(vscode.l10n.t('Cannot determine the workspace folder.'))
+      return
+    }
+
+    const readRes = await readWorkspaceBundles(workspaceFolder.uri.fsPath)
+    if (readRes.status === 'error') {
+      vscode.window.showWarningMessage(vscode.l10n.t('Failed to read .blockclip/bundles.json: {0}', readRes.message))
+      return
+    }
+    if (readRes.bundles.length === 0) {
+      vscode.window.showInformationMessage(vscode.l10n.t('No saved bundles found in this workspace.'))
+      return
+    }
+
+    const picked = await vscode.window.showQuickPick(
+      readRes.bundles.map((b) => ({
+        label: `$(package) ${b.name}`,
+        description: vscode.l10n.t('{0} item(s)', b.entries.length),
+        bundle: b
+      })),
+      {
+        title: vscode.l10n.t('Load Named Bundle'),
+        placeHolder: vscode.l10n.t('Select a bundle to load or copy')
+      }
+    )
+    if (!picked) {
+      return
+    }
+
+    await promptBundleAction(stackManager, workspaceFolder, picked.bundle)
+  })
+
+  // 11. 删除命名上下文包
+  const deleteBundleCommand = vscode.commands.registerCommand('copy-code-with-path.deleteBundle', async () => {
+    const workspaceFolder = getPrimaryWorkspaceFolder()
+    if (!workspaceFolder) {
+      vscode.window.showErrorMessage(vscode.l10n.t('Cannot determine the workspace folder.'))
+      return
+    }
+
+    const readRes = await readWorkspaceBundles(workspaceFolder.uri.fsPath)
+    if (readRes.status === 'error') {
+      vscode.window.showWarningMessage(vscode.l10n.t('Failed to read .blockclip/bundles.json: {0}', readRes.message))
+      return
+    }
+    if (readRes.bundles.length === 0) {
+      vscode.window.showInformationMessage(vscode.l10n.t('No saved bundles found in this workspace.'))
+      return
+    }
+
+    const picked = await vscode.window.showQuickPick(
+      readRes.bundles.map((b) => ({
+        label: `$(trash) ${b.name}`,
+        description: vscode.l10n.t('{0} item(s)', b.entries.length),
+        bundle: b
+      })),
+      {
+        title: vscode.l10n.t('Delete Named Bundle'),
+        placeHolder: vscode.l10n.t('Select a bundle to delete')
+      }
+    )
+    if (!picked) {
+      return
+    }
+
+    const delRes = await deleteWorkspaceBundle(workspaceFolder.uri.fsPath, picked.bundle.name)
+    if (!delRes.ok) {
+      vscode.window.showWarningMessage(vscode.l10n.t('Failed to update .blockclip/bundles.json: {0}', delRes.message))
+      return
+    }
+    if (delRes.removed) {
+      vscode.window.showInformationMessage(vscode.l10n.t("Deleted bundle '{0}'.", picked.bundle.name))
+    }
+  })
+
+  // 12. 交互式查看与管理暂存栈 (QuickPick)
   const manageStackCommand = vscode.commands.registerCommand('copy-code-with-path.manageStack', async () => {
     const items = stackManager.getItems()
-    if (items.length === 0) {
-      vscode.window.showInformationMessage(vscode.l10n.t('Clip stack is empty. Add files or snippets first.'))
-      return
+    const workspaceFolder = getPrimaryWorkspaceFolder()
+    let bundles: ClipBundle[] = []
+
+    if (workspaceFolder) {
+      const readRes = await readWorkspaceBundles(workspaceFolder.uri.fsPath)
+      if (readRes.status === 'error') {
+        vscode.window.showWarningMessage(vscode.l10n.t('Failed to read .blockclip/bundles.json: {0}', readRes.message))
+      } else {
+        bundles = readRes.bundles
+      }
     }
 
     interface StackQuickPickItem extends vscode.QuickPickItem {
       clipId?: string
-      action?: 'copy' | 'clear'
+      bundle?: ClipBundle
+      action?: 'copy' | 'clear' | 'saveBundle' | 'addOpenTabs'
     }
 
-    const qpItems: StackQuickPickItem[] = [
-      {
-        label: `$(copy) ${vscode.l10n.t('Copy All Stack Content to Clipboard')}`,
-        description: vscode.l10n.t('{0} item(s) in stack', items.length),
-        action: 'copy'
-      },
-      {
-        label: `$(trash) ${vscode.l10n.t('Clear Entire Clip Stack')}`,
-        action: 'clear'
-      },
-      {
-        label: '',
-        kind: vscode.QuickPickItemKind.Separator
-      }
-    ]
+    const qpItems: StackQuickPickItem[] = []
 
-    items.forEach((item, index) => {
-      const tag = item.isSnippet ? `(${item.lineRange})` : `(${vscode.l10n.t('Whole file')})`
-      qpItems.push({
-        label: `${index + 1}. $(file-code) ${item.relativePath} ${tag}`,
-        description: item.previewText,
-        clipId: item.id,
-        buttons: [
-          {
-            iconPath: new vscode.ThemeIcon('trash'),
-            tooltip: vscode.l10n.t('Remove this item from stack')
-          }
-        ]
-      })
+    if (items.length > 0) {
+      qpItems.push(
+        {
+          label: `$(copy) ${vscode.l10n.t('Copy All Stack Content to Clipboard')}`,
+          description: vscode.l10n.t('{0} item(s) in stack', items.length),
+          action: 'copy'
+        },
+        {
+          label: `$(save) ${vscode.l10n.t('Save Clip Stack as Named Bundle...')}`,
+          action: 'saveBundle'
+        },
+        {
+          label: `$(trash) ${vscode.l10n.t('Clear Entire Clip Stack')}`,
+          action: 'clear'
+        }
+      )
+    }
+
+    qpItems.push({
+      label: `$(files) ${vscode.l10n.t('Add All Open Tabs to Clip Stack')}`,
+      action: 'addOpenTabs'
     })
+
+    if (bundles.length > 0) {
+      qpItems.push({
+        label: vscode.l10n.t('Saved Bundles'),
+        kind: vscode.QuickPickItemKind.Separator
+      })
+
+      const copyBundleBtn: vscode.QuickInputButton = {
+        iconPath: new vscode.ThemeIcon('copy'),
+        tooltip: vscode.l10n.t('Copy Bundle Directly to Clipboard')
+      }
+      const deleteBundleBtn: vscode.QuickInputButton = {
+        iconPath: new vscode.ThemeIcon('trash'),
+        tooltip: vscode.l10n.t('Delete Bundle')
+      }
+
+      for (const bundle of bundles) {
+        qpItems.push({
+          label: `$(package) ${bundle.name}`,
+          description: vscode.l10n.t('{0} item(s)', bundle.entries.length),
+          bundle,
+          buttons: [copyBundleBtn, deleteBundleBtn]
+        })
+      }
+    }
+
+    if (items.length > 0) {
+      qpItems.push({
+        label: vscode.l10n.t('Active Clip Stack'),
+        kind: vscode.QuickPickItemKind.Separator
+      })
+
+      items.forEach((item, index) => {
+        const tag = item.isSnippet ? `(${item.lineRange})` : `(${vscode.l10n.t('Whole file')})`
+        qpItems.push({
+          label: `${index + 1}. $(file-code) ${item.relativePath} ${tag}`,
+          description: item.previewText,
+          clipId: item.id,
+          buttons: [
+            {
+              iconPath: new vscode.ThemeIcon('trash'),
+              tooltip: vscode.l10n.t('Remove this item from stack')
+            }
+          ]
+        })
+      })
+    }
 
     const qp = vscode.window.createQuickPick<StackQuickPickItem>()
     qp.title = vscode.l10n.t('Clip Stack Manager ({0} items)', items.length)
-    qp.placeholder = vscode.l10n.t('Select an item to view, or click the trash button to delete it')
+    qp.placeholder = vscode.l10n.t('Select an item, bundle, or action')
     qp.items = qpItems
 
     qp.onDidHide(() => {
       qp.dispose()
     })
 
-    qp.onDidTriggerItemButton((e) => {
+    qp.onDidTriggerItemButton(async (e) => {
       if (e.item.clipId) {
         stackManager.removeById(e.item.clipId)
         vscode.window.showInformationMessage(vscode.l10n.t('Removed selected item from clip stack.'))
         qp.hide()
-        if (stackManager.count() > 0) {
+        if (stackManager.count() > 0 || bundles.length > 0) {
+          vscode.commands.executeCommand('copy-code-with-path.manageStack')
+        }
+      } else if (e.item.bundle && workspaceFolder) {
+        const targetBundle = e.item.bundle
+        const isCopyBtn = e.button.tooltip === vscode.l10n.t('Copy Bundle Directly to Clipboard')
+        qp.hide()
+        if (isCopyBtn) {
+          await copyBundleDirectly(stackManager, workspaceFolder, targetBundle)
+        } else {
+          const delRes = await deleteWorkspaceBundle(workspaceFolder.uri.fsPath, targetBundle.name)
+          if (!delRes.ok) {
+            vscode.window.showWarningMessage(
+              vscode.l10n.t('Failed to update .blockclip/bundles.json: {0}', delRes.message)
+            )
+          } else if (delRes.removed) {
+            vscode.window.showInformationMessage(vscode.l10n.t("Deleted bundle '{0}'.", targetBundle.name))
+          }
           vscode.commands.executeCommand('copy-code-with-path.manageStack')
         }
       }
@@ -1105,6 +1612,12 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.executeCommand('copy-code-with-path.copyStack')
       } else if (selected.action === 'clear') {
         vscode.commands.executeCommand('copy-code-with-path.clearStack')
+      } else if (selected.action === 'saveBundle') {
+        vscode.commands.executeCommand('copy-code-with-path.saveBundle')
+      } else if (selected.action === 'addOpenTabs') {
+        vscode.commands.executeCommand('copy-code-with-path.addAllOpenTabs')
+      } else if (selected.bundle && workspaceFolder) {
+        await promptBundleAction(stackManager, workspaceFolder, selected.bundle)
       } else if (selected.clipId) {
         const item = items.find((i) => i.id === selected.clipId)
         if (item) {
@@ -1136,6 +1649,10 @@ export function activate(context: vscode.ExtensionContext) {
     copyFolderCodeCommand,
     addSelectionToStackCommand,
     addToStackCommand,
+    addAllOpenTabsCommand,
+    saveBundleCommand,
+    loadBundleCommand,
+    deleteBundleCommand,
     removeFromStackCommand,
     popFromStackCommand,
     copyStackCommand,

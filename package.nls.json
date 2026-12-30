@@ -7,8 +7,12 @@
   "submenu.clipStack": "Clip Stack",
   "command.addSelectionToStack": "Add Selected Code to Clip Stack",
   "command.addToStack": "Add File/Folder to Clip Stack",
+  "command.addAllOpenTabs": "Add All Open Tabs to Clip Stack",
   "command.copyStack": "Copy All in Clip Stack",
   "command.manageStack": "Manage Clip Stack...",
+  "command.saveBundle": "Save Clip Stack as Named Bundle...",
+  "command.loadBundle": "Load Named Bundle into Clip Stack...",
+  "command.deleteBundle": "Delete Named Bundle...",
   "command.popFromStack": "Pop Last Item from Clip Stack",
   "command.removeFromStack": "Remove File/Folder from Clip Stack",
   "command.clearStack": "Clear Entire Clip Stack"

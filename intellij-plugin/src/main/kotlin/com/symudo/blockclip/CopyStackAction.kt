@@ -72,13 +72,25 @@ class CopyStackAction : AnAction(), DumbAware {
                         CopyPasteManager.getInstance().setContents(StringSelection(result.content))
                         val stats = MarkdownFormatter.formatStats(result.content)
 
-                        val message = if (result.stoppedEarly) {
-                            BlockClipBundle.message("notification.stack.copied.truncated", result.processedCount, stats)
-                        } else {
-                            BlockClipBundle.message("notification.stack.copied.all", result.processedCount, stats)
+                        val message = when {
+                            result.stoppedEarly ->
+                                BlockClipBundle.message("notification.stack.copied.truncated", result.processedCount, stats)
+                            result.skippedMissingCount > 0 ->
+                                BlockClipBundle.message(
+                                    "notification.stack.copied.skipped",
+                                    result.processedCount,
+                                    stats,
+                                    result.skippedMissingCount
+                                )
+                            else ->
+                                BlockClipBundle.message("notification.stack.copied.all", result.processedCount, stats)
                         }
 
-                        val type = if (result.stoppedEarly) NotificationType.WARNING else NotificationType.INFORMATION
+                        val type = if (result.stoppedEarly || result.skippedMissingCount > 0) {
+                            NotificationType.WARNING
+                        } else {
+                            NotificationType.INFORMATION
+                        }
                         val notification = NotificationGroupManager.getInstance()
                             .getNotificationGroup("BlockClip Notification")
                             .createNotification(message, type)
