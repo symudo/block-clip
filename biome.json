@@ -7,7 +7,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!node_modules", "!.next", "!dist", "!build", "CHANGELOG.md"]
+    "includes": ["**", "!node_modules", "!.next", "!dist", "!build", "!CHANGELOG.md"]
   },
 
   "formatter": {
@@ -19,27 +19,7 @@
   "linter": {
     "enabled": true,
     "rules": {
-      "recommended": true,
-      "a11y": {
-        "useValidAriaRole": "off",
-        "useButtonType": "off"
-      },
-      "suspicious": {
-        "noEmptyInterface": "off",
-        "noExplicitAny": "off",
-        "noConfusingVoidType": "off",
-        "useIterableCallbackReturn": "off"
-      },
-      "complexity": {
-        "noBannedTypes": "off",
-        "noArguments": "off"
-      },
-      "style": {
-        "noNonNullAssertion": "off",
-        "useConst": "off",
-        "useTemplate": "off",
-        "useShorthandFunctionType": "off"
-      }
+      "recommended": true
     }
   },
   "javascript": {

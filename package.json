@@ -246,17 +246,17 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "pretest": "pnpm run compile && pnpm run check",
-    "lint": "pnpm exec biome check",
+    "lint": "pnpm exec biome check --error-on-warnings",
     "test": "node --test out/test/*.test.js",
-    "check": "pnpm exec biome check",
+    "check": "pnpm exec biome check --error-on-warnings",
     "format": "pnpm exec biome format --write",
-    "prepare": "simple-git-hooks",
+    "prepare": "node -e \"if (!process.env.CI || process.env.CI === 'false' || process.env.CI === '0') require('node:child_process').execSync('simple-git-hooks', { stdio: 'inherit' })\"",
     "change": "changeset",
     "version": "changeset version"
   },
   "simple-git-hooks": {
     "pre-commit": "pnpm exec lint-staged",
-    "commit-msg": "pnpm exec commitlint --edit $1"
+    "commit-msg": "pnpm exec commitlint --edit \"$1\""
   },
   "lint-staged": {
     "*.{js,ts,tsx,jsx,mjs,cjs}": "biome check --write",

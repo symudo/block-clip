@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v5
@@ -37,7 +39,26 @@ jobs:
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Type Check, Lint & Test
+      - name: Lint Commit Messages
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            pnpm exec commitlint --from "origin/${BASE_REF}" --to HEAD --verbose
+          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null && git merge-base --is-ancestor "$BEFORE_SHA" HEAD 2>/dev/null && [ "$(git rev-parse "$BEFORE_SHA")" != "$(git rev-parse HEAD)" ]; then
+            pnpm exec commitlint --from "$BEFORE_SHA" --to HEAD --verbose
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            pnpm exec commitlint --from HEAD~1 --to HEAD --verbose
+          else
+            git log -1 --pretty=%B | pnpm exec commitlint --verbose
+          fi
+
+      - name: Biome Check
+        run: pnpm run check
+
+      - name: Type Check, Test & Build
         run: pnpm test
 
       - name: Package VS Code Extension

@@ -6,49 +6,38 @@ Repository guidance and local verification commands for contributors and coding 
 
 - Root (`src/`, `package.json`, `esbuild.config.js`): VS Code extension (`block-clip`).
 - `intellij-plugin/`: IntelliJ Platform plugin (Kotlin/Gradle).
-- `userscript/`: Browser userscript.
-- `.github/workflows/ci.yaml`: Parallel CI jobs (`vscode` and `intellij`).
+- `userscript/`: Companion browser userscripts (single-file standalone scripts).
+- `.github/workflows/ci.yaml`: Parallel CI jobs (`vscode` and `intellij`) with commitlint and strict Biome checks.
+- `.github/workflows/release.yaml`: Tagged (`v*`) release workflow with isolated read-only build jobs, manifest version verification, `SHA256SUMS.txt`, and SLSA build provenance.
 
 ## Local Verification Commands
 
-Run these commands to reproduce the exact checks executed in `.github/workflows/ci.yaml`.
-
-### VS Code Extension
-
-Install dependencies:
-
 ```bash
+# Install dependencies (simple-git-hooks auto-skips when CI is set)
 pnpm install --frozen-lockfile
-```
 
-Lint and format check (Biome):
-
-```bash
+# Strict Biome lint & format check (fails on errors and warnings)
 pnpm run check
-```
 
-Type check (`tsc -p ./`), lint (Biome), and Node unit tests:
-
-```bash
+# TypeScript compilation, Biome check, and Node unit tests
 pnpm test
-```
 
-Production bundle (`vscode:prepublish` / `esbuild.config.js --production`) and VSIX packaging:
-
-```bash
+# Bundle and package the VS Code extension (.vsix)
 pnpm exec vsce package --no-dependencies
-```
 
-### IntelliJ Plugin
+# Validate commit messages against Conventional Commits
+pnpm exec commitlint --from HEAD~1 --to HEAD
 
-Run JUnit tests and build the release plugin ZIP (`intellij-plugin/build/distributions/*.zip`):
-
-```bash
+# Run IntelliJ JUnit tests and build plugin ZIP
 cd intellij-plugin && ./gradlew test buildPlugin
 ```
 
+## Release Preflight
+
+Before pushing a `vX.Y.Z` tag, verify that `package.json` (`version`) and `intellij-plugin/build.gradle.kts` (`version`) both match `X.Y.Z`, and that `pnpm test`, `pnpm exec vsce package --no-dependencies`, and `./gradlew test buildPlugin` all succeed.
+
 ## Conventions
 
-- **Formatting & Linting**: Enforced via Biome (`biome.json`). Run `pnpm run format` to auto-format if needed, and verify with `pnpm run check`.
-- **Commit Messages**: Conventional Commits are enforced via `commitlint` (`commitlint.config.js`), e.g. `feat:`, `fix:`, `ci:`, `chore:`, `docs:`.
-- **CI Checks**: Pull requests run two parallel jobs (`vscode` and `intellij`). The `intellij` job detects changes under `intellij-plugin/` or `.github/workflows/ci.yaml` and skips Gradle execution cleanly when neither path changed.
+- **Formatting & Linting**: Biome runs with `"recommended": true` and `--error-on-warnings`. Run `pnpm run format` to auto-format and fix underlying diagnostics instead of disabling recommended rules.
+- **Commit Messages**: Conventional Commits are enforced locally (`commit-msg` hook) and in CI (`commitlint`).
+- **CI Checks**: Pull requests run two parallel jobs (`vscode` and `intellij`). The `intellij` job skips Gradle cleanly when neither `intellij-plugin/` nor `.github/workflows/ci.yaml` changed.
