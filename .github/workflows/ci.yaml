@@ -58,6 +58,11 @@ jobs:
       - name: Biome Check
         run: pnpm run check
 
+      - name: Verify Userscript Bundles & Contrast
+        run: |
+          pnpm run check:userscripts
+          pnpm run check:contrast
+
       - name: Type Check, Test & Build
         run: pnpm test
 

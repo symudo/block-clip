@@ -247,9 +247,12 @@
     "watch": "tsc -watch -p ./",
     "pretest": "pnpm run compile && pnpm run check",
     "lint": "pnpm exec biome check --error-on-warnings",
-    "test": "node --test out/test/*.test.js",
+    "test": "node --test out/test/*.test.js userscript/test/*.test.mjs",
     "check": "pnpm exec biome check --error-on-warnings",
     "format": "pnpm exec biome format --write",
+    "build:userscripts": "node userscript/build.mjs",
+    "check:userscripts": "node userscript/build.mjs --check",
+    "check:contrast": "node userscript/check-contrast.mjs",
     "prepare": "node -e \"if (!process.env.CI || process.env.CI === 'false' || process.env.CI === '0') require('node:child_process').execSync('simple-git-hooks', { stdio: 'inherit' })\"",
     "change": "changeset",
     "version": "changeset version"
