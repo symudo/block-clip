@@ -432,4 +432,56 @@ describe('ClipStackStore', () => {
     assert.strictEqual(exactTwoWithSep.stoppedEarly, false)
     assert.strictEqual(exactTwoWithSep.content.length, 55)
   })
+
+  it('reads stack files concurrently up to bounded limit while preserving order and progress', async () => {
+    const store = new ClipStackStore()
+    for (let i = 0; i < 12; i++) {
+      store.addItem({
+        id: String(i),
+        fsPath: `/proj/f${i}.ts`,
+        relativePath: `f${i}.ts`,
+        language: 'ts',
+        isSnippet: false,
+        previewText: `f${i}`,
+        addedAt: i
+      })
+    }
+
+    let inFlight = 0
+    let peakInFlight = 0
+    const progressOrder: string[] = []
+
+    const res = await store.formatAll(
+      async (item) => {
+        inFlight++
+        if (inFlight > peakInFlight) {
+          peakInFlight = inFlight
+        }
+        // 让后面的文件更快完成，验证输出顺序依然严格按栈顺序提交
+        const delay = (12 - Number(item.id)) * 2
+        await new Promise((resolve) => setTimeout(resolve, delay))
+        inFlight--
+        return { status: 'ok', content: `export const v = ${item.id};` }
+      },
+      undefined,
+      {
+        concurrency: 4,
+        onProgress: (_processed, _total, item) => progressOrder.push(item.relativePath)
+      }
+    )
+
+    assert.strictEqual(res.cancelled, false)
+    assert.strictEqual(res.stoppedEarly, false)
+    assert.strictEqual(res.processedCount, 12)
+    assert.ok(peakInFlight > 1 && peakInFlight <= 4, `expected 1 < peakInFlight <= 4, got ${peakInFlight}`)
+    assert.deepStrictEqual(
+      progressOrder,
+      Array.from({ length: 12 }, (_, i) => `f${i}.ts`)
+    )
+
+    const idx0 = res.content.indexOf('File: f0.ts')
+    const idx5 = res.content.indexOf('File: f5.ts')
+    const idx11 = res.content.indexOf('File: f11.ts')
+    assert.ok(idx0 !== -1 && idx0 < idx5 && idx5 < idx11)
+  })
 })
