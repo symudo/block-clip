@@ -5,7 +5,7 @@ export const MAX_CONTENT_LENGTH = DEFAULT_MAX_CONTENT_SIZE_MB * 1024 * 1024
 export const BLOCK_SEPARATOR = '\n\n---\n\n'
 
 /**
- * 将用户配置的 MB 上限换算为最大字符/字节数。
+ * 将用户配置的 MB 上限换算为最大 UTF-8 字节数。
  * 0 或负数表示无限制（Number.MAX_SAFE_INTEGER）；非有限数字回退默认值。
  */
 export function resolveMaxContentLength(sizeMB: number): number {

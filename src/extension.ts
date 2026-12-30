@@ -354,7 +354,7 @@ async function processUris(
       const openDoc = findOpenDocument(uri)
       if (openDoc) {
         const fileContent = openDoc.getText()
-        if (fileContent.length > remainingBudget) {
+        if (Buffer.byteLength(fileContent, 'utf8') > remainingBudget) {
           return { status: 'too_large' }
         }
         const language = getLanguage(uri.fsPath, openDoc.languageId)
@@ -580,7 +580,7 @@ export function activate(context: vscode.ExtensionContext) {
       const lang = getLanguage(doc.uri.fsPath, doc.languageId)
       const formatted = sanitizeForClipboard(formatFileBlock(relPath, lang, snippetText, lineRange))
 
-      if (formatted.length > maxLength) {
+      if (Buffer.byteLength(formatted, 'utf8') > maxLength) {
         vscode.window.showWarningMessage(vscode.l10n.t('Selected content exceeds the {0}MB size limit.', sizeMB))
         return
       }
