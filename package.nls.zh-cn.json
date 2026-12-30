@@ -1,6 +1,10 @@
 {
   "extension.description": "将文件内容及其相对路径复制到剪贴板",
   "config.maxContentSizeMB.description": "允许复制到剪贴板的最大文本总大小（单位：MB）。设为 0 表示不限制上限。",
+  "config.customIgnorePatterns.description": "复制文件夹时额外排除的 glob 规则列表，在工作区根目录于 .gitignore 和 .git/info/exclude 之后生效。",
+  "config.includePatterns.description": "复制文件夹时仅包含的 glob 规则列表（基于根目录相对 POSIX 路径匹配）。非空时仅复制匹配且未被忽略的文件。",
+  "config.useDefaultIgnores.description": "复制文件夹时是否启用 BlockClip 内置默认忽略列表（.git、node_modules、dist、build、lockfile 等）。",
+  "config.useGitignore.description": "复制文件夹时是否遵循 .gitignore 与 .git/info/exclude 忽略规则。",
   "command.copySelection": "复制选中代码",
   "command.copyCode": "复制文件代码",
   "command.copyFolderCode": "复制文件夹代码",

@@ -1,6 +1,5 @@
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
-import ignore from 'ignore'
 import * as vscode from 'vscode'
 import { ClipStackManager } from './clipStack'
 import {
@@ -12,12 +11,11 @@ import {
   getLanguage,
   isBinaryBuffer,
   isBinaryFile,
-  isSensitiveFile,
   normalizePathKey,
   resolveMaxContentLength,
   sanitizeForClipboard
 } from './formatter'
-import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
+import { collectFilteredFiles, type FilterOptions, type IgnoreFsAdapter } from './ignoreUtils'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
 
 interface ProcessUrisResult {
@@ -31,28 +29,34 @@ interface ProcessUrisResult {
 
 type ProgressReporter = vscode.Progress<{ message?: string; increment?: number }>
 
-const DEFAULT_IGNORES = [
-  '.git',
-  'node_modules',
-  'dist',
-  'build',
-  'out',
-  'coverage',
-  '.vscode',
-  '.idea',
-  'package-lock.json',
-  'yarn.lock',
-  'pnpm-lock.yaml',
-  'bun.lockb',
-  '.DS_Store'
-]
-
 function getMaxContentConfig(): { sizeMB: number; maxLength: number } {
   const raw = vscode.workspace
     .getConfiguration('blockClip')
     .get<number>('maxContentSizeMB', DEFAULT_MAX_CONTENT_SIZE_MB)
   const sizeMB = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_MAX_CONTENT_SIZE_MB
   return { sizeMB, maxLength: resolveMaxContentLength(sizeMB) }
+}
+
+function normalizeStringArraySetting(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  return raw.filter((item): item is string => typeof item === 'string')
+}
+
+function getFilterOptions(scopeUri?: vscode.Uri): FilterOptions {
+  const config = vscode.workspace.getConfiguration('blockClip', scopeUri)
+  const rawCustomIgnore = config.get<unknown>('customIgnorePatterns', [])
+  const rawInclude = config.get<unknown>('includePatterns', [])
+  const rawUseDefaultIgnores = config.get<unknown>('useDefaultIgnores', true)
+  const rawUseGitignore = config.get<unknown>('useGitignore', true)
+
+  return {
+    customIgnorePatterns: normalizeStringArraySetting(rawCustomIgnore),
+    includePatterns: normalizeStringArraySetting(rawInclude),
+    useDefaultIgnores: typeof rawUseDefaultIgnores === 'boolean' ? rawUseDefaultIgnores : true,
+    useGitignore: typeof rawUseGitignore === 'boolean' ? rawUseGitignore : true
+  }
 }
 
 function getErrorMessage(error: unknown): string {
@@ -78,129 +82,49 @@ function getRelativePath(uri: vscode.Uri, workspaceFolder?: vscode.WorkspaceFold
   return rel
 }
 
-async function readGitIgnoreScope(dirUri: vscode.Uri, includeDefaults = false): Promise<ScopedIgnore | null> {
-  const ig = ignore()
-  let hasRules = false
-
-  if (includeDefaults) {
-    ig.add(DEFAULT_IGNORES)
-    hasRules = true
-
-    // 尊重 VS Code 侧边栏资源管理器隐藏规则（files.exclude），逐条加载防止单条异常模式拖垮整组规则
+const vscodeIgnoreFsAdapter: IgnoreFsAdapter = {
+  async readFileUtf8(filePath: string): Promise<string | null> {
     try {
-      const filesExclude = vscode.workspace.getConfiguration('files', dirUri).get<Record<string, boolean>>('exclude')
+      const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(filePath))
+      return Buffer.from(bytes).toString('utf8')
+    } catch {
+      return null
+    }
+  },
+  async readDirectory(dirPath: string) {
+    try {
+      const entries = await vscode.workspace.fs.readDirectory(vscode.Uri.file(dirPath))
+      return entries.map(([name, type]) => ({
+        name,
+        isDirectory: (type & vscode.FileType.Directory) !== 0,
+        isFile: (type & vscode.FileType.File) !== 0
+      }))
+    } catch {
+      return []
+    }
+  },
+  async realpath(dirPath: string): Promise<string> {
+    return fs.realpath(dirPath)
+  },
+  getExtraRootIgnorePatterns(dirPath: string): string[] {
+    // 尊重 VS Code 侧边栏资源管理器隐藏规则（files.exclude）
+    const patterns: string[] = []
+    try {
+      const filesExclude = vscode.workspace
+        .getConfiguration('files', vscode.Uri.file(dirPath))
+        .get<Record<string, boolean>>('exclude')
       if (filesExclude && typeof filesExclude === 'object') {
         for (const [rawPattern, enabled] of Object.entries(filesExclude)) {
-          if (enabled !== true) continue
-          const pattern = rawPattern.trim()
-          if (pattern.length === 0 || pattern.startsWith('!')) continue
-          try {
-            ig.add(pattern)
-          } catch {
-            // 忽略 ignore 库不识别的特殊 glob 模式
+          if (enabled === true) {
+            patterns.push(rawPattern)
           }
         }
       }
     } catch {
       // 忽略配置读取异常
     }
+    return patterns
   }
-
-  try {
-    const gitignoreUri = vscode.Uri.joinPath(dirUri, '.gitignore')
-    const bytes = await vscode.workspace.fs.readFile(gitignoreUri)
-    ig.add(Buffer.from(bytes).toString('utf8'))
-    hasRules = true
-  } catch {
-    // 无 .gitignore 时静默处理
-  }
-
-  if (includeDefaults) {
-    // 遵循 Git 优先级规范：.git/info/exclude（本地私有忽略规则）在 .gitignore 之后加载
-    try {
-      const gitExcludeUri = vscode.Uri.joinPath(dirUri, '.git', 'info', 'exclude')
-      const bytes = await vscode.workspace.fs.readFile(gitExcludeUri)
-      ig.add(Buffer.from(bytes).toString('utf8'))
-    } catch {
-      // 无 .git/info/exclude 时静默处理
-    }
-  }
-
-  return hasRules ? { baseDir: dirUri.fsPath, ig } : null
-}
-
-async function getAllFileUris(
-  directoryUri: vscode.Uri,
-  scopes: ScopedIgnore[],
-  visitedRealDirs: Set<string>,
-  onFileFound?: (totalFound: number, fileUri: vscode.Uri) => void,
-  token?: vscode.CancellationToken,
-  counter: { count: number } = { count: 0 }
-): Promise<vscode.Uri[]> {
-  if (token?.isCancellationRequested) {
-    return []
-  }
-
-  try {
-    const realDir = normalizePathKey(await fs.realpath(directoryUri.fsPath))
-    if (visitedRealDirs.has(realDir)) {
-      return []
-    }
-    visitedRealDirs.add(realDir)
-  } catch {
-    const fallbackKey = normalizePathKey(directoryUri.fsPath)
-    if (visitedRealDirs.has(fallbackKey)) {
-      return []
-    }
-    visitedRealDirs.add(fallbackKey)
-  }
-
-  let activeScopes = scopes
-  const dirKey = normalizePathKey(directoryUri.fsPath)
-  if (!scopes.some((s) => normalizePathKey(s.baseDir) === dirKey)) {
-    const localScope = await readGitIgnoreScope(directoryUri, false)
-    if (localScope) {
-      activeScopes = [...scopes, localScope]
-    }
-  }
-
-  const allFiles: vscode.Uri[] = []
-  let entries: [string, vscode.FileType][]
-  try {
-    entries = await vscode.workspace.fs.readDirectory(directoryUri)
-  } catch {
-    return []
-  }
-
-  for (const [name, type] of entries) {
-    if (token?.isCancellationRequested) {
-      return []
-    }
-
-    const entryUri = vscode.Uri.joinPath(directoryUri, name)
-    const isDir = (type & vscode.FileType.Directory) !== 0
-    const isFile = (type & vscode.FileType.File) !== 0
-
-    if (isIgnoredByScopes(entryUri.fsPath, isDir, activeScopes)) {
-      continue
-    }
-
-    if (isDir) {
-      const subFiles = await getAllFileUris(entryUri, activeScopes, visitedRealDirs, onFileFound, token, counter)
-      for (const file of subFiles) {
-        allFiles.push(file)
-      }
-    } else if (isFile) {
-      if (isSensitiveFile(entryUri.fsPath)) {
-        continue
-      }
-      allFiles.push(entryUri)
-      counter.count++
-      onFileFound?.(counter.count, entryUri)
-    }
-  }
-
-  return allFiles
 }
 
 async function collectFolderFileUris(
@@ -214,52 +138,18 @@ async function collectFolderFileUris(
     return []
   }
 
-  const scopes: ScopedIgnore[] = []
+  const options = getFilterOptions(workspaceFolder?.uri ?? folderUri)
+  const filePaths = await collectFilteredFiles({
+    folderPath: folderUri.fsPath,
+    workspaceRootPath: workspaceFolder?.uri.fsPath,
+    options,
+    fsAdapter: vscodeIgnoreFsAdapter,
+    onFileFound: onFileFound ? (totalFound, filePath) => onFileFound(totalFound, vscode.Uri.file(filePath)) : undefined,
+    isCancelled: () => Boolean(token?.isCancellationRequested),
+    counter
+  })
 
-  if (workspaceFolder) {
-    const rootScope = await readGitIgnoreScope(workspaceFolder.uri, true)
-    if (rootScope) {
-      scopes.push(rootScope)
-    }
-
-    const relToRoot = getRelativeSubpath(workspaceFolder.uri.fsPath, folderUri.fsPath)
-    if (relToRoot) {
-      const parts = relToRoot.split('/').filter(Boolean)
-      let currentUri = workspaceFolder.uri
-      // 先加载严格父级目录的 .gitignore，不含目标目录自身
-      for (let i = 0; i < parts.length - 1; i++) {
-        if (token?.isCancellationRequested) {
-          return []
-        }
-        currentUri = vscode.Uri.joinPath(currentUri, parts[i])
-        const midScope = await readGitIgnoreScope(currentUri, false)
-        if (midScope) {
-          scopes.push(midScope)
-        }
-      }
-
-      // 若用户显式选中了被父级规则或默认规则忽略的目录（如 .vscode、dist），以该目录自身为根应用忽略规则
-      if (isIgnoredByScopes(folderUri.fsPath, true, scopes)) {
-        const selfScope = await readGitIgnoreScope(folderUri, true)
-        return getAllFileUris(folderUri, selfScope ? [selfScope] : [], new Set<string>(), onFileFound, token, counter)
-      }
-
-      if (token?.isCancellationRequested) {
-        return []
-      }
-      const targetScope = await readGitIgnoreScope(folderUri, false)
-      if (targetScope) {
-        scopes.push(targetScope)
-      }
-    }
-  } else {
-    const localScope = await readGitIgnoreScope(folderUri, true)
-    if (localScope) {
-      scopes.push(localScope)
-    }
-  }
-
-  return getAllFileUris(folderUri, scopes, new Set<string>(), onFileFound, token, counter)
+  return filePaths.map((p) => vscode.Uri.file(p))
 }
 
 function findOpenDocument(fileUri: vscode.Uri): vscode.TextDocument | undefined {

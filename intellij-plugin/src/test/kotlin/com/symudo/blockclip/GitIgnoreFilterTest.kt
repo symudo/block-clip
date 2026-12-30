@@ -368,4 +368,231 @@ class GitIgnoreFilterTest {
             }
         }
     }
+
+    private fun toSortedRelPaths(rootDir: File, files: List<VirtualFile>): List<String> {
+        val rootPath = rootDir.absolutePath.replace('\\', '/').trimEnd('/')
+        return files.map { vf ->
+            val p = vf.path.replace('\\', '/')
+            if (p.startsWith("$rootPath/")) p.substring(rootPath.length + 1) else p
+        }.sorted()
+    }
+
+    @Test
+    fun testBlockClipIgnoreRootAndNestedNegationCascade(@TempDir tempDir: File) {
+        File(tempDir, ".blockclipignore").writeText("**/*.test.ts\n")
+        File(tempDir, "app.ts").writeText("export const app = 1")
+        File(tempDir, "root.test.ts").writeText("test('root')")
+        val srcDir = File(tempDir, "src").apply { mkdirs() }
+        File(srcDir, "index.ts").writeText("export const idx = 1")
+        File(srcDir, "index.test.ts").writeText("test('idx')")
+        val criticalDir = File(srcDir, "critical").apply { mkdirs() }
+        File(criticalDir, ".blockclipignore").writeText("!important.test.ts\n")
+        File(criticalDir, "important.test.ts").writeText("test('important')")
+        File(criticalDir, "other.test.ts").writeText("test('other')")
+
+        val collected = GitIgnoreFilter.collectAllFiles(FsVirtualFile(tempDir), tempDir)
+        assertEquals(
+            listOf(
+                ".blockclipignore",
+                "app.ts",
+                "src/critical/.blockclipignore",
+                "src/critical/important.test.ts",
+                "src/index.ts"
+            ),
+            toSortedRelPaths(tempDir, collected)
+        )
+    }
+
+    @Test
+    fun testBlockClipIgnorePrecedenceOverGitIgnoreExcludeAndDefaults(@TempDir tempDir: File) {
+        File(tempDir, ".gitignore").writeText("*.log\nkeep-via-blockclip.txt\n")
+        File(tempDir, ".git/info").mkdirs()
+        File(tempDir, ".git/info/exclude").writeText("local-secret.txt\n")
+        File(tempDir, ".blockclipignore").writeText("!keep-via-blockclip.txt\n!local-secret.txt\n!pnpm-lock.yaml\n")
+        File(tempDir, "debug.log").writeText("ignored")
+        File(tempDir, "keep-via-blockclip.txt").writeText("kept")
+        File(tempDir, "local-secret.txt").writeText("kept")
+        File(tempDir, "pnpm-lock.yaml").writeText("lockfileVersion: 9")
+        File(tempDir, "package-lock.json").writeText("{}")
+
+        val collected = GitIgnoreFilter.collectAllFiles(FsVirtualFile(tempDir), tempDir)
+        assertEquals(
+            listOf(
+                ".blockclipignore",
+                ".gitignore",
+                "keep-via-blockclip.txt",
+                "local-secret.txt",
+                "pnpm-lock.yaml"
+            ),
+            toSortedRelPaths(tempDir, collected)
+        )
+    }
+
+    @Test
+    fun testCustomIgnorePatternsAtRootScope(@TempDir tempDir: File) {
+        File(tempDir, ".gitignore").writeText("*.log\n")
+        File(tempDir, "src").mkdirs()
+        File(tempDir, "src/app.ts").writeText("export const a = 1")
+        File(tempDir, "docs/api").mkdirs()
+        File(tempDir, "docs/guide.md").writeText("# Guide")
+        File(tempDir, "docs/api/ref.md").writeText("# API")
+        File(tempDir, "debug.log").writeText("log")
+
+        val collected = GitIgnoreFilter.collectAllFiles(
+            FsVirtualFile(tempDir),
+            tempDir,
+            options = GitIgnoreFilter.FilterOptions(customIgnorePatterns = listOf("docs/"))
+        )
+        assertEquals(listOf(".gitignore", "src/app.ts"), toSortedRelPaths(tempDir, collected))
+    }
+
+    @Test
+    fun testIncludePatternsTraversesDirectoriesAndFiltersFiles(@TempDir tempDir: File) {
+        File(tempDir, "README.md").writeText("# Readme")
+        File(tempDir, "src/nested").mkdirs()
+        File(tempDir, "src/index.ts").writeText("export const a = 1")
+        File(tempDir, "src/nested/util.ts").writeText("export const b = 2")
+        File(tempDir, "src/nested/notes.md").writeText("notes")
+        File(tempDir, "src/nested/ignored.test.ts").writeText("test()")
+        File(tempDir, "other").mkdirs()
+        File(tempDir, "other/extra.ts").writeText("export const c = 3")
+        File(tempDir, ".blockclipignore").writeText("**/*.test.ts\n")
+
+        val collected = GitIgnoreFilter.collectAllFiles(
+            FsVirtualFile(tempDir),
+            tempDir,
+            options = GitIgnoreFilter.FilterOptions(includePatterns = listOf("src/**/*.ts"))
+        )
+        assertEquals(listOf("src/index.ts", "src/nested/util.ts"), toSortedRelPaths(tempDir, collected))
+    }
+
+    @Test
+    fun testUseDefaultIgnoresAndUseGitignoreToggles(@TempDir tempDir: File) {
+        File(tempDir, ".gitignore").writeText("ignored-by-git.txt\n")
+        File(tempDir, ".git/info").mkdirs()
+        File(tempDir, ".git/info/exclude").writeText("ignored-by-exclude.txt\n")
+        File(tempDir, ".blockclipignore").writeText("ignored-by-blockclip.txt\n")
+        File(tempDir, "package-lock.json").writeText("{}")
+        File(tempDir, "dist").mkdirs()
+        File(tempDir, "dist/bundle.js").writeText("console.log(1)")
+        File(tempDir, "ignored-by-git.txt").writeText("git")
+        File(tempDir, "ignored-by-exclude.txt").writeText("exclude")
+        File(tempDir, "ignored-by-blockclip.txt").writeText("bc")
+        File(tempDir, "src").mkdirs()
+        File(tempDir, "src/app.ts").writeText("export const ok = true")
+
+        val noDefaults = toSortedRelPaths(
+            tempDir,
+            GitIgnoreFilter.collectAllFiles(
+                FsVirtualFile(tempDir),
+                tempDir,
+                options = GitIgnoreFilter.FilterOptions(useDefaultIgnores = false)
+            )
+        )
+        assertTrue(noDefaults.contains("package-lock.json"))
+        assertTrue(noDefaults.contains("dist/bundle.js"))
+        assertFalse(noDefaults.contains("ignored-by-git.txt"))
+        assertFalse(noDefaults.contains("ignored-by-blockclip.txt"))
+
+        val noGitignore = toSortedRelPaths(
+            tempDir,
+            GitIgnoreFilter.collectAllFiles(
+                FsVirtualFile(tempDir),
+                tempDir,
+                options = GitIgnoreFilter.FilterOptions(
+                    useGitignore = false,
+                    customIgnorePatterns = listOf("src/app.ts")
+                )
+            )
+        )
+        assertTrue(noGitignore.contains("ignored-by-git.txt"))
+        assertTrue(noGitignore.contains("ignored-by-exclude.txt"))
+        assertFalse(noGitignore.contains("ignored-by-blockclip.txt"))
+        assertFalse(noGitignore.contains("src/app.ts"))
+        assertFalse(noGitignore.contains("package-lock.json"))
+    }
+
+    @Test
+    fun testSensitiveFilesRemainExcludedDespiteNegationAndIncludePatterns(@TempDir tempDir: File) {
+        File(tempDir, ".blockclipignore").writeText("!.env\n!.env.production\n!private.key\n")
+        File(tempDir, ".env").writeText("SECRET=123")
+        File(tempDir, ".env.production").writeText("SECRET=456")
+        File(tempDir, ".env.example").writeText("SECRET=placeholder")
+        File(tempDir, "certs").mkdirs()
+        File(tempDir, "certs/private.key").writeText("KEY")
+        File(tempDir, "src").mkdirs()
+        File(tempDir, "src/app.ts").writeText("export const ok = true")
+
+        val collected = GitIgnoreFilter.collectAllFiles(
+            FsVirtualFile(tempDir),
+            tempDir,
+            options = GitIgnoreFilter.FilterOptions(
+                useDefaultIgnores = false,
+                useGitignore = false,
+                includePatterns = listOf(".env", ".env.*", "**/*.key", "src/**/*.ts")
+            )
+        )
+        assertEquals(listOf(".env.example", "src/app.ts"), toSortedRelPaths(tempDir, collected))
+    }
+
+    @Test
+    fun testExplicitlySelectedIgnoredFolderReRootsAndLoadsInnerBlockClipIgnore(@TempDir tempDir: File) {
+        File(tempDir, ".blockclipignore").writeText("fixtures/\n")
+        val fixturesDir = File(tempDir, "fixtures").apply { mkdirs() }
+        File(fixturesDir, ".blockclipignore").writeText("skip.json\n")
+        File(fixturesDir, "keep.json").writeText("{\"ok\":true}")
+        File(fixturesDir, "skip.json").writeText("{\"skip\":true}")
+        File(fixturesDir, ".env").writeText("SECRET=1")
+
+        val collected = GitIgnoreFilter.collectAllFiles(FsVirtualFile(fixturesDir), tempDir)
+        assertEquals(listOf("fixtures/.blockclipignore", "fixtures/keep.json"), toSortedRelPaths(tempDir, collected))
+    }
+
+    @Test
+    fun testInvalidAndMalformedPatternsAreSkippedIndividually(@TempDir tempDir: File) {
+        File(tempDir, ".blockclipignore").writeText("\uFEFF[unclosed\n!\n   \n# comment\n*.skip\n")
+        File(tempDir, "a.skip").writeText("skip me")
+        File(tempDir, "b.ts").writeText("keep me")
+        File(tempDir, "c.drop").writeText("drop me via custom")
+
+        val collected = GitIgnoreFilter.collectAllFiles(
+            FsVirtualFile(tempDir),
+            tempDir,
+            options = GitIgnoreFilter.FilterOptions(
+                customIgnorePatterns = listOf("[invalid", "!", "\u0000bad", "*.drop"),
+                includePatterns = listOf("[unclosed", "!negated.ts", "**/*.ts", "*.skip", "*.drop")
+            )
+        )
+        assertEquals(listOf("b.ts"), toSortedRelPaths(tempDir, collected))
+    }
+
+    @Test
+    fun testBlockClipSettingsPersistenceAndPatternParsing() {
+        val settings = BlockClipSettings()
+        assertEquals(true, settings.useDefaultIgnores)
+        assertEquals(true, settings.useGitignore)
+        assertEquals(emptyList<String>(), settings.customIgnorePatterns)
+        assertEquals(emptyList<String>(), settings.includePatterns)
+
+        settings.loadState(
+            BlockClipSettings.StateData(
+                maxContentSizeMB = -5,
+                customIgnorePatterns = mutableListOf("  docs/  ", "", "   ", "**/*.test.ts"),
+                includePatterns = mutableListOf("src/**/*.ts", "  "),
+                useDefaultIgnores = false,
+                useGitignore = false
+            )
+        )
+        assertEquals(0, settings.maxContentSizeMB)
+        assertEquals(listOf("docs/", "**/*.test.ts"), settings.customIgnorePatterns)
+        assertEquals(listOf("src/**/*.ts"), settings.includePatterns)
+        assertEquals(false, settings.useDefaultIgnores)
+        assertEquals(false, settings.useGitignore)
+
+        assertEquals(
+            listOf("docs/", "**/*.test.ts"),
+            BlockClipConfigurable.parsePatternsText("  docs/ \n\n **/*.test.ts \n   ")
+        )
+        assertEquals("docs/\n**/*.test.ts", BlockClipConfigurable.formatPatternsText(listOf("docs/", "**/*.test.ts")))
+    }
 }

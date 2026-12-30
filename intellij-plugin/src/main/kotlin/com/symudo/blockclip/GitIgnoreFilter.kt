@@ -13,6 +13,13 @@ import java.io.IOException
 
 class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true) {
 
+    data class FilterOptions(
+        val customIgnorePatterns: List<String> = emptyList(),
+        val includePatterns: List<String> = emptyList(),
+        val useDefaultIgnores: Boolean = true,
+        val useGitignore: Boolean = true
+    )
+
     private val defaultIgnoredNames = setOf(
         ".git",
         "node_modules",
@@ -37,6 +44,51 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         val isNegation: Boolean
     )
 
+    class IncludeMatcher(rawPatterns: Iterable<String>) {
+        private val rules = mutableListOf<GitIgnoreRule>()
+
+        init {
+            for (raw in rawPatterns) {
+                val line = sanitizeRawLine(raw) ?: continue
+                if (line.startsWith("!") || isMalformedBracketPattern(line)) {
+                    continue
+                }
+                var pattern = line.replace('\\', '/')
+                val isDirectoryOnly = pattern.endsWith("/")
+                if (isDirectoryOnly) {
+                    pattern = pattern.removeSuffix("/")
+                }
+                if (pattern.isEmpty()) continue
+                val regexStr = wildcardToRegex(pattern)
+                try {
+                    rules.add(GitIgnoreRule(Regex(regexStr), isDirectoryOnly, isNegation = false))
+                } catch (_: Exception) {
+                    // Skip malformed include pattern individually
+                }
+            }
+        }
+
+        val isActive: Boolean
+            get() = rules.isNotEmpty()
+
+        fun matches(relativePosixPath: String): Boolean {
+            if (rules.isEmpty()) return true
+            val normalized = relativePosixPath.replace('\\', '/').trimStart('/')
+            if (normalized.isEmpty()) return false
+            for (rule in rules) {
+                if (rule.isDirectoryOnly) {
+                    val match = rule.regex.find(normalized)
+                    if (match != null && match.value.endsWith("/")) {
+                        return true
+                    }
+                } else if (rule.regex.containsMatchIn(normalized)) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
     init {
         if (includeDefaults) {
             for (name in defaultIgnoredNames) {
@@ -45,14 +97,14 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         }
     }
 
-    fun loadGitIgnore(file: File): Boolean {
+    fun loadGitIgnore(file: File): Boolean = loadIgnoreFile(file)
+
+    fun loadIgnoreFile(file: File): Boolean {
         if (!file.exists() || !file.isFile) return false
         var loadedAny = false
         try {
             file.forEachLine { rawLine ->
-                val line = rawLine.trimStart('\uFEFF').trim()
-                if (line.isNotEmpty() && !line.startsWith("#")) {
-                    addRule(line)
+                if (addRule(rawLine)) {
                     loadedAny = true
                 }
             }
@@ -62,8 +114,21 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         return loadedAny
     }
 
-    private fun addRule(rawRule: String) {
-        var pattern = rawRule.replace('\\', '/')
+    fun addPatterns(rawPatterns: Iterable<String>): Boolean {
+        var addedAny = false
+        for (raw in rawPatterns) {
+            if (addRule(raw)) {
+                addedAny = true
+            }
+        }
+        return addedAny
+    }
+
+    private fun addRule(rawRule: String): Boolean {
+        val line = sanitizeRawLine(rawRule) ?: return false
+        if (isMalformedBracketPattern(line)) return false
+
+        var pattern = line.replace('\\', '/')
         val isNegation = pattern.startsWith("!")
         if (isNegation) {
             pattern = pattern.substring(1).trim()
@@ -72,56 +137,15 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         if (isDirectoryOnly) {
             pattern = pattern.removeSuffix("/")
         }
-        if (pattern.isEmpty()) return
+        if (pattern.isEmpty()) return false
 
         val regexStr = wildcardToRegex(pattern)
-        try {
+        return try {
             patterns.add(GitIgnoreRule(Regex(regexStr), isDirectoryOnly, isNegation))
+            true
         } catch (_: Exception) {
+            false
         }
-    }
-
-    private fun wildcardToRegex(pattern: String): String {
-        val sb = StringBuilder()
-        val startsWithSlash = pattern.startsWith("/")
-        val cleanPattern = if (startsWithSlash) pattern.substring(1) else pattern
-        val hasInternalSlash = cleanPattern.contains('/')
-
-        // gitignore 规范：含斜杠（除尾部斜杠外）的模式锚定在当前 .gitignore 所在目录根
-        if (startsWithSlash || hasInternalSlash) {
-            sb.append("^")
-        } else {
-            sb.append("(^|/)")
-        }
-
-        var i = 0
-        while (i < cleanPattern.length) {
-            val c = cleanPattern[i]
-            when (c) {
-                '*' -> {
-                    if (i + 1 < cleanPattern.length && cleanPattern[i + 1] == '*') {
-                        if (i + 2 < cleanPattern.length && cleanPattern[i + 2] == '/') {
-                            // **/ 同时匹配根目录（零层目录）与任意深层目录
-                            sb.append("(?:.*/)?")
-                            i += 2
-                        } else {
-                            sb.append(".*")
-                            i++
-                        }
-                    } else {
-                        sb.append("[^/]*")
-                    }
-                }
-                '?' -> sb.append("[^/]")
-                '.', '(', ')', '+', '|', '^', '$', '@', '%', '{', '}', '[', ']', '\\' -> {
-                    sb.append('\\').append(c)
-                }
-                else -> sb.append(c)
-            }
-            i++
-        }
-        sb.append("($|/)")
-        return sb.toString()
     }
 
     fun evaluatePath(relativePath: String, isDirectory: Boolean, initialIgnored: Boolean = false): Boolean {
@@ -152,15 +176,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
     }
 
     fun evaluate(virtualFile: VirtualFile, initialIgnored: Boolean): Boolean {
-        val rawRoot = rootDir.path.replace('\\', '/').trimEnd('/')
-        val rawFile = virtualFile.path.replace('\\', '/')
-        val rootNorm = MarkdownFormatter.normalizePathKey(rawRoot)
-        val fileNorm = MarkdownFormatter.normalizePathKey(rawFile)
-        val relativePath = if (fileNorm.startsWith("$rootNorm/") && rawFile.length > rawRoot.length) {
-            rawFile.substring(rawRoot.length + 1)
-        } else {
-            return initialIgnored
-        }
+        val relativePath = computeRelativeSubpath(rootDir.path, virtualFile.path) ?: return initialIgnored
         return evaluatePath(relativePath, virtualFile.isDirectory, initialIgnored)
     }
 
@@ -169,6 +185,136 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
     }
 
     companion object {
+        const val BLOCKCLIP_IGNORE_FILENAME = ".blockclipignore"
+
+        private fun sanitizeRawLine(rawLine: String): String? {
+            val line = rawLine.trimStart('\uFEFF').trim()
+            if (line.isEmpty() || line.startsWith("#") || line.contains('\u0000')) {
+                return null
+            }
+            if (line.startsWith("!") && line.substring(1).trim().isEmpty()) {
+                return null
+            }
+            return line
+        }
+
+        private fun isMalformedBracketPattern(pattern: String): Boolean {
+            var inBracket = false
+            var escaped = false
+            for (ch in pattern) {
+                if (escaped) {
+                    escaped = false
+                    continue
+                }
+                if (ch == '\\') {
+                    escaped = true
+                    continue
+                }
+                if (ch == '[') {
+                    inBracket = true
+                } else if (ch == ']' && inBracket) {
+                    inBracket = false
+                }
+            }
+            return inBracket
+        }
+
+        private fun wildcardToRegex(pattern: String): String {
+            val sb = StringBuilder()
+            val startsWithSlash = pattern.startsWith("/")
+            val cleanPattern = if (startsWithSlash) pattern.substring(1) else pattern
+            val hasInternalSlash = cleanPattern.contains('/')
+
+            // gitignore 规范：含斜杠（除尾部斜杠外）的模式锚定在当前忽略文件所在目录根
+            if (startsWithSlash || hasInternalSlash) {
+                sb.append("^")
+            } else {
+                sb.append("(^|/)")
+            }
+
+            var i = 0
+            while (i < cleanPattern.length) {
+                val c = cleanPattern[i]
+                when (c) {
+                    '*' -> {
+                        if (i + 1 < cleanPattern.length && cleanPattern[i + 1] == '*') {
+                            if (i + 2 < cleanPattern.length && cleanPattern[i + 2] == '/') {
+                                // **/ 同时匹配根目录（零层目录）与任意深层目录
+                                sb.append("(?:.*/)?")
+                                i += 2
+                            } else {
+                                sb.append(".*")
+                                i++
+                            }
+                        } else {
+                            sb.append("[^/]*")
+                        }
+                    }
+                    '?' -> sb.append("[^/]")
+                    '.', '(', ')', '+', '|', '^', '$', '@', '%', '{', '}', '[', ']', '\\' -> {
+                        sb.append('\\').append(c)
+                    }
+                    else -> sb.append(c)
+                }
+                i++
+            }
+            sb.append("($|/)")
+            return sb.toString()
+        }
+
+        private fun computeRelativeSubpath(baseDirPath: String, targetPath: String): String? {
+            val rawRoot = baseDirPath.replace('\\', '/').trimEnd('/')
+            val rawTarget = targetPath.replace('\\', '/')
+            val rootNorm = MarkdownFormatter.normalizePathKey(rawRoot)
+            val targetNorm = MarkdownFormatter.normalizePathKey(rawTarget)
+            return if (targetNorm.startsWith("$rootNorm/") && rawTarget.length > rawRoot.length) {
+                rawTarget.substring(rawRoot.length + 1)
+            } else {
+                null
+            }
+        }
+
+        private fun buildRootFilter(dir: File, options: FilterOptions): GitIgnoreFilter? {
+            val filter = GitIgnoreFilter(dir, includeDefaults = options.useDefaultIgnores)
+            var hasRules = options.useDefaultIgnores
+
+            if (options.useGitignore) {
+                // Git 规范：.git/info/exclude 优先级高于仓库根 .gitignore，应后加载以允许覆盖
+                if (filter.loadIgnoreFile(File(dir, ".gitignore"))) {
+                    hasRules = true
+                }
+                if (filter.loadIgnoreFile(File(dir, ".git/info/exclude"))) {
+                    hasRules = true
+                }
+            }
+
+            // .blockclipignore 在 .gitignore 与 .git/info/exclude 之后加载，优先级更高
+            if (filter.loadIgnoreFile(File(dir, BLOCKCLIP_IGNORE_FILENAME))) {
+                hasRules = true
+            }
+
+            if (options.customIgnorePatterns.isNotEmpty() && filter.addPatterns(options.customIgnorePatterns)) {
+                hasRules = true
+            }
+
+            return if (hasRules) filter else null
+        }
+
+        private fun buildSubdirFilter(dir: File, options: FilterOptions): GitIgnoreFilter? {
+            val filter = GitIgnoreFilter(dir, includeDefaults = false)
+            var hasRules = false
+
+            if (options.useGitignore && filter.loadIgnoreFile(File(dir, ".gitignore"))) {
+                hasRules = true
+            }
+
+            if (filter.loadIgnoreFile(File(dir, BLOCKCLIP_IGNORE_FILENAME))) {
+                hasRules = true
+            }
+
+            return if (hasRules) filter else null
+        }
+
         private fun isProjectExcluded(file: VirtualFile, project: Project?): Boolean {
             if (ApplicationManager.getApplication() == null || project == null || project.isDisposed) {
                 return false
@@ -239,7 +385,8 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             targets: List<VirtualFile>,
             projectBaseDir: File?,
             indicator: ProgressIndicator? = null,
-            project: Project? = null
+            project: Project? = null,
+            options: FilterOptions = BlockClipSettings.getCurrentFilterOptions()
         ): List<VirtualFile> {
             val uniqueByPath = LinkedHashMap<String, VirtualFile>()
             var lastReportedCount = 0
@@ -263,6 +410,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                         projectBaseDir = projectBaseDir,
                         indicator = indicator,
                         project = project,
+                        options = options,
                         onFileFound = { child ->
                             val key = MarkdownFormatter.normalizePathKey(child.path)
                             if (!uniqueByPath.containsKey(key)) {
@@ -286,9 +434,10 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             folder: VirtualFile,
             projectBaseDir: File?,
             indicator: ProgressIndicator? = null,
-            project: Project? = null
+            project: Project? = null,
+            options: FilterOptions = BlockClipSettings.getCurrentFilterOptions()
         ): List<VirtualFile> {
-            return collectAllFilesInternal(folder, projectBaseDir, indicator, project, onFileFound = null)
+            return collectAllFilesInternal(folder, projectBaseDir, indicator, project, options, onFileFound = null)
         }
 
         private fun collectAllFilesInternal(
@@ -296,13 +445,16 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             projectBaseDir: File?,
             indicator: ProgressIndicator?,
             project: Project?,
+            options: FilterOptions,
             onFileFound: ((VirtualFile) -> Unit)?
         ): List<VirtualFile> {
             val folderFile = File(folder.path)
             val filters = mutableListOf<GitIgnoreFilter>()
+            val includeMatcher = IncludeMatcher(options.includePatterns)
+            var includeRootDir = folderFile
 
             // 1. 构建多层级过滤器链：仅当 folder 位于 projectBaseDir 之下时以项目根为起点，
-            //    外部附加模块/目录则以 folder 自身为根，确保默认忽略规则与 .git/info/exclude 生效
+            //    外部附加模块/目录则以 folder 自身为根，确保默认忽略规则、.git/info/exclude、.blockclipignore 与 customIgnorePatterns 生效
             val rawRoot = projectBaseDir?.path?.replace('\\', '/')?.trimEnd('/')
             val rawFolder = folderFile.path.replace('\\', '/').trimEnd('/')
             val rootNorm = rawRoot?.let { MarkdownFormatter.normalizePathKey(it) }
@@ -311,11 +463,8 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                 (folderNorm == rootNorm || folderNorm.startsWith("$rootNorm/"))
 
             if (isUnderProjectBase) {
-                val rootFilter = GitIgnoreFilter(projectBaseDir!!, includeDefaults = true)
-                // Git 规范：.git/info/exclude 优先级高于仓库根 .gitignore，应后加载以允许覆盖
-                rootFilter.loadGitIgnore(File(projectBaseDir, ".gitignore"))
-                rootFilter.loadGitIgnore(File(projectBaseDir, ".git/info/exclude"))
-                filters.add(rootFilter)
+                includeRootDir = projectBaseDir!!
+                buildRootFilter(projectBaseDir, options)?.let { filters.add(it) }
 
                 if (folderNorm.startsWith("$rootNorm/") && rawRoot != null && rawFolder.length > rawRoot.length) {
                     val relParts = rawFolder
@@ -323,48 +472,55 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                         .split('/')
                         .filter { it.isNotEmpty() }
                     var cur = projectBaseDir
-                    for (part in relParts) {
-                        cur = File(cur, part)
-                        val giFile = File(cur, ".gitignore")
-                        if (giFile.exists() && giFile.isFile) {
-                            val midFilter = GitIgnoreFilter(cur, includeDefaults = false)
-                            if (midFilter.loadGitIgnore(giFile)) {
-                                filters.add(midFilter)
-                            }
-                        }
+                    // 先加载严格父级目录的忽略规则，不含目标目录自身
+                    for (i in 0 until relParts.size - 1) {
+                        cur = File(cur, relParts[i])
+                        buildSubdirFilter(cur, options)?.let { filters.add(it) }
                     }
 
-                    // 若用户主动复制一个自身已被父级规则/默认规则忽略的目录（如 dist / build / .vscode），
+                    // 若用户主动复制一个自身已被父级规则/默认规则忽略的目录（如 dist / build / .vscode 或 .blockclipignore 忽略的目录），
                     // 改为以该目录为根应用忽略规则，避免因目录名命中父级规则而将其内部文件全部过滤为空（与 VS Code 对齐）
                     val folderIgnoredByParent = filters.fold(false) { ignored, filter ->
                         filter.evaluate(folder, ignored)
                     }
                     if (folderIgnoredByParent) {
                         filters.clear()
-                        val localFilter = GitIgnoreFilter(folderFile, includeDefaults = true)
-                        localFilter.loadGitIgnore(File(folderFile, ".gitignore"))
-                        localFilter.loadGitIgnore(File(folderFile, ".git/info/exclude"))
-                        filters.add(localFilter)
+                        includeRootDir = folderFile
+                        buildRootFilter(folderFile, options)?.let { filters.add(it) }
+                    } else {
+                        buildSubdirFilter(folderFile, options)?.let { filters.add(it) }
                     }
                 }
             } else {
-                val localFilter = GitIgnoreFilter(folderFile, includeDefaults = true)
-                localFilter.loadGitIgnore(File(folderFile, ".gitignore"))
-                localFilter.loadGitIgnore(File(folderFile, ".git/info/exclude"))
-                filters.add(localFilter)
+                buildRootFilter(folderFile, options)?.let { filters.add(it) }
             }
 
             // 若用户主动右键复制了一个本身被标为 Excluded 的目录，则不再因父级排除状态将其子文件过滤为空
             val skipProjectExcluded = !isProjectExcluded(folder, project)
             val result = mutableListOf<VirtualFile>()
             val visitedDirs = mutableSetOf<String>()
-            traverse(folder, filters, result, visitedDirs, indicator, project, skipProjectExcluded, onFileFound)
+            traverse(
+                dir = folder,
+                includeRootDir = includeRootDir,
+                filters = filters,
+                includeMatcher = includeMatcher,
+                options = options,
+                result = result,
+                visitedDirs = visitedDirs,
+                indicator = indicator,
+                project = project,
+                skipProjectExcluded = skipProjectExcluded,
+                onFileFound = onFileFound
+            )
             return result
         }
 
         private fun traverse(
             dir: VirtualFile,
+            includeRootDir: File,
             filters: List<GitIgnoreFilter>,
+            includeMatcher: IncludeMatcher,
+            options: FilterOptions,
             result: MutableList<VirtualFile>,
             visitedDirs: MutableSet<String>,
             indicator: ProgressIndicator?,
@@ -383,14 +539,12 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                 return
             }
 
-            // 动态加载子目录自身的 .gitignore
+            // 动态加载子目录自身的 .gitignore 和 .blockclipignore
             val dirFile = File(dir.path)
-            val localGi = File(dirFile, ".gitignore")
-            val activeFilters = if (localGi.exists() && localGi.isFile &&
-                filters.none { MarkdownFormatter.normalizePathKey(it.rootDir.path) == MarkdownFormatter.normalizePathKey(dirFile.path) }
-            ) {
-                val subFilter = GitIgnoreFilter(dirFile, includeDefaults = false)
-                if (subFilter.loadGitIgnore(localGi)) filters + subFilter else filters
+            val dirNorm = MarkdownFormatter.normalizePathKey(dirFile.path)
+            val activeFilters = if (filters.none { MarkdownFormatter.normalizePathKey(it.rootDir.path) == dirNorm }) {
+                val subFilter = buildSubdirFilter(dirFile, options)
+                if (subFilter != null) filters + subFilter else filters
             } else {
                 filters
             }
@@ -399,7 +553,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             for (child in children) {
                 indicator?.checkCanceled()
                 if (!child.isValid) continue
-                // 敏感文件属于安全红线，不可被任何子目录 .gitignore 的 ! 规则反选放行
+                // 敏感文件属于安全红线，不可被任何 .gitignore / .blockclipignore 的 ! 规则或 includePatterns 放行
                 if (!child.isDirectory && MarkdownFormatter.isSensitiveFile(child.name)) {
                     continue
                 }
@@ -407,7 +561,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                 if (isHiddenOrExcludedInIde(child, project, skipProjectExcluded)) {
                     continue
                 }
-                // 从外到内链式评估多层 .gitignore，使子目录反选规则（!pattern）能够覆盖父级忽略规则
+                // 从外到内链式评估多层忽略规则，使子目录反选规则（!pattern）能够覆盖父级忽略规则
                 val isIgnored = activeFilters.fold(false) { ignored, filter ->
                     filter.evaluate(child, ignored)
                 }
@@ -415,8 +569,27 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                     continue
                 }
                 if (child.isDirectory) {
-                    traverse(child, activeFilters, result, visitedDirs, indicator, project, skipProjectExcluded, onFileFound)
+                    // 不因目录不匹配 includePatterns 而剪枝，因为其内部子文件可能匹配
+                    traverse(
+                        dir = child,
+                        includeRootDir = includeRootDir,
+                        filters = activeFilters,
+                        includeMatcher = includeMatcher,
+                        options = options,
+                        result = result,
+                        visitedDirs = visitedDirs,
+                        indicator = indicator,
+                        project = project,
+                        skipProjectExcluded = skipProjectExcluded,
+                        onFileFound = onFileFound
+                    )
                 } else {
+                    if (includeMatcher.isActive) {
+                        val relToRoot = computeRelativeSubpath(includeRootDir.path, child.path)
+                        if (relToRoot == null || !includeMatcher.matches(relToRoot)) {
+                            continue
+                        }
+                    }
                     result.add(child)
                     if (onFileFound != null) {
                         onFileFound(child)

@@ -1,6 +1,10 @@
 {
   "extension.description": "Copies file content with its relative path to the clipboard",
   "config.maxContentSizeMB.description": "Maximum total text size (in MB) allowed to copy to the clipboard. Set to 0 for unlimited.",
+  "config.customIgnorePatterns.description": "Additional glob patterns to exclude during folder copies, applied at the workspace root after .gitignore and .git/info/exclude.",
+  "config.includePatterns.description": "Glob patterns to include during folder copies (matched against root-relative POSIX paths). When non-empty, only matching non-ignored files are copied.",
+  "config.useDefaultIgnores.description": "Whether to apply BlockClip's built-in default ignore list (.git, node_modules, dist, build, lockfiles, etc.) during folder copies.",
+  "config.useGitignore.description": "Whether to respect .gitignore and .git/info/exclude files during folder copies.",
   "command.copySelection": "Copy Selected Code",
   "command.copyCode": "Copy Code",
   "command.copyFolderCode": "Copy Folder Code",

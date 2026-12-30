@@ -176,6 +176,32 @@
           "default": 50,
           "minimum": 0,
           "description": "%config.maxContentSizeMB.description%"
+        },
+        "blockClip.customIgnorePatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "%config.customIgnorePatterns.description%"
+        },
+        "blockClip.includePatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "%config.includePatterns.description%"
+        },
+        "blockClip.useDefaultIgnores": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.useDefaultIgnores.description%"
+        },
+        "blockClip.useGitignore": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.useGitignore.description%"
         }
       }
     }
