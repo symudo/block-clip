@@ -45,7 +45,11 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         private val chars: CharArray,
         private val anchored: Boolean
     ) {
-        fun matches(path: String, requireTrailingSlash: Boolean): Boolean {
+        fun matches(
+            path: String,
+            requireTrailingSlash: Boolean,
+            allowDescendantMatch: Boolean = true
+        ): Boolean {
             val acceptState = ops.size
             var current = BooleanArray(acceptState + 1)
             var next = BooleanArray(acceptState + 1)
@@ -56,7 +60,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             val len = path.length
             for (i in 0 until len) {
                 val c = path[i]
-                if (c == '/' && current[acceptState]) {
+                if (allowDescendantMatch && c == '/' && current[acceptState]) {
                     return true
                 }
 
@@ -266,15 +270,33 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
     }
 
     fun evaluatePath(relativePath: String, isDirectory: Boolean, initialIgnored: Boolean = false): Boolean {
-        val normalized = relativePath.replace('\\', '/').trimStart('/')
+        val normalized = relativePath.replace('\\', '/').trimStart('/').trimEnd('/')
         if (normalized.isEmpty()) return initialIgnored
         if (!isDirectory && MarkdownFormatter.isSensitiveFile(normalized)) {
             return true
         }
+
+        // 按由外到内顺序评估父目录段：若任一父目录在当前过滤器中处于忽略状态，
+        // 则其后代路径必须保持忽略，与递归遍历及 git check-ignore 行为保持一致
+        var slashIdx = normalized.indexOf('/')
+        while (slashIdx != -1) {
+            if (slashIdx > 0) {
+                val parentPath = normalized.substring(0, slashIdx)
+                if (evaluateExactPath(parentPath, isDirectory = true, initialIgnored = false)) {
+                    return true
+                }
+            }
+            slashIdx = normalized.indexOf('/', slashIdx + 1)
+        }
+
+        return evaluateExactPath(normalized, isDirectory, initialIgnored)
+    }
+
+    private fun evaluateExactPath(normalizedPath: String, isDirectory: Boolean, initialIgnored: Boolean): Boolean {
         var ignored = initialIgnored
         for (rule in patterns) {
-            // 目录规则（如 build/）同样忽略其内部文件（如 build/a.js），但不忽略同名普通文件（如 build）
-            if (rule.matcher.matches(normalized, requireTrailingSlash = rule.isDirectoryOnly && !isDirectory)) {
+            if (rule.isDirectoryOnly && !isDirectory) continue
+            if (rule.matcher.matches(normalizedPath, requireTrailingSlash = false, allowDescendantMatch = false)) {
                 ignored = !rule.isNegation
             }
         }
