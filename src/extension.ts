@@ -6,16 +6,21 @@ import { ClipStackManager } from './clipStack'
 import { parseCopiedFilePaths } from './explorerSelection'
 import { processItemsWithBoundedConcurrency } from './fileReader'
 import {
+  DEFAULT_INCLUDE_DIRECTORY_TREE,
   DEFAULT_MAX_CONTENT_SIZE_MB,
-  formatFileBlock,
+  DEFAULT_OUTPUT_FORMAT,
+  type DirectoryTreeMode,
+  formatDocument,
   formatLineRange,
   formatStats,
   getLanguage,
   isBinaryFile,
   isSensitiveFile,
   normalizePathKey,
+  type OutputFormat,
+  resolveIncludeDirectoryTree,
   resolveMaxContentLength,
-  sanitizeForClipboard
+  resolveOutputFormat
 } from './formatter'
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
@@ -54,6 +59,16 @@ function getMaxContentConfig(): { sizeMB: number; maxLength: number } {
     .get<number>('maxContentSizeMB', DEFAULT_MAX_CONTENT_SIZE_MB)
   const sizeMB = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_MAX_CONTENT_SIZE_MB
   return { sizeMB, maxLength: resolveMaxContentLength(sizeMB) }
+}
+
+function getOutputConfig(): { outputFormat: OutputFormat; includeDirectoryTree: DirectoryTreeMode } {
+  const config = vscode.workspace.getConfiguration('blockClip')
+  const rawFormat = config.get<string>('outputFormat', DEFAULT_OUTPUT_FORMAT)
+  const rawTree = config.get<string>('includeDirectoryTree', DEFAULT_INCLUDE_DIRECTORY_TREE)
+  return {
+    outputFormat: resolveOutputFormat(rawFormat),
+    includeDirectoryTree: resolveIncludeDirectoryTree(rawTree)
+  }
 }
 
 function getErrorMessage(error: unknown): string {
@@ -328,12 +343,20 @@ async function processUris(
   uris: vscode.Uri[],
   maxLength: number,
   progress?: ProgressReporter,
-  token?: vscode.CancellationToken
+  token?: vscode.CancellationToken,
+  formatOptions?: {
+    outputFormat?: OutputFormat
+    includeDirectoryTree?: DirectoryTreeMode
+    isFolderCopy?: boolean
+  }
 ): Promise<ProcessUrisResult> {
   const reportItem = progress ? createItemProgressCallback(progress) : undefined
 
   return processItemsWithBoundedConcurrency(uris, {
     maxLength,
+    outputFormat: formatOptions?.outputFormat,
+    includeDirectoryTree: formatOptions?.includeDirectoryTree,
+    isFolderCopy: formatOptions?.isFolderCopy,
     isCancelled: () => Boolean(token?.isCancellationRequested),
     onProgress: reportItem
       ? (processed, total, uri) => {
@@ -349,7 +372,15 @@ async function processUris(
     resolveSync: (uri, remainingBudget) => {
       const relativePath = getRelativePath(uri)
       if (uri.scheme !== 'untitled' && isBinaryFile(uri.fsPath)) {
-        return { status: 'block', block: `File: ${relativePath}\n` }
+        return {
+          status: 'entry',
+          entry: {
+            relativePath,
+            language: getLanguage(uri.fsPath),
+            content: '',
+            binary: true
+          }
+        }
       }
       const openDoc = findOpenDocument(uri)
       if (openDoc) {
@@ -358,7 +389,15 @@ async function processUris(
           return { status: 'too_large' }
         }
         const language = getLanguage(uri.fsPath, openDoc.languageId)
-        return { status: 'block', block: formatFileBlock(relativePath, language, fileContent) }
+        return {
+          status: 'entry',
+          entry: {
+            relativePath,
+            language,
+            content: fileContent,
+            binary: false
+          }
+        }
       }
       if (uri.scheme === 'untitled') {
         return { status: 'missing' }
@@ -375,10 +414,26 @@ async function processUris(
         return { status: 'too_large' }
       }
       if (readResult.status === 'binary') {
-        return { status: 'block', block: `File: ${relativePath}\n` }
+        return {
+          status: 'entry',
+          entry: {
+            relativePath,
+            language: getLanguage(uri.fsPath),
+            content: '',
+            binary: true
+          }
+        }
       }
       const language = getLanguage(uri.fsPath, readResult.languageId)
-      return { status: 'block', block: formatFileBlock(relativePath, language, readResult.content) }
+      return {
+        status: 'entry',
+        entry: {
+          relativePath,
+          language,
+          content: readResult.content,
+          binary: false
+        }
+      }
     }
   })
 }
@@ -465,6 +520,8 @@ async function copyMixedTargetUris(targetUris: vscode.Uri[]): Promise<void> {
   const resolvedTargets = await classifyTargetUris(targetUris)
   const hasDirectory = resolvedTargets.some((t) => t.kind === 'directory')
   const { sizeMB, maxLength } = getMaxContentConfig()
+  const { outputFormat, includeDirectoryTree } = getOutputConfig()
+  const formatOptions = { outputFormat, includeDirectoryTree, isFolderCopy: hasDirectory }
 
   let runResult: { cancelled: boolean; empty: boolean; firstFileUri?: vscode.Uri; result?: ProcessUrisResult }
 
@@ -483,7 +540,7 @@ async function copyMixedTargetUris(targetUris: vscode.Uri[]): Promise<void> {
         if (collected.files.length === 0) {
           return { cancelled: false, empty: true }
         }
-        const res = await processUris(collected.files, maxLength, progress, token)
+        const res = await processUris(collected.files, maxLength, progress, token, formatOptions)
         return {
           cancelled: Boolean(res.cancelled),
           empty: false,
@@ -507,9 +564,9 @@ async function copyMixedTargetUris(targetUris: vscode.Uri[]): Promise<void> {
               title: vscode.l10n.t('Copying selected files...'),
               cancellable: true
             },
-            (progress, token) => processUris(fileUris, maxLength, progress, token)
+            (progress, token) => processUris(fileUris, maxLength, progress, token, formatOptions)
           )
-        : await processUris(fileUris, maxLength)
+        : await processUris(fileUris, maxLength, undefined, undefined, formatOptions)
 
     runResult = {
       cancelled: Boolean(res.cancelled),
@@ -572,13 +629,29 @@ export function activate(context: vscode.ExtensionContext) {
 
     try {
       const { sizeMB, maxLength } = getMaxContentConfig()
+      const { outputFormat, includeDirectoryTree } = getOutputConfig()
       const doc = editor.document
       const selection = editor.selection
       const snippetText = doc.getText(selection)
       const lineRange = formatLineRange(selection.start.line, selection.end.line, selection.end.character)
       const relPath = getRelativePath(doc.uri)
       const lang = getLanguage(doc.uri.fsPath, doc.languageId)
-      const formatted = sanitizeForClipboard(formatFileBlock(relPath, lang, snippetText, lineRange))
+      const formatted = formatDocument(
+        [
+          {
+            relativePath: relPath,
+            language: lang,
+            content: snippetText,
+            lineRange,
+            binary: false
+          }
+        ],
+        {
+          outputFormat,
+          includeDirectoryTree,
+          isFolderCopy: false
+        }
+      )
 
       if (formatted.length > maxLength) {
         vscode.window.showWarningMessage(vscode.l10n.t('Selected content exceeds the {0}MB size limit.', sizeMB))
@@ -674,6 +747,7 @@ export function activate(context: vscode.ExtensionContext) {
 
         const folderName = path.basename(targetFolderUri.fsPath) || targetFolderUri.fsPath
         const { sizeMB, maxLength } = getMaxContentConfig()
+        const { outputFormat, includeDirectoryTree } = getOutputConfig()
 
         const runResult = await vscode.window.withProgress(
           {
@@ -690,7 +764,11 @@ export function activate(context: vscode.ExtensionContext) {
             if (allFileUris.length === 0) {
               return { cancelled: false as const, empty: true, result: undefined }
             }
-            const res = await processUris(allFileUris, maxLength, progress, token)
+            const res = await processUris(allFileUris, maxLength, progress, token, {
+              outputFormat,
+              includeDirectoryTree,
+              isFolderCopy: true
+            })
             return { cancelled: Boolean(res.cancelled), empty: false, result: res }
           }
         )
@@ -955,6 +1033,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     try {
       const { sizeMB, maxLength } = getMaxContentConfig()
+      const { outputFormat, includeDirectoryTree } = getOutputConfig()
       const {
         content: finalContent,
         processedCount,
@@ -970,12 +1049,19 @@ export function activate(context: vscode.ExtensionContext) {
             (progress, token) => {
               const reportItem = createItemProgressCallback(progress)
               return stackManager.formatAll(maxLength, {
+                outputFormat,
+                includeDirectoryTree,
+                isFolderCopy: false,
                 isCancelled: () => token.isCancellationRequested,
                 onProgress: (current, total, item) => reportItem(current, total, path.basename(item.relativePath))
               })
             }
           )
-        : await stackManager.formatAll(maxLength)
+        : await stackManager.formatAll(maxLength, {
+            outputFormat,
+            includeDirectoryTree,
+            isFolderCopy: false
+          })
 
       if (cancelled) {
         return

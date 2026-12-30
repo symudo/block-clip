@@ -14,7 +14,9 @@ import com.intellij.openapi.components.Storage
 class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> {
 
     data class StateData(
-        var maxContentSizeMB: Int = DEFAULT_MAX_CONTENT_SIZE_MB
+        var maxContentSizeMB: Int = DEFAULT_MAX_CONTENT_SIZE_MB,
+        var outputFormat: String = DEFAULT_OUTPUT_FORMAT,
+        var includeDirectoryTree: String = DEFAULT_INCLUDE_DIRECTORY_TREE
     )
 
     private var state = StateData()
@@ -22,7 +24,11 @@ class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> 
     override fun getState(): StateData = state
 
     override fun loadState(state: StateData) {
-        this.state = StateData(maxContentSizeMB = state.maxContentSizeMB.coerceAtLeast(0))
+        this.state = StateData(
+            maxContentSizeMB = state.maxContentSizeMB.coerceAtLeast(0),
+            outputFormat = MarkdownFormatter.OutputFormat.fromId(state.outputFormat).id,
+            includeDirectoryTree = MarkdownFormatter.DirectoryTreeMode.fromId(state.includeDirectoryTree).id
+        )
     }
 
     var maxContentSizeMB: Int
@@ -31,8 +37,22 @@ class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> 
             state.maxContentSizeMB = value.coerceAtLeast(0)
         }
 
+    var outputFormat: String
+        get() = MarkdownFormatter.OutputFormat.fromId(state.outputFormat).id
+        set(value) {
+            state.outputFormat = MarkdownFormatter.OutputFormat.fromId(value).id
+        }
+
+    var includeDirectoryTree: String
+        get() = MarkdownFormatter.DirectoryTreeMode.fromId(state.includeDirectoryTree).id
+        set(value) {
+            state.includeDirectoryTree = MarkdownFormatter.DirectoryTreeMode.fromId(value).id
+        }
+
     companion object {
         const val DEFAULT_MAX_CONTENT_SIZE_MB = 50
+        const val DEFAULT_OUTPUT_FORMAT = "markdown"
+        const val DEFAULT_INCLUDE_DIRECTORY_TREE = "auto"
 
         fun getInstance(): BlockClipSettings? {
             return ApplicationManager.getApplication()?.getService(BlockClipSettings::class.java)
@@ -44,6 +64,14 @@ class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> 
 
         fun getCurrentMaxLength(): Long {
             return MarkdownFormatter.resolveMaxContentLength(getCurrentMaxSizeMB())
+        }
+
+        fun getCurrentOutputFormat(): MarkdownFormatter.OutputFormat {
+            return MarkdownFormatter.OutputFormat.fromId(getInstance()?.outputFormat)
+        }
+
+        fun getCurrentIncludeDirectoryTree(): MarkdownFormatter.DirectoryTreeMode {
+            return MarkdownFormatter.DirectoryTreeMode.fromId(getInstance()?.includeDirectoryTree)
         }
     }
 }

@@ -236,6 +236,38 @@
           "default": 50,
           "minimum": 0,
           "description": "%config.maxContentSizeMB.description%"
+        },
+        "blockClip.outputFormat": {
+          "type": "string",
+          "enum": [
+            "markdown",
+            "xml",
+            "json",
+            "plain"
+          ],
+          "enumDescriptions": [
+            "%config.outputFormat.markdown%",
+            "%config.outputFormat.xml%",
+            "%config.outputFormat.json%",
+            "%config.outputFormat.plain%"
+          ],
+          "default": "markdown",
+          "description": "%config.outputFormat.description%"
+        },
+        "blockClip.includeDirectoryTree": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "always",
+            "never"
+          ],
+          "enumDescriptions": [
+            "%config.includeDirectoryTree.auto%",
+            "%config.includeDirectoryTree.always%",
+            "%config.includeDirectoryTree.never%"
+          ],
+          "default": "auto",
+          "description": "%config.includeDirectoryTree.description%"
         }
       }
     }

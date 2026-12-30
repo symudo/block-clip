@@ -67,7 +67,17 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
                     indicator.checkCanceled()
                     val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB()
                     val maxLength = BlockClipSettings.getCurrentMaxLength()
-                    val result = MarkdownFormatter.processFiles(files, project, maxLength, indicator)
+                    val outputFormat = BlockClipSettings.getCurrentOutputFormat()
+                    val includeDirectoryTree = BlockClipSettings.getCurrentIncludeDirectoryTree()
+                    val result = MarkdownFormatter.processFiles(
+                        files,
+                        project,
+                        maxLength,
+                        indicator,
+                        outputFormat,
+                        includeDirectoryTree,
+                        isFolderCopy = true
+                    )
 
                     if (result.processedCount == 0) {
                         val warnMsg = if (result.stoppedEarly) {

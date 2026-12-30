@@ -43,7 +43,16 @@ class CopySelectionAction : AnAction(), DumbAware {
             val file = FileDocumentManager.getInstance().getFile(document) ?: return false
             val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB()
             val maxLength = BlockClipSettings.getCurrentMaxLength()
-            val formatted = MarkdownFormatter.formatSelection(file, project, selectedText, lineRange)
+            val outputFormat = BlockClipSettings.getCurrentOutputFormat()
+            val includeDirectoryTree = BlockClipSettings.getCurrentIncludeDirectoryTree()
+            val formatted = MarkdownFormatter.formatSelection(
+                file,
+                project,
+                selectedText,
+                lineRange,
+                outputFormat,
+                includeDirectoryTree
+            )
             if (formatted.length.toLong() > maxLength) {
                 ActionHelpers.notify(project, BlockClipBundle.message("notification.error.too.large", maxSizeMB), NotificationType.WARNING)
                 return true

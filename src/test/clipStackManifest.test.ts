@@ -22,10 +22,21 @@ interface ManifestCommand {
   title: string
 }
 
+interface ManifestConfigProperty {
+  type: string
+  default: unknown
+  enum?: string[]
+  enumDescriptions?: string[]
+  description?: string
+}
+
 interface ExtensionManifest {
   contributes: {
     commands: ManifestCommand[]
     keybindings: ManifestKeybinding[]
+    configuration: {
+      properties: Record<string, ManifestConfigProperty>
+    }
     menus: {
       commandPalette?: ManifestMenuItem[]
       'copy-code-with-path.stackSubmenu': ManifestMenuItem[]
@@ -140,6 +151,24 @@ describe('Clip Stack manifest and Explorer shortcuts', () => {
     assert.strictEqual(nlsEn['command.removeFromStack'].includes('File/Folder'), false)
     assert.strictEqual(nlsZh['command.addToStack'].includes('文件/文件夹'), false)
     assert.strictEqual(nlsZh['command.removeFromStack'].includes('文件/文件夹'), false)
+  })
+
+  it('exposes blockClip.outputFormat and blockClip.includeDirectoryTree settings with expected defaults and enums', () => {
+    const props = manifest.contributes.configuration.properties
+
+    const outputFormat = props['blockClip.outputFormat']
+    assert.ok(outputFormat, 'Expected blockClip.outputFormat setting')
+    assert.strictEqual(outputFormat.type, 'string')
+    assert.strictEqual(outputFormat.default, 'markdown')
+    assert.deepStrictEqual(outputFormat.enum, ['markdown', 'xml', 'json', 'plain'])
+    assert.strictEqual(outputFormat.enumDescriptions?.length, 4)
+
+    const includeTree = props['blockClip.includeDirectoryTree']
+    assert.ok(includeTree, 'Expected blockClip.includeDirectoryTree setting')
+    assert.strictEqual(includeTree.type, 'string')
+    assert.strictEqual(includeTree.default, 'auto')
+    assert.deepStrictEqual(includeTree.enum, ['auto', 'always', 'never'])
+    assert.strictEqual(includeTree.enumDescriptions?.length, 3)
   })
 })
 

@@ -1,5 +1,20 @@
 import * as fs from 'node:fs/promises'
-import { BLOCK_SEPARATOR, isBinaryBuffer, sanitizeForClipboard } from './formatter'
+import {
+  assembleFormattedDocument,
+  BLOCK_SEPARATOR,
+  DEFAULT_INCLUDE_DIRECTORY_TREE,
+  DEFAULT_OUTPUT_FORMAT,
+  type DirectoryTreeMode,
+  type ExportEntry,
+  formatEntry,
+  getDirectoryTreeOverhead,
+  getDocumentWrapperOverhead,
+  getItemSeparator,
+  isBinaryBuffer,
+  type OutputFormat,
+  sanitizeForClipboard,
+  shouldIncludeDirectoryTree
+} from './formatter'
 
 export const BINARY_HEADER_SAMPLE_SIZE = 8192
 export const LARGE_FILE_HEADER_PROBE_THRESHOLD = 1024 * 1024
@@ -26,7 +41,11 @@ export interface FileReadAdapter<TFile> {
   isHeaderBinary?: (file: TFile, sampleSize: number) => Promise<boolean>
 }
 
-export type ItemResolution = { status: 'block'; block: string } | { status: 'missing' } | { status: 'too_large' }
+export type ItemResolution =
+  | { status: 'block'; block: string }
+  | { status: 'entry'; entry: ExportEntry }
+  | { status: 'missing' }
+  | { status: 'too_large' }
 
 export interface ProcessItemsResult {
   content: string
@@ -40,6 +59,9 @@ export interface ProcessItemsResult {
 export interface ProcessItemsOptions<T> {
   maxLength: number
   concurrency?: number
+  outputFormat?: OutputFormat
+  includeDirectoryTree?: DirectoryTreeMode
+  isFolderCopy?: boolean
   isCancelled?: () => boolean
   onProgress?: (processed: number, total: number, item: T) => void
   getFirstProcessedPath: (item: T) => string
@@ -136,10 +158,18 @@ function resolveConcurrency(concurrency?: number): number {
   return Math.max(1, Math.floor(concurrency))
 }
 
+function estimatePathTreeUpperBound(relativePath: string): number {
+  const segCount = relativePath.split(/[\\/]/).filter((s) => s.length > 0 && s !== '.').length
+  if (segCount === 0) {
+    return 0
+  }
+  return segCount * (4 * segCount + 12) + relativePath.length * 6
+}
+
 /**
  * 有界并发滑动窗口处理器：
  * - 最多预取 concurrency 个需要异步读盘的条目，控制内存与文件句柄占用；
- * - 严格按原始下标顺序提交结果、报告进度、计算 BLOCK_SEPARATOR 与 maxLength 预算；
+ * - 严格按原始下标顺序提交结果、报告进度、计算格式包装、目录树与分隔符的 maxLength 预算；
  * - 一旦遇到 too_large、预算耗尽或取消，立即停止调度新的读取任务。
  */
 export async function processItemsWithBoundedConcurrency<T>(
@@ -149,6 +179,9 @@ export async function processItemsWithBoundedConcurrency<T>(
   const {
     maxLength,
     concurrency,
+    outputFormat = DEFAULT_OUTPUT_FORMAT,
+    includeDirectoryTree = DEFAULT_INCLUDE_DIRECTORY_TREE,
+    isFolderCopy = false,
     isCancelled,
     onProgress,
     getFirstProcessedPath,
@@ -158,9 +191,16 @@ export async function processItemsWithBoundedConcurrency<T>(
   } = options
 
   const maxConcurrency = resolveConcurrency(concurrency)
+  const isUnlimited = maxLength >= Number.MAX_SAFE_INTEGER
+  const wrapperOverhead = getDocumentWrapperOverhead(outputFormat)
+  const itemSeparatorLength = getItemSeparator(outputFormat).length
   const total = items.length
   const formattedBlocks: string[] = []
-  let currentLength = 0
+  const acceptedPaths: string[] = []
+  let usedEntryMode = false
+  let currentBodyLength = 0
+  let currentTreeOverhead = 0
+  let cumulativeTreeUpperBound = 128
   let stoppedEarly = false
   let skippedMissingCount = 0
   let firstProcessedPath: string | undefined
@@ -176,12 +216,19 @@ export async function processItemsWithBoundedConcurrency<T>(
     cancelled: true
   })
 
+  const computeRemainingBudget = (): number => {
+    if (isUnlimited) {
+      return Number.MAX_SAFE_INTEGER
+    }
+    const sep = formattedBlocks.length > 0 ? itemSeparatorLength : 0
+    return maxLength - wrapperOverhead - currentBodyLength - sep - currentTreeOverhead
+  }
+
   const fillWindow = (commitIndex: number): void => {
     if (isCancelled?.()) {
       return
     }
-    const sep = formattedBlocks.length > 0 ? BLOCK_SEPARATOR.length : 0
-    const budget = maxLength - currentLength - sep
+    const budget = computeRemainingBudget()
     if (budget <= 0) {
       return
     }
@@ -217,8 +264,8 @@ export async function processItemsWithBoundedConcurrency<T>(
     const item = items[i]
     onProgress?.(i + 1, total, item)
 
-    const separatorLength = formattedBlocks.length > 0 ? BLOCK_SEPARATOR.length : 0
-    const remaining = maxLength - currentLength - separatorLength
+    const separatorLength = formattedBlocks.length > 0 ? itemSeparatorLength : 0
+    const remaining = computeRemainingBudget()
     if (remaining <= 0) {
       stoppedEarly = true
       break
@@ -273,22 +320,64 @@ export async function processItemsWithBoundedConcurrency<T>(
       break
     }
 
-    if (resolution.block.length > remaining) {
-      stoppedEarly = true
-      break
+    if (resolution.status === 'entry') {
+      usedEntryMode = true
+      const formattedBlock = formatEntry(resolution.entry, outputFormat)
+      const nextBodyLength = currentBodyLength + separatorLength + formattedBlock.length
+      const nextCount = formattedBlocks.length + 1
+      const willIncludeTree = shouldIncludeDirectoryTree(includeDirectoryTree, nextCount, isFolderCopy)
+      const nextTreeUpperBound = cumulativeTreeUpperBound + estimatePathTreeUpperBound(resolution.entry.relativePath)
+
+      if (!isUnlimited) {
+        if (wrapperOverhead + nextBodyLength > maxLength) {
+          stoppedEarly = true
+          break
+        }
+        if (willIncludeTree) {
+          if (wrapperOverhead + nextBodyLength + nextTreeUpperBound > maxLength) {
+            const candidatePaths = [...acceptedPaths, resolution.entry.relativePath]
+            const exactTreeOverhead = getDirectoryTreeOverhead(candidatePaths, outputFormat)
+            if (wrapperOverhead + nextBodyLength + exactTreeOverhead > maxLength) {
+              stoppedEarly = true
+              break
+            }
+            currentTreeOverhead = exactTreeOverhead
+          }
+        }
+      }
+
+      if (!firstProcessedPath) {
+        firstProcessedPath = getFirstProcessedPath(item)
+      }
+      formattedBlocks.push(formattedBlock)
+      acceptedPaths.push(resolution.entry.relativePath)
+      currentBodyLength = nextBodyLength
+      cumulativeTreeUpperBound = nextTreeUpperBound
+    } else {
+      if (!isUnlimited && resolution.block.length > remaining) {
+        stoppedEarly = true
+        break
+      }
+
+      if (!firstProcessedPath) {
+        firstProcessedPath = getFirstProcessedPath(item)
+      }
+      formattedBlocks.push(resolution.block)
+      currentBodyLength += separatorLength + resolution.block.length
     }
 
-    if (!firstProcessedPath) {
-      firstProcessedPath = getFirstProcessedPath(item)
-    }
-    formattedBlocks.push(resolution.block)
-    currentLength += separatorLength + resolution.block.length
     if (inFlight.size > 0) {
       fillWindow(i + 1)
     }
   }
 
-  const finalContent = sanitizeForClipboard(formattedBlocks.join(BLOCK_SEPARATOR))
+  const finalContent = usedEntryMode
+    ? assembleFormattedDocument(formattedBlocks, acceptedPaths, {
+        outputFormat,
+        includeDirectoryTree,
+        isFolderCopy
+      })
+    : sanitizeForClipboard(formattedBlocks.join(BLOCK_SEPARATOR))
   return {
     content: finalContent,
     processedCount: formattedBlocks.length,

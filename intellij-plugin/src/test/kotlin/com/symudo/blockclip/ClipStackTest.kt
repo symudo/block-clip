@@ -167,16 +167,58 @@ class ClipStackTest {
         val block1Len = MarkdownFormatter.formatClipItem(item1, null).length
         val block2Len = MarkdownFormatter.formatClipItem(item2, null).length
         val exactWithoutSep = (block1Len + block2Len).toLong()
-        val sepTruncated = MarkdownFormatter.processClipItems(listOf(item1, item2), null, maxLength = exactWithoutSep)
+        val sepTruncated = MarkdownFormatter.processClipItems(
+            listOf(item1, item2),
+            null,
+            maxLength = exactWithoutSep,
+            includeDirectoryTree = MarkdownFormatter.DirectoryTreeMode.NEVER
+        )
         assertEquals(1, sepTruncated.processedCount)
         assertTrue(sepTruncated.stoppedEarly)
         assertTrue(sepTruncated.content.length.toLong() <= exactWithoutSep)
 
         val exactWithSep = exactWithoutSep + MarkdownFormatter.BLOCK_SEPARATOR.length.toLong()
-        val sepFits = MarkdownFormatter.processClipItems(listOf(item1, item2), null, maxLength = exactWithSep)
+        val sepFits = MarkdownFormatter.processClipItems(
+            listOf(item1, item2),
+            null,
+            maxLength = exactWithSep,
+            includeDirectoryTree = MarkdownFormatter.DirectoryTreeMode.NEVER
+        )
         assertEquals(2, sepFits.processedCount)
         assertFalse(sepFits.stoppedEarly)
         assertEquals(exactWithSep, sepFits.content.length.toLong())
+
+        // 验证开启目录树和各种输出格式时，maxLength 预算包含目录树头部与格式包装，且目录树不包含被截断文件
+        val fileA = DummyVirtualFile("a.ts", rawContent = "export const a = 1;")
+        val fileB = DummyVirtualFile("b.ts", rawContent = "export const b = 2;")
+        val fileC = DummyVirtualFile("c.ts", rawContent = "export const c = 3;")
+        for (format in MarkdownFormatter.OutputFormat.entries) {
+            val full = MarkdownFormatter.processFiles(
+                listOf(fileA, fileB, fileC),
+                null,
+                maxLength = Long.MAX_VALUE,
+                outputFormat = format,
+                includeDirectoryTree = MarkdownFormatter.DirectoryTreeMode.AUTO,
+                isFolderCopy = true
+            )
+            assertEquals(3, full.processedCount)
+            assertFalse(full.stoppedEarly)
+            assertTrue(full.content.contains("c.ts"))
+
+            val tightBudget = full.content.length.toLong() - 1L
+            val tight = MarkdownFormatter.processFiles(
+                listOf(fileA, fileB, fileC),
+                null,
+                maxLength = tightBudget,
+                outputFormat = format,
+                includeDirectoryTree = MarkdownFormatter.DirectoryTreeMode.AUTO,
+                isFolderCopy = true
+            )
+            assertEquals(2, tight.processedCount)
+            assertTrue(tight.stoppedEarly)
+            assertTrue(tight.content.length.toLong() <= tightBudget)
+            assertFalse(tight.content.contains("c.ts"))
+        }
     }
 
     @Test
@@ -214,7 +256,8 @@ class ClipStackTest {
         val resWithSmallBinary = MarkdownFormatter.processFiles(
             listOf(smallOverBudgetBinary, normalCodeFile),
             null,
-            maxLength = 100
+            maxLength = 100,
+            includeDirectoryTree = MarkdownFormatter.DirectoryTreeMode.NEVER
         )
         assertEquals(2, resWithSmallBinary.processedCount)
         assertFalse(resWithSmallBinary.stoppedEarly)

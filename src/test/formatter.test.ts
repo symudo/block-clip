@@ -1,9 +1,14 @@
 import assert from 'node:assert'
 import { describe, it } from 'node:test'
 import {
+  buildDirectoryTree,
   DEFAULT_MAX_CONTENT_SIZE_MB,
+  type ExportEntry,
+  escapeXmlAttr,
+  escapeXmlText,
   estimateTokens,
   formatBytes,
+  formatDocument,
   formatFileBlock,
   formatLineRange,
   formatStats,
@@ -13,8 +18,11 @@ import {
   isBinaryFile,
   isSensitiveFile,
   normalizePathKey,
+  resolveIncludeDirectoryTree,
   resolveMaxContentLength,
-  sanitizeForClipboard
+  resolveOutputFormat,
+  sanitizeForClipboard,
+  shouldIncludeDirectoryTree
 } from '../formatter'
 
 describe('Formatter & Helpers', () => {
@@ -117,5 +125,158 @@ describe('Formatter & Helpers', () => {
     assert.strictEqual(resolveMaxContentLength(0), Number.MAX_SAFE_INTEGER)
     assert.strictEqual(resolveMaxContentLength(-5), Number.MAX_SAFE_INTEGER)
     assert.strictEqual(resolveMaxContentLength(Number.NaN), DEFAULT_MAX_CONTENT_SIZE_MB * 1024 * 1024)
+  })
+
+  it('resolves outputFormat and includeDirectoryTree with safe defaults', () => {
+    assert.strictEqual(resolveOutputFormat('markdown'), 'markdown')
+    assert.strictEqual(resolveOutputFormat('xml'), 'xml')
+    assert.strictEqual(resolveOutputFormat('json'), 'json')
+    assert.strictEqual(resolveOutputFormat('plain'), 'plain')
+    assert.strictEqual(resolveOutputFormat('invalid'), 'markdown')
+    assert.strictEqual(resolveOutputFormat(undefined), 'markdown')
+
+    assert.strictEqual(resolveIncludeDirectoryTree('auto'), 'auto')
+    assert.strictEqual(resolveIncludeDirectoryTree('always'), 'always')
+    assert.strictEqual(resolveIncludeDirectoryTree('never'), 'never')
+    assert.strictEqual(resolveIncludeDirectoryTree('invalid'), 'auto')
+
+    assert.strictEqual(shouldIncludeDirectoryTree('auto', 0, true), false)
+    assert.strictEqual(shouldIncludeDirectoryTree('auto', 1, false), false)
+    assert.strictEqual(shouldIncludeDirectoryTree('auto', 1, true), true)
+    assert.strictEqual(shouldIncludeDirectoryTree('auto', 2, false), true)
+    assert.strictEqual(shouldIncludeDirectoryTree('always', 1, false), true)
+    assert.strictEqual(shouldIncludeDirectoryTree('never', 5, true), false)
+  })
+
+  it('builds deterministic sorted ASCII directory trees with deduplication', () => {
+    assert.strictEqual(buildDirectoryTree([]), '')
+
+    const tree = buildDirectoryTree([
+      'README.md',
+      'src/utils/b.ts',
+      'src\\index.ts',
+      'src/utils/a.ts',
+      'src/index.ts',
+      './package.json'
+    ])
+    const expected = [
+      '├── src/',
+      '│   ├── utils/',
+      '│   │   ├── a.ts',
+      '│   │   └── b.ts',
+      '│   └── index.ts',
+      '├── README.md',
+      '└── package.json'
+    ].join('\n')
+    assert.strictEqual(tree, expected)
+  })
+
+  it('formats single and multi-file outputs identically across markdown, xml, json, and plain', () => {
+    const entries: ExportEntry[] = [
+      {
+        relativePath: 'src/app.ts',
+        language: 'typescript',
+        content: 'const x = a < b && c > d; // </file> "quote"',
+        lineRange: 'lines 1-3',
+        binary: false
+      },
+      {
+        relativePath: 'assets/logo.png',
+        language: 'plaintext',
+        content: '',
+        binary: true
+      }
+    ]
+
+    // Single file in default auto/markdown mode omits tree and matches legacy formatFileBlock
+    const singleMd = formatDocument([entries[0]], { outputFormat: 'markdown', includeDirectoryTree: 'auto' })
+    assert.strictEqual(
+      singleMd,
+      formatFileBlock('src/app.ts', 'typescript', 'const x = a < b && c > d; // </file> "quote"', 'lines 1-3')
+    )
+
+    // Multi-file markdown includes directory tree by default
+    const multiMd = formatDocument(entries, { outputFormat: 'markdown', includeDirectoryTree: 'auto' })
+    assert.strictEqual(
+      multiMd,
+      [
+        'Directory Structure:\n\n```text\n├── assets/\n│   └── logo.png\n└── src/\n    └── app.ts\n```\n',
+        formatFileBlock('src/app.ts', 'typescript', 'const x = a < b && c > d; // </file> "quote"', 'lines 1-3'),
+        'File: assets/logo.png\n'
+      ].join('\n\n---\n\n')
+    )
+
+    // XML escapes special characters, attributes, closing tags, and strips invalid control chars
+    assert.strictEqual(escapeXmlText('a < b & c > d\u0007\u0000'), 'a &lt; b &amp; c &gt; d')
+    assert.strictEqual(escapeXmlAttr('a"b\'c&<d>'), 'a&quot;b&apos;c&amp;&lt;d&gt;')
+
+    const xmlOut = formatDocument(entries, { outputFormat: 'xml', includeDirectoryTree: 'auto' })
+    const expectedXml = [
+      '<blockclip>',
+      '<directory_structure>',
+      '├── assets/',
+      '│   └── logo.png',
+      '└── src/',
+      '    └── app.ts',
+      '</directory_structure>',
+      '<files>',
+      '<file path="src/app.ts" language="typescript" lines="lines 1-3">',
+      'const x = a &lt; b &amp;&amp; c &gt; d; // &lt;/file&gt; "quote"',
+      '</file>',
+      '<file path="assets/logo.png" binary="true" />',
+      '</files>',
+      '</blockclip>\n'
+    ].join('\n')
+    assert.strictEqual(xmlOut, expectedXml)
+
+    // JSON produces valid parseable JSON with exact structure
+    const jsonOut = formatDocument(entries, { outputFormat: 'json', includeDirectoryTree: 'auto' })
+    const parsed = JSON.parse(jsonOut) as {
+      directoryTree?: string
+      files: Array<{ path: string; language: string; lineRange?: string; binary: boolean; content: string }>
+    }
+    assert.strictEqual(parsed.directoryTree, '├── assets/\n│   └── logo.png\n└── src/\n    └── app.ts')
+    assert.deepStrictEqual(parsed.files, [
+      {
+        path: 'src/app.ts',
+        language: 'typescript',
+        lineRange: 'lines 1-3',
+        binary: false,
+        content: 'const x = a < b && c > d; // </file> "quote"'
+      },
+      {
+        path: 'assets/logo.png',
+        language: 'plaintext',
+        binary: true,
+        content: ''
+      }
+    ])
+
+    // JSON without directory tree omits directoryTree key
+    const jsonNoTree = formatDocument([entries[0]], { outputFormat: 'json', includeDirectoryTree: 'auto' })
+    const parsedNoTree = JSON.parse(jsonNoTree) as Record<string, unknown>
+    assert.strictEqual('directoryTree' in parsedNoTree, false)
+
+    // Plain format uses clean dividers and no code fences
+    const plainOut = formatDocument(entries, { outputFormat: 'plain', includeDirectoryTree: 'auto' })
+    const expectedPlain = [
+      '================',
+      'Directory Structure',
+      '================',
+      '├── assets/',
+      '│   └── logo.png',
+      '└── src/',
+      '    └── app.ts',
+      '',
+      '================',
+      'File: src/app.ts (lines 1-3)',
+      '================',
+      'const x = a < b && c > d; // </file> "quote"',
+      '',
+      '================',
+      'File: assets/logo.png (binary)',
+      '================\n'
+    ].join('\n')
+    assert.strictEqual(plainOut, expectedPlain)
   })
 })

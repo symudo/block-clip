@@ -4,6 +4,53 @@ export const DEFAULT_MAX_CONTENT_SIZE_MB = 50
 export const MAX_CONTENT_LENGTH = DEFAULT_MAX_CONTENT_SIZE_MB * 1024 * 1024
 export const BLOCK_SEPARATOR = '\n\n---\n\n'
 
+export type OutputFormat = 'markdown' | 'xml' | 'json' | 'plain'
+export type DirectoryTreeMode = 'auto' | 'always' | 'never'
+
+export const DEFAULT_OUTPUT_FORMAT: OutputFormat = 'markdown'
+export const DEFAULT_INCLUDE_DIRECTORY_TREE: DirectoryTreeMode = 'auto'
+
+export interface ExportEntry {
+  relativePath: string
+  language: string
+  content: string
+  lineRange?: string
+  binary: boolean
+}
+
+export interface FormatDocumentOptions {
+  outputFormat?: OutputFormat
+  includeDirectoryTree?: DirectoryTreeMode
+  isFolderCopy?: boolean
+}
+
+export function resolveOutputFormat(value: unknown): OutputFormat {
+  if (value === 'markdown' || value === 'xml' || value === 'json' || value === 'plain') {
+    return value
+  }
+  return DEFAULT_OUTPUT_FORMAT
+}
+
+export function resolveIncludeDirectoryTree(value: unknown): DirectoryTreeMode {
+  if (value === 'auto' || value === 'always' || value === 'never') {
+    return value
+  }
+  return DEFAULT_INCLUDE_DIRECTORY_TREE
+}
+
+export function shouldIncludeDirectoryTree(mode: DirectoryTreeMode, itemCount: number, isFolderCopy = false): boolean {
+  if (itemCount <= 0) {
+    return false
+  }
+  if (mode === 'always') {
+    return true
+  }
+  if (mode === 'never') {
+    return false
+  }
+  return isFolderCopy || itemCount >= 2
+}
+
 /**
  * 将用户配置的 MB 上限换算为最大字符/字节数。
  * 0 或负数表示无限制（Number.MAX_SAFE_INTEGER）；非有限数字回退默认值。
@@ -305,4 +352,275 @@ export function formatFileBlock(relativePath: string, language: string, content:
   const header = lineRange ? `File: ${relativePath} (${lineRange})` : `File: ${relativePath}`
   const fence = getCodeFence(content)
   return `${header}\n\n${fence}${language}\n${content}\n${fence}\n`
+}
+
+interface DirectoryTreeNode {
+  name: string
+  children: Map<string, DirectoryTreeNode>
+}
+
+function compareTreeNodes(a: DirectoryTreeNode, b: DirectoryTreeNode): number {
+  const aIsDir = a.children.size > 0
+  const bIsDir = b.children.size > 0
+  if (aIsDir !== bIsDir) {
+    return aIsDir ? -1 : 1
+  }
+  if (a.name < b.name) {
+    return -1
+  }
+  if (a.name > b.name) {
+    return 1
+  }
+  return 0
+}
+
+function renderTreeChildren(childrenMap: Map<string, DirectoryTreeNode>, prefix: string, lines: string[]): void {
+  const children = Array.from(childrenMap.values()).sort(compareTreeNodes)
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i]
+    const isLast = i === children.length - 1
+    const connector = isLast ? '└── ' : '├── '
+    const isDir = child.children.size > 0
+    lines.push(`${prefix}${connector}${isDir ? `${child.name}/` : child.name}`)
+    if (isDir) {
+      renderTreeChildren(child.children, `${prefix}${isLast ? '    ' : '│   '}`, lines)
+    }
+  }
+}
+
+/**
+ * 根据实际包含的相对路径列表生成确定性、按目录优先字典序排列的 ASCII 目录树。
+ */
+export function buildDirectoryTree(relativePaths: readonly string[]): string {
+  const root: DirectoryTreeNode = { name: '', children: new Map() }
+
+  for (const rawPath of relativePaths) {
+    const segments = rawPath
+      .replace(/\\/g, '/')
+      .split('/')
+      .filter((seg) => seg.length > 0 && seg !== '.')
+    if (segments.length === 0) {
+      continue
+    }
+    let current = root
+    for (const seg of segments) {
+      let next = current.children.get(seg)
+      if (!next) {
+        next = { name: seg, children: new Map() }
+        current.children.set(seg, next)
+      }
+      current = next
+    }
+  }
+
+  if (root.children.size === 0) {
+    return ''
+  }
+
+  const lines: string[] = []
+  renderTreeChildren(root.children, '', lines)
+  return lines.join('\n')
+}
+
+function stripInvalidXmlChars(text: string): string {
+  let result = ''
+  let lastIndex = 0
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    const isInvalid = code <= 0x08 || code === 0x0b || code === 0x0c || (code >= 0x0e && code <= 0x1f)
+    if (isInvalid) {
+      if (i > lastIndex) {
+        result += text.slice(lastIndex, i)
+      }
+      lastIndex = i + 1
+    }
+  }
+  if (lastIndex === 0) {
+    return text
+  }
+  if (lastIndex < text.length) {
+    result += text.slice(lastIndex)
+  }
+  return result
+}
+
+export function escapeXmlText(text: string): string {
+  const cleaned = stripInvalidXmlChars(text)
+  return cleaned.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+export function escapeXmlAttr(value: string): string {
+  return escapeXmlText(value).replace(/"/g, '&quot;').replace(/'/g, '&apos;')
+}
+
+const XML_WRAPPER_PREFIX = '<blockclip>\n<files>\n'
+const XML_WRAPPER_SUFFIX = '\n</files>\n</blockclip>\n'
+const JSON_WRAPPER_PREFIX = '{\n  "files": [\n'
+const JSON_WRAPPER_SUFFIX = '\n  ]\n}\n'
+const PLAIN_DIVIDER = '================'
+
+export function getDocumentWrapperOverhead(outputFormat: OutputFormat): number {
+  switch (outputFormat) {
+    case 'markdown':
+      return 0
+    case 'plain':
+      return 1
+    case 'xml':
+      return XML_WRAPPER_PREFIX.length + XML_WRAPPER_SUFFIX.length
+    case 'json':
+      return JSON_WRAPPER_PREFIX.length + JSON_WRAPPER_SUFFIX.length
+  }
+}
+
+export function getItemSeparator(outputFormat: OutputFormat): string {
+  switch (outputFormat) {
+    case 'markdown':
+      return BLOCK_SEPARATOR
+    case 'plain':
+      return '\n\n'
+    case 'xml':
+      return '\n'
+    case 'json':
+      return ',\n'
+  }
+}
+
+export function formatEntry(entry: ExportEntry, outputFormat: OutputFormat = DEFAULT_OUTPUT_FORMAT): string {
+  const cleanContent = sanitizeForClipboard(entry.content)
+  switch (outputFormat) {
+    case 'markdown':
+      if (entry.binary) {
+        return `File: ${entry.relativePath}\n`
+      }
+      return formatFileBlock(entry.relativePath, entry.language, cleanContent, entry.lineRange)
+    case 'xml': {
+      const pathAttr = escapeXmlAttr(entry.relativePath)
+      const linesAttr = entry.lineRange ? ` lines="${escapeXmlAttr(entry.lineRange)}"` : ''
+      if (entry.binary) {
+        return `<file path="${pathAttr}"${linesAttr} binary="true" />`
+      }
+      const langAttr = escapeXmlAttr(entry.language)
+      return `<file path="${pathAttr}" language="${langAttr}"${linesAttr}>\n${escapeXmlText(cleanContent)}\n</file>`
+    }
+    case 'json': {
+      const jsonObj: Record<string, unknown> = {
+        path: entry.relativePath,
+        language: entry.language
+      }
+      if (entry.lineRange !== undefined) {
+        jsonObj.lineRange = entry.lineRange
+      }
+      jsonObj.binary = entry.binary
+      jsonObj.content = entry.binary ? '' : cleanContent
+      return JSON.stringify(jsonObj, null, 2)
+        .split('\n')
+        .map((line) => `    ${line}`)
+        .join('\n')
+    }
+    case 'plain': {
+      if (entry.binary) {
+        return `${PLAIN_DIVIDER}\nFile: ${entry.relativePath} (binary)\n${PLAIN_DIVIDER}`
+      }
+      const header = entry.lineRange
+        ? `File: ${entry.relativePath} (${entry.lineRange})`
+        : `File: ${entry.relativePath}`
+      return `${PLAIN_DIVIDER}\n${header}\n${PLAIN_DIVIDER}\n${cleanContent}`
+    }
+  }
+}
+
+export function formatDirectoryTreeSection(tree: string, outputFormat: OutputFormat): string {
+  if (!tree) {
+    return ''
+  }
+  switch (outputFormat) {
+    case 'markdown': {
+      const fence = getCodeFence(tree)
+      return `Directory Structure:\n\n${fence}text\n${tree}\n${fence}\n`
+    }
+    case 'xml':
+      return `<directory_structure>\n${escapeXmlText(tree)}\n</directory_structure>`
+    case 'json':
+      return `  "directoryTree": ${JSON.stringify(tree)},`
+    case 'plain':
+      return `${PLAIN_DIVIDER}\nDirectory Structure\n${PLAIN_DIVIDER}\n${tree}`
+  }
+}
+
+export function getDirectoryTreeOverhead(relativePaths: readonly string[], outputFormat: OutputFormat): number {
+  const tree = buildDirectoryTree(relativePaths)
+  if (!tree) {
+    return 0
+  }
+  const section = formatDirectoryTreeSection(tree, outputFormat)
+  switch (outputFormat) {
+    case 'markdown':
+      return section.length + BLOCK_SEPARATOR.length
+    case 'plain':
+      return section.length + 2
+    case 'xml':
+    case 'json':
+      return section.length + 1
+  }
+}
+
+export function assembleFormattedDocument(
+  formattedEntries: readonly string[],
+  relativePaths: readonly string[],
+  options?: FormatDocumentOptions
+): string {
+  if (formattedEntries.length === 0) {
+    return ''
+  }
+  const outputFormat = options?.outputFormat ?? DEFAULT_OUTPUT_FORMAT
+  const includeMode = options?.includeDirectoryTree ?? DEFAULT_INCLUDE_DIRECTORY_TREE
+  const includeTree = shouldIncludeDirectoryTree(includeMode, formattedEntries.length, options?.isFolderCopy ?? false)
+  const tree = includeTree ? buildDirectoryTree(relativePaths) : ''
+  const treeSection = tree ? formatDirectoryTreeSection(tree, outputFormat) : ''
+  const body = formattedEntries.join(getItemSeparator(outputFormat))
+
+  let output: string
+  switch (outputFormat) {
+    case 'markdown':
+      output = treeSection ? `${treeSection}${BLOCK_SEPARATOR}${body}` : body
+      break
+    case 'plain':
+      output = `${treeSection ? `${treeSection}\n\n${body}` : body}\n`
+      break
+    case 'xml': {
+      const parts = ['<blockclip>']
+      if (treeSection) {
+        parts.push(treeSection)
+      }
+      parts.push('<files>')
+      parts.push(body)
+      parts.push('</files>')
+      parts.push('</blockclip>\n')
+      output = parts.join('\n')
+      break
+    }
+    case 'json': {
+      const parts = ['{']
+      if (treeSection) {
+        parts.push(treeSection)
+      }
+      parts.push('  "files": [')
+      parts.push(body)
+      parts.push('  ]')
+      parts.push('}\n')
+      output = parts.join('\n')
+      break
+    }
+  }
+  return sanitizeForClipboard(output)
+}
+
+export function formatDocument(entries: readonly ExportEntry[], options?: FormatDocumentOptions): string {
+  if (entries.length === 0) {
+    return ''
+  }
+  const outputFormat = options?.outputFormat ?? DEFAULT_OUTPUT_FORMAT
+  const formattedEntries = entries.map((entry) => formatEntry(entry, outputFormat))
+  const relativePaths = entries.map((entry) => entry.relativePath)
+  return assembleFormattedDocument(formattedEntries, relativePaths, options)
 }

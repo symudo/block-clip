@@ -422,15 +422,93 @@ describe('ClipStackStore', () => {
     ])
 
     // 单个块: "File: a.ts\n\n```ts\n1\n```\n" 长度 = 24；两块合计 48，加上分隔符 "\n\n---\n\n"(7) 为 55
-    const exactTwoWithoutSep = await store.formatAll(async () => ({ status: 'missing' }), 48)
+    const exactTwoWithoutSep = await store.formatAll(async () => ({ status: 'missing' }), 48, {
+      includeDirectoryTree: 'never'
+    })
     assert.strictEqual(exactTwoWithoutSep.processedCount, 1)
     assert.strictEqual(exactTwoWithoutSep.stoppedEarly, true)
     assert.ok(exactTwoWithoutSep.content.length <= 48)
 
-    const exactTwoWithSep = await store.formatAll(async () => ({ status: 'missing' }), 55)
+    const exactTwoWithSep = await store.formatAll(async () => ({ status: 'missing' }), 55, {
+      includeDirectoryTree: 'never'
+    })
     assert.strictEqual(exactTwoWithSep.processedCount, 2)
     assert.strictEqual(exactTwoWithSep.stoppedEarly, false)
     assert.strictEqual(exactTwoWithSep.content.length, 55)
+
+    // 开启默认 auto 目录树时，两项输出必须包含目录树且同样严格遵守 maxLength 预算
+    const withAutoTree = await store.formatAll(async () => ({ status: 'missing' }))
+    assert.strictEqual(withAutoTree.processedCount, 2)
+    assert.ok(withAutoTree.content.startsWith('Directory Structure:\n\n```text\n├── a.ts\n└── b.ts\n```\n'))
+
+    const treeBudgetTight = await store.formatAll(async () => ({ status: 'missing' }), withAutoTree.content.length - 1)
+    assert.strictEqual(treeBudgetTight.processedCount, 1)
+    assert.strictEqual(treeBudgetTight.stoppedEarly, true)
+    assert.ok(treeBudgetTight.content.length <= withAutoTree.content.length - 1)
+    assert.strictEqual(treeBudgetTight.content.includes('b.ts'), false)
+
+    const treeBudgetExact = await store.formatAll(async () => ({ status: 'missing' }), withAutoTree.content.length)
+    assert.strictEqual(treeBudgetExact.processedCount, 2)
+    assert.strictEqual(treeBudgetExact.stoppedEarly, false)
+    assert.strictEqual(treeBudgetExact.content, withAutoTree.content)
+  })
+
+  it('formats Clip Stack in xml, json, and plain formats with snippets and binary items', async () => {
+    const store = new ClipStackStore()
+    store.addItems([
+      {
+        id: '1',
+        fsPath: '/proj/src/a.ts',
+        relativePath: 'src/a.ts',
+        language: 'typescript',
+        isSnippet: true,
+        lineRange: 'lines 2-4',
+        snippetContent: 'const tag = "</file>&<xml>";',
+        previewText: 'const tag',
+        addedAt: 1
+      },
+      {
+        id: '2',
+        fsPath: '/proj/assets/logo.png',
+        relativePath: 'assets/logo.png',
+        language: 'plaintext',
+        isSnippet: false,
+        previewText: 'logo.png',
+        addedAt: 2
+      }
+    ])
+
+    const xmlRes = await store.formatAll(async () => ({ status: 'missing' }), undefined, {
+      outputFormat: 'xml',
+      includeDirectoryTree: 'auto'
+    })
+    assert.strictEqual(xmlRes.processedCount, 2)
+    assert.ok(xmlRes.content.includes('<directory_structure>'))
+    assert.ok(xmlRes.content.includes('<file path="src/a.ts" language="typescript" lines="lines 2-4">'))
+    assert.ok(xmlRes.content.includes('&lt;/file&gt;&amp;&lt;xml&gt;'))
+    assert.ok(xmlRes.content.includes('<file path="assets/logo.png" binary="true" />'))
+
+    const jsonRes = await store.formatAll(async () => ({ status: 'missing' }), undefined, {
+      outputFormat: 'json',
+      includeDirectoryTree: 'auto'
+    })
+    const parsed = JSON.parse(jsonRes.content) as {
+      directoryTree: string
+      files: Array<{ path: string; language: string; lineRange?: string; binary: boolean; content: string }>
+    }
+    assert.ok(parsed.directoryTree.includes('assets/'))
+    assert.ok(parsed.directoryTree.includes('src/'))
+    assert.strictEqual(parsed.files.length, 2)
+    assert.strictEqual(parsed.files[0].lineRange, 'lines 2-4')
+    assert.strictEqual(parsed.files[1].binary, true)
+
+    const plainRes = await store.formatAll(async () => ({ status: 'missing' }), undefined, {
+      outputFormat: 'plain',
+      includeDirectoryTree: 'never'
+    })
+    assert.strictEqual(plainRes.content.includes('Directory Structure'), false)
+    assert.ok(plainRes.content.includes('File: src/a.ts (lines 2-4)'))
+    assert.ok(plainRes.content.includes('File: assets/logo.png (binary)'))
   })
 
   it('reads stack files concurrently up to bounded limit while preserving order and progress', async () => {

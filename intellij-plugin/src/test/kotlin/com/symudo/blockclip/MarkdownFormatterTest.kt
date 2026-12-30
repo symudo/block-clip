@@ -150,4 +150,195 @@ class MarkdownFormatterTest {
             )
         }
     }
+
+    @Test
+    fun testBuildDirectoryTreeDeterministicAndDeduplicated() {
+        assertEquals("", MarkdownFormatter.buildDirectoryTree(emptyList()))
+
+        val tree = MarkdownFormatter.buildDirectoryTree(
+            listOf(
+                "README.md",
+                "src/utils/b.ts",
+                "src\\index.ts",
+                "src/utils/a.ts",
+                "src/index.ts",
+                "./package.json"
+            )
+        )
+        val expected = listOf(
+            "├── src/",
+            "│   ├── utils/",
+            "│   │   ├── a.ts",
+            "│   │   └── b.ts",
+            "│   └── index.ts",
+            "├── README.md",
+            "└── package.json"
+        ).joinToString("\n")
+        assertEquals(expected, tree)
+    }
+
+    @Test
+    fun testShouldIncludeDirectoryTreeModes() {
+        assertFalse(MarkdownFormatter.shouldIncludeDirectoryTree(MarkdownFormatter.DirectoryTreeMode.AUTO, 0, isFolderCopy = true))
+        assertFalse(MarkdownFormatter.shouldIncludeDirectoryTree(MarkdownFormatter.DirectoryTreeMode.AUTO, 1, isFolderCopy = false))
+        assertTrue(MarkdownFormatter.shouldIncludeDirectoryTree(MarkdownFormatter.DirectoryTreeMode.AUTO, 1, isFolderCopy = true))
+        assertTrue(MarkdownFormatter.shouldIncludeDirectoryTree(MarkdownFormatter.DirectoryTreeMode.AUTO, 2, isFolderCopy = false))
+        assertTrue(MarkdownFormatter.shouldIncludeDirectoryTree(MarkdownFormatter.DirectoryTreeMode.ALWAYS, 1, isFolderCopy = false))
+        assertFalse(MarkdownFormatter.shouldIncludeDirectoryTree(MarkdownFormatter.DirectoryTreeMode.NEVER, 5, isFolderCopy = true))
+    }
+
+    @Test
+    fun testFormatDocumentAllFormatsAndParityWithVsCode() {
+        val entries = listOf(
+            MarkdownFormatter.ExportEntry(
+                relativePath = "src/app.ts",
+                language = "typescript",
+                content = "const x = a < b && c > d; // </file> \"quote\"",
+                lineRange = "lines 1-3",
+                binary = false
+            ),
+            MarkdownFormatter.ExportEntry(
+                relativePath = "assets/logo.png",
+                language = "plaintext",
+                content = "",
+                binary = true
+            )
+        )
+
+        // Single file in default auto/markdown omits tree and matches legacy output
+        val singleMd = MarkdownFormatter.formatDocument(
+            listOf(entries[0]),
+            MarkdownFormatter.OutputFormat.MARKDOWN,
+            MarkdownFormatter.DirectoryTreeMode.AUTO
+        )
+        assertEquals(
+            MarkdownFormatter.formatFileBlock(
+                "src/app.ts",
+                "typescript",
+                "const x = a < b && c > d; // </file> \"quote\"",
+                "lines 1-3"
+            ),
+            singleMd
+        )
+
+        // Multi-file markdown includes directory tree
+        val multiMd = MarkdownFormatter.formatDocument(
+            entries,
+            MarkdownFormatter.OutputFormat.MARKDOWN,
+            MarkdownFormatter.DirectoryTreeMode.AUTO
+        )
+        val expectedMd = listOf(
+            "Directory Structure:\n\n```text\n├── assets/\n│   └── logo.png\n└── src/\n    └── app.ts\n```\n",
+            MarkdownFormatter.formatFileBlock(
+                "src/app.ts",
+                "typescript",
+                "const x = a < b && c > d; // </file> \"quote\"",
+                "lines 1-3"
+            ),
+            "File: assets/logo.png\n"
+        ).joinToString(MarkdownFormatter.BLOCK_SEPARATOR)
+        assertEquals(expectedMd, multiMd)
+
+        // XML output is strictly well-formed XML 1.0 even with closing tags and special chars
+        assertEquals("a &lt; b &amp; c &gt; d", MarkdownFormatter.escapeXmlText("a < b & c > d\u0007\u0000"))
+        assertEquals("a&quot;b&apos;c&amp;&lt;d&gt;", MarkdownFormatter.escapeXmlAttr("a\"b'c&<d>"))
+
+        val xmlOut = MarkdownFormatter.formatDocument(
+            entries,
+            MarkdownFormatter.OutputFormat.XML,
+            MarkdownFormatter.DirectoryTreeMode.AUTO
+        )
+        val expectedXml = listOf(
+            "<blockclip>",
+            "<directory_structure>",
+            "├── assets/",
+            "│   └── logo.png",
+            "└── src/",
+            "    └── app.ts",
+            "</directory_structure>",
+            "<files>",
+            "<file path=\"src/app.ts\" language=\"typescript\" lines=\"lines 1-3\">",
+            "const x = a &lt; b &amp;&amp; c &gt; d; // &lt;/file&gt; \"quote\"",
+            "</file>",
+            "<file path=\"assets/logo.png\" binary=\"true\" />",
+            "</files>",
+            "</blockclip>\n"
+        ).joinToString("\n")
+        assertEquals(expectedXml, xmlOut)
+
+        // Parse with standard JDK XML DOM parser to guarantee well-formedness
+        val docBuilder = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder()
+        val xmlDoc = docBuilder.parse(java.io.ByteArrayInputStream(xmlOut.toByteArray(Charsets.UTF_8)))
+        assertEquals("blockclip", xmlDoc.documentElement.tagName)
+        assertEquals(1, xmlDoc.getElementsByTagName("directory_structure").length)
+        assertEquals(2, xmlDoc.getElementsByTagName("file").length)
+
+        // JSON output matches JS JSON.stringify(obj, null, 2) + "\n" byte-for-byte
+        val jsonOut = MarkdownFormatter.formatDocument(
+            entries,
+            MarkdownFormatter.OutputFormat.JSON,
+            MarkdownFormatter.DirectoryTreeMode.AUTO
+        )
+        val expectedJson = listOf(
+            "{",
+            "  \"directoryTree\": \"├── assets/\\n│   └── logo.png\\n└── src/\\n    └── app.ts\",",
+            "  \"files\": [",
+            "    {",
+            "      \"path\": \"src/app.ts\",",
+            "      \"language\": \"typescript\",",
+            "      \"lineRange\": \"lines 1-3\",",
+            "      \"binary\": false,",
+            "      \"content\": \"const x = a < b && c > d; // </file> \\\"quote\\\"\"",
+            "    },",
+            "    {",
+            "      \"path\": \"assets/logo.png\",",
+            "      \"language\": \"plaintext\",",
+            "      \"binary\": true,",
+            "      \"content\": \"\"",
+            "    }",
+            "  ]",
+            "}\n"
+        ).joinToString("\n")
+        assertEquals(expectedJson, jsonOut)
+
+        // Plain format matches VS Code output byte-for-byte
+        val plainOut = MarkdownFormatter.formatDocument(
+            entries,
+            MarkdownFormatter.OutputFormat.PLAIN,
+            MarkdownFormatter.DirectoryTreeMode.AUTO
+        )
+        val expectedPlain = listOf(
+            "================",
+            "Directory Structure",
+            "================",
+            "├── assets/",
+            "│   └── logo.png",
+            "└── src/",
+            "    └── app.ts",
+            "",
+            "================",
+            "File: src/app.ts (lines 1-3)",
+            "================",
+            "const x = a < b && c > d; // </file> \"quote\"",
+            "",
+            "================",
+            "File: assets/logo.png (binary)",
+            "================\n"
+        ).joinToString("\n")
+        assertEquals(expectedPlain, plainOut)
+    }
+
+    @Test
+    fun testBlockClipSettingsSanitizesInvalidValues() {
+        val settings = BlockClipSettings()
+        settings.loadState(BlockClipSettings.StateData(maxContentSizeMB = -5, outputFormat = "XML", includeDirectoryTree = "ALWAYS"))
+        assertEquals(0, settings.maxContentSizeMB)
+        assertEquals("xml", settings.outputFormat)
+        assertEquals("always", settings.includeDirectoryTree)
+
+        settings.outputFormat = "unknown-format"
+        settings.includeDirectoryTree = "unknown-mode"
+        assertEquals("markdown", settings.outputFormat)
+        assertEquals("auto", settings.includeDirectoryTree)
+    }
 }

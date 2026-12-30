@@ -1,5 +1,11 @@
 import { processItemsWithBoundedConcurrency } from './fileReader'
-import { formatFileBlock, isBinaryFile, MAX_CONTENT_LENGTH, normalizePathKey } from './formatter'
+import {
+  type DirectoryTreeMode,
+  isBinaryFile,
+  MAX_CONTENT_LENGTH,
+  normalizePathKey,
+  type OutputFormat
+} from './formatter'
 
 export interface StackEntry {
   id: string
@@ -32,6 +38,9 @@ export interface FormatAllOptions<T> {
   isCancelled?: () => boolean
   onProgress?: (processed: number, total: number, item: T) => void
   concurrency?: number
+  outputFormat?: OutputFormat
+  includeDirectoryTree?: DirectoryTreeMode
+  isFolderCopy?: boolean
 }
 
 export class ClipStackStore<T extends StackEntry = StackEntry> {
@@ -135,18 +144,35 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
     return processItemsWithBoundedConcurrency(itemsSnapshot, {
       maxLength,
       concurrency: options?.concurrency,
+      outputFormat: options?.outputFormat,
+      includeDirectoryTree: options?.includeDirectoryTree,
+      isFolderCopy: options?.isFolderCopy,
       isCancelled: options?.isCancelled,
       onProgress: options?.onProgress,
       getFirstProcessedPath: (item) => item.fsPath,
       canResolveSync: (item) => item.isSnippet || isBinaryFile(item.fsPath),
       resolveSync: (item) => {
         if (!item.isSnippet && isBinaryFile(item.fsPath)) {
-          return { status: 'block', block: `File: ${item.relativePath}\n` }
+          return {
+            status: 'entry',
+            entry: {
+              relativePath: item.relativePath,
+              language: item.language,
+              content: '',
+              binary: true
+            }
+          }
         }
         if (item.isSnippet) {
           return {
-            status: 'block',
-            block: formatFileBlock(item.relativePath, item.language, item.snippetContent ?? '', item.lineRange)
+            status: 'entry',
+            entry: {
+              relativePath: item.relativePath,
+              language: item.language,
+              content: item.snippetContent ?? '',
+              lineRange: item.lineRange,
+              binary: false
+            }
           }
         }
         return undefined
@@ -159,11 +185,27 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
         if (readResult.status === 'too_large') {
           return { status: 'too_large' }
         }
-        const block =
-          readResult.status === 'binary'
-            ? `File: ${item.relativePath}\n`
-            : formatFileBlock(item.relativePath, item.language, readResult.content, item.lineRange)
-        return { status: 'block', block }
+        if (readResult.status === 'binary') {
+          return {
+            status: 'entry',
+            entry: {
+              relativePath: item.relativePath,
+              language: item.language,
+              content: '',
+              binary: true
+            }
+          }
+        }
+        return {
+          status: 'entry',
+          entry: {
+            relativePath: item.relativePath,
+            language: item.language,
+            content: readResult.content,
+            lineRange: item.lineRange,
+            binary: false
+          }
+        }
       }
     })
   }

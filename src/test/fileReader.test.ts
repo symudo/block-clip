@@ -290,4 +290,81 @@ describe('fileReader', () => {
       `expected cancellation to stop scheduling past window, got ${scheduledCancel.length} reads`
     )
   })
+
+  it('accounts for directory tree and format wrapper overhead inside maxLength and omits truncated/missing files from tree', async () => {
+    const items = [
+      { rel: 'src/a.ts', content: 'export const a = 1;' },
+      { rel: 'src/missing.ts', content: '', missing: true },
+      { rel: 'src/b.ts', content: 'export const b = 2;' },
+      { rel: 'src/c.ts', content: 'export const c = 3;' }
+    ]
+
+    for (const outputFormat of ['markdown', 'xml', 'json', 'plain'] as const) {
+      const fullRes = await processItemsWithBoundedConcurrency(items, {
+        maxLength: 100_000,
+        outputFormat,
+        includeDirectoryTree: 'auto',
+        isFolderCopy: true,
+        getFirstProcessedPath: (item) => item.rel,
+        readAsync: async (item) => {
+          if (item.missing) {
+            return { status: 'missing' }
+          }
+          return {
+            status: 'entry',
+            entry: {
+              relativePath: item.rel,
+              language: 'typescript',
+              content: item.content,
+              binary: false
+            }
+          }
+        }
+      })
+
+      assert.strictEqual(fullRes.processedCount, 3)
+      assert.strictEqual(fullRes.skippedMissingCount, 1)
+      assert.strictEqual(fullRes.stoppedEarly, false)
+      assert.strictEqual(fullRes.content.includes('missing.ts'), false)
+      assert.ok(fullRes.content.includes('c.ts'))
+
+      // Set maxLength to 1 char less than full output so src/c.ts must be truncated
+      const tightBudget = fullRes.content.length - 1
+      const truncatedRes = await processItemsWithBoundedConcurrency(items, {
+        maxLength: tightBudget,
+        outputFormat,
+        includeDirectoryTree: 'auto',
+        isFolderCopy: true,
+        getFirstProcessedPath: (item) => item.rel,
+        readAsync: async (item) => {
+          if (item.missing) {
+            return { status: 'missing' }
+          }
+          return {
+            status: 'entry',
+            entry: {
+              relativePath: item.rel,
+              language: 'typescript',
+              content: item.content,
+              binary: false
+            }
+          }
+        }
+      })
+
+      assert.strictEqual(truncatedRes.processedCount, 2)
+      assert.strictEqual(truncatedRes.stoppedEarly, true)
+      assert.ok(
+        truncatedRes.content.length <= tightBudget,
+        `${outputFormat}: expected length <= ${tightBudget}, got ${truncatedRes.content.length}`
+      )
+      assert.strictEqual(truncatedRes.content.includes('c.ts'), false)
+      assert.strictEqual(truncatedRes.content.includes('missing.ts'), false)
+      if (outputFormat === 'json') {
+        const parsed = JSON.parse(truncatedRes.content) as { directoryTree: string; files: unknown[] }
+        assert.strictEqual(parsed.files.length, 2)
+        assert.strictEqual(parsed.directoryTree.includes('c.ts'), false)
+      }
+    }
+  })
 })
