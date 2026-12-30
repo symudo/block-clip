@@ -221,22 +221,6 @@
     return true
   }
 
-  function firstVisible(selectors, excludeSelector = null, root = document) {
-    for (const sel of selectors) {
-      let nodes
-      try {
-        nodes = root.querySelectorAll(sel)
-      } catch {
-        continue
-      }
-      for (const node of nodes) {
-        if (excludeSelector && node.closest?.(excludeSelector)) continue
-        if (isVisibleOnce(node)) return node
-      }
-    }
-    return null
-  }
-
   function lastVisible(selectors, excludeSelector = null, root = document) {
     for (const sel of selectors) {
       let nodes

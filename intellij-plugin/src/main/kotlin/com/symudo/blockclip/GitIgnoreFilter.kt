@@ -164,10 +164,6 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         return evaluatePath(relativePath, virtualFile.isDirectory, initialIgnored)
     }
 
-    fun isIgnored(virtualFile: VirtualFile): Boolean {
-        return evaluate(virtualFile, initialIgnored = false)
-    }
-
     companion object {
         private fun isProjectExcluded(file: VirtualFile, project: Project?): Boolean {
             if (ApplicationManager.getApplication() == null || project == null || project.isDisposed) {
