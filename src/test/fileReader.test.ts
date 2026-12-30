@@ -260,6 +260,10 @@ describe('fileReader', () => {
     })
     assert.strictEqual(tooLargeRes.stoppedEarly, true)
     assert.strictEqual(tooLargeRes.processedCount, 2)
+    assert.strictEqual(tooLargeRes.skippedLimitCount, 28)
+    assert.strictEqual(tooLargeRes.blockingPath, '/proj/f2.ts')
+    assert.strictEqual(tooLargeRes.skippedLimitPaths.length, 28)
+    assert.strictEqual(tooLargeRes.skippedLimitPaths[0], '/proj/f2.ts')
     assert.ok(
       scheduledTooLarge.length <= 6,
       `expected scheduling to stop at window boundary, got ${scheduledTooLarge.length} reads`
@@ -289,5 +293,54 @@ describe('fileReader', () => {
       scheduledCancel.length <= 5,
       `expected cancellation to stop scheduling past window, got ${scheduledCancel.length} reads`
     )
+  })
+
+  it('records skippedMissingPaths, skippedLimitCount, skippedLimitPaths, and blockingPath accurately', async () => {
+    const items = [
+      { path: '/proj/src/a.ts', rel: 'src/a.ts', mode: 'ok' as const },
+      { path: '/proj/src/gone.ts', rel: 'src/gone.ts', mode: 'missing' as const },
+      { path: '/proj/src/huge.sql', rel: 'src/huge.sql', mode: 'too_large' as const },
+      { path: '/proj/src/tail.ts', rel: 'src/tail.ts', mode: 'ok' as const }
+    ]
+
+    const partialRes = await processItemsWithBoundedConcurrency(items, {
+      maxLength: 100_000,
+      concurrency: 2,
+      getFirstProcessedPath: (item) => item.path,
+      getItemPath: (item) => item.rel,
+      readAsync: async (item) => {
+        if (item.mode === 'missing') return { status: 'missing' }
+        if (item.mode === 'too_large') return { status: 'too_large' }
+        return { status: 'block', block: formatFileBlock(item.rel, 'ts', 'export const ok = 1;') }
+      }
+    })
+
+    assert.strictEqual(partialRes.processedCount, 1)
+    assert.strictEqual(partialRes.skippedMissingCount, 1)
+    assert.deepStrictEqual(partialRes.skippedMissingPaths, ['src/gone.ts'])
+    assert.strictEqual(partialRes.stoppedEarly, true)
+    assert.strictEqual(partialRes.skippedLimitCount, 2)
+    assert.deepStrictEqual(partialRes.skippedLimitPaths, ['src/huge.sql', 'src/tail.ts'])
+    assert.strictEqual(partialRes.blockingPath, 'src/huge.sql')
+
+    // Zero-copied due to first item exceeding limit
+    const zeroRes = await processItemsWithBoundedConcurrency(
+      [
+        { path: '/proj/src/giant.sql', rel: 'src/giant.sql' },
+        { path: '/proj/src/next.ts', rel: 'src/next.ts' }
+      ],
+      {
+        maxLength: 10,
+        getFirstProcessedPath: (item) => item.path,
+        getItemPath: (item) => item.rel,
+        readAsync: async () => ({ status: 'too_large' })
+      }
+    )
+
+    assert.strictEqual(zeroRes.processedCount, 0)
+    assert.strictEqual(zeroRes.stoppedEarly, true)
+    assert.strictEqual(zeroRes.skippedLimitCount, 2)
+    assert.deepStrictEqual(zeroRes.skippedLimitPaths, ['src/giant.sql', 'src/next.ts'])
+    assert.strictEqual(zeroRes.blockingPath, 'src/giant.sql')
   })
 })

@@ -1,10 +1,18 @@
 package com.symudo.blockclip
 
+import com.intellij.notification.NotificationType
+import com.intellij.openapi.vfs.VirtualFile
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.io.InputStream
+import java.io.OutputStream
+import java.text.MessageFormat
 import java.util.Locale
+import java.util.Properties
 
 class MarkdownFormatterTest {
 
@@ -148,6 +156,168 @@ class MarkdownFormatterTest {
                 MarkdownFormatter.utf8ByteLength(sample),
                 "Mismatch for sample: $sample"
             )
+        }
+    }
+
+    private class SimpleVirtualFile(
+        private val fileName: String,
+        private val rawContent: String = "",
+        private val valid: Boolean = true,
+        private val fakeLength: Long? = null
+    ) : VirtualFile() {
+        override fun getName(): String = fileName
+        override fun getFileSystem() = throw UnsupportedOperationException()
+        override fun getPath(): String = "/project/$fileName"
+        override fun isWritable(): Boolean = false
+        override fun isDirectory(): Boolean = false
+        override fun isValid(): Boolean = valid
+        override fun getParent(): VirtualFile? = null
+        override fun getChildren(): Array<VirtualFile> = emptyArray()
+        override fun getOutputStream(requestor: Any?, newModificationStamp: Long, newTimeStamp: Long): OutputStream =
+            throw UnsupportedOperationException()
+        override fun contentsToByteArray(): ByteArray = rawContent.toByteArray(Charsets.UTF_8)
+        override fun getTimeStamp(): Long = 0
+        override fun getLength(): Long = fakeLength ?: rawContent.length.toLong()
+        override fun refresh(asynchronous: Boolean, recursive: Boolean, postRunnable: Runnable?) {}
+        override fun getInputStream(): InputStream = throw UnsupportedOperationException()
+        override fun getExtension(): String = fileName.substringAfterLast('.', "")
+    }
+
+    private fun loadBundleProperties(resourcePath: String): Properties {
+        val stream = javaClass.classLoader.getResourceAsStream(resourcePath)
+        assertNotNull(stream, "Missing resource bundle: $resourcePath")
+        return Properties().apply {
+            stream!!.reader(Charsets.UTF_8).use { load(it) }
+        }
+    }
+
+    private fun makeMessageResolver(props: Properties, bundleName: String): (String, Array<out Any>) -> String {
+        return { key, args ->
+            val pattern = props.getProperty(key)
+            assertNotNull(pattern, "Missing key '$key' in $bundleName")
+            MessageFormat.format(pattern!!, *args)
+        }
+    }
+
+    @Test
+    fun testProcessFilesRecordsMissingAndSizeLimitOmissionMetadata() {
+        val okFile = SimpleVirtualFile("a.kt", "fun a() = 1")
+        val missingFile = SimpleVirtualFile("missing.kt", valid = false)
+        val hugeFile = SimpleVirtualFile("huge.sql", fakeLength = 60L * 1024 * 1024)
+        val tailFile = SimpleVirtualFile("tail.kt", "fun tail() = 2")
+
+        val partial = MarkdownFormatter.processFiles(listOf(okFile, missingFile, hugeFile, tailFile), null, maxLength = 500L)
+        assertEquals(1, partial.processedCount)
+        assertEquals(1, partial.skippedMissingCount)
+        assertEquals(listOf("missing.kt"), partial.skippedMissingPaths)
+        assertTrue(partial.stoppedEarly)
+        assertEquals(2, partial.skippedLimitCount)
+        assertEquals("huge.sql", partial.blockingPath)
+        assertEquals(listOf("huge.sql", "tail.kt"), partial.skippedLimitPaths)
+
+        val zeroCopied = MarkdownFormatter.processFiles(listOf(hugeFile, tailFile), null, maxLength = 100L)
+        assertEquals(0, zeroCopied.processedCount)
+        assertTrue(zeroCopied.stoppedEarly)
+        assertEquals(2, zeroCopied.skippedLimitCount)
+        assertEquals("huge.sql", zeroCopied.blockingPath)
+        assertEquals(listOf("huge.sql", "tail.kt"), zeroCopied.skippedLimitPaths)
+    }
+
+    @Test
+    fun testResourceBundlesHaveMatchingKeysAndPlaceholders() {
+        val enProps = loadBundleProperties("messages/BlockClipBundle.properties")
+        val zhProps = loadBundleProperties("messages/BlockClipBundle_zh_CN.properties")
+
+        assertEquals(enProps.stringPropertyNames(), zhProps.stringPropertyNames())
+
+        val placeholderRegex = Regex("\\{\\d+\\}")
+        for (key in enProps.stringPropertyNames()) {
+            val enPlaceholders = placeholderRegex.findAll(enProps.getProperty(key)).map { it.value }.toSet()
+            val zhPlaceholders = placeholderRegex.findAll(zhProps.getProperty(key)).map { it.value }.toSet()
+            assertEquals(enPlaceholders, zhPlaceholders, "Placeholder mismatch for key: $key")
+        }
+    }
+
+    @Test
+    fun testCopyNotificationHelperInEnglishAndChinese() {
+        val enProps = loadBundleProperties("messages/BlockClipBundle.properties")
+        val zhProps = loadBundleProperties("messages/BlockClipBundle_zh_CN.properties")
+        val resolvers = listOf(
+            "en" to makeMessageResolver(enProps, "BlockClipBundle.properties"),
+            "zh" to makeMessageResolver(zhProps, "BlockClipBundle_zh_CN.properties")
+        )
+
+        val cleanResult = MarkdownFormatter.ProcessResult(
+            content = "ok",
+            processedCount = 2,
+            stoppedEarly = false,
+            skippedMissingCount = 0
+        )
+        val missingOnly = MarkdownFormatter.ProcessResult(
+            content = "ok",
+            processedCount = 2,
+            stoppedEarly = false,
+            skippedMissingCount = 1,
+            skippedMissingPaths = listOf("src/deleted.kt")
+        )
+        val partialLimit = MarkdownFormatter.ProcessResult(
+            content = "ok",
+            processedCount = 3,
+            stoppedEarly = true,
+            skippedMissingCount = 1,
+            skippedMissingPaths = listOf("src/gone.kt"),
+            skippedLimitCount = 2,
+            skippedLimitPaths = listOf("data/dump.sql", "data/next.kt"),
+            blockingPath = "data/dump.sql"
+        )
+        val zeroLimit = MarkdownFormatter.ProcessResult(
+            content = "",
+            processedCount = 0,
+            stoppedEarly = true,
+            skippedLimitCount = 1,
+            skippedLimitPaths = listOf("data/giant.sql"),
+            blockingPath = "data/giant.sql"
+        )
+
+        for ((lang, resolver) in resolvers) {
+            // Clean copy stays INFORMATION with no recovery actions
+            val cleanStack = CopyNotificationHelper.buildStackCopyNotification(cleanResult, 50, "2.0 KB", resolver)
+            assertEquals(NotificationType.INFORMATION, cleanStack.type, "cleanStack $lang")
+            assertFalse(cleanStack.showOpenSettings)
+            assertNull(cleanStack.omittedSummary)
+
+            // Missing files elevate to WARNING and never claim Copied all
+            val missingStack = CopyNotificationHelper.buildStackCopyNotification(missingOnly, 50, "2.0 KB", resolver)
+            assertEquals(NotificationType.WARNING, missingStack.type, "missingStack $lang")
+            assertFalse(missingStack.message.contains("Copied all"))
+            assertFalse(missingStack.message.contains("全部"))
+            assertTrue(missingStack.message.contains("1"))
+            assertFalse(missingStack.showOpenSettings)
+            assertTrue(missingStack.omittedSummary?.contains("src/deleted.kt") == true)
+
+            // Partial limit + missing includes blocking filename, counts, Open Settings, and omitted summary
+            val partialFolder = CopyNotificationHelper.buildFolderCopyNotification(partialLimit, "repo", 50, "49 MB", resolver)
+            assertEquals(NotificationType.WARNING, partialFolder.type, "partialFolder $lang")
+            assertTrue(partialFolder.showOpenSettings)
+            assertTrue(partialFolder.message.contains("'dump.sql'"), "Expected quotes around blocking file in $lang: ${partialFolder.message}")
+            assertTrue(partialFolder.message.contains("50MB"))
+            assertEquals(3, partialFolder.omittedCount)
+            assertTrue(partialFolder.omittedSummary?.contains("src/gone.kt") == true)
+            assertTrue(partialFolder.omittedSummary?.contains("data/dump.sql") == true)
+
+            // Zero copied due to size limit
+            val zeroFiles = CopyNotificationHelper.buildFilesCopyNotification(zeroLimit, 25, messageResolver = resolver)
+            assertEquals(NotificationType.WARNING, zeroFiles.type, "zeroFiles $lang")
+            assertTrue(zeroFiles.showOpenSettings)
+            assertTrue(zeroFiles.message.contains("'giant.sql'"))
+            assertTrue(zeroFiles.message.contains("25MB"))
+
+            // Selection too large
+            val selectionWarn = CopyNotificationHelper.buildSelectionTooLargeNotification("src/App.kt", 10, resolver)
+            assertEquals(NotificationType.WARNING, selectionWarn.type, "selectionWarn $lang")
+            assertTrue(selectionWarn.showOpenSettings)
+            assertTrue(selectionWarn.message.contains("'App.kt'"))
+            assertTrue(selectionWarn.message.contains("10MB"))
         }
     }
 }

@@ -415,7 +415,11 @@ object MarkdownFormatter {
         val processedCount: Int,
         val stoppedEarly: Boolean,
         val skippedMissingCount: Int = 0,
-        val firstProcessedFileName: String? = null
+        val firstProcessedFileName: String? = null,
+        val skippedMissingPaths: List<String> = emptyList(),
+        val skippedLimitCount: Int = 0,
+        val skippedLimitPaths: List<String> = emptyList(),
+        val blockingPath: String? = null
     )
 
     fun processFiles(
@@ -428,8 +432,22 @@ object MarkdownFormatter {
         var currentLength = 0L
         var stoppedEarly = false
         var skippedMissing = 0
+        val skippedMissingPaths = mutableListOf<String>()
+        var skippedLimitCount = 0
+        val skippedLimitPaths = mutableListOf<String>()
+        var blockingPath: String? = null
         var firstProcessedFileName: String? = null
         val total = files.size
+
+        fun recordSizeLimitStop(stopIndex: Int, stopRelativePath: String) {
+            stoppedEarly = true
+            blockingPath = stopRelativePath
+            skippedLimitCount = total - stopIndex
+            skippedLimitPaths.add(stopRelativePath)
+            for (j in (stopIndex + 1) until total) {
+                skippedLimitPaths.add(getRelativePath(files[j], project))
+            }
+        }
 
         if (indicator != null && total > 0) {
             indicator.isIndeterminate = false
@@ -444,21 +462,22 @@ object MarkdownFormatter {
 
             val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR.length.toLong()
             val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
+            val relativePath = getRelativePath(file, project)
             if (remaining <= 0L) {
-                stoppedEarly = true
+                recordSizeLimitStop(index, relativePath)
                 break
             }
-            val relativePath = getRelativePath(file, project)
             val block = if (isBinaryFile(file)) {
                 "File: $relativePath\n"
             } else {
                 when (val read = readFileContentSafely(file, remaining)) {
                     is FileReadResult.Missing -> {
                         skippedMissing++
+                        skippedMissingPaths.add(relativePath)
                         continue
                     }
                     is FileReadResult.TooLarge -> {
-                        stoppedEarly = true
+                        recordSizeLimitStop(index, relativePath)
                         break
                     }
                     is FileReadResult.Binary -> {
@@ -473,7 +492,7 @@ object MarkdownFormatter {
             }
 
             if (block.length.toLong() > remaining) {
-                stoppedEarly = true
+                recordSizeLimitStop(index, relativePath)
                 break
             }
             if (firstProcessedFileName == null) {
@@ -484,7 +503,17 @@ object MarkdownFormatter {
         }
 
         val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
-        return ProcessResult(finalContent, formattedContents.size, stoppedEarly, skippedMissing, firstProcessedFileName)
+        return ProcessResult(
+            content = finalContent,
+            processedCount = formattedContents.size,
+            stoppedEarly = stoppedEarly,
+            skippedMissingCount = skippedMissing,
+            firstProcessedFileName = firstProcessedFileName,
+            skippedMissingPaths = skippedMissingPaths.toList(),
+            skippedLimitCount = skippedLimitCount,
+            skippedLimitPaths = skippedLimitPaths.toList(),
+            blockingPath = blockingPath
+        )
     }
 
     fun formatClipItem(item: ClipItem, project: Project?): String {
@@ -524,8 +553,25 @@ object MarkdownFormatter {
         var currentLength = 0L
         var stoppedEarly = false
         var skippedMissing = 0
+        val skippedMissingPaths = mutableListOf<String>()
+        var skippedLimitCount = 0
+        val skippedLimitPaths = mutableListOf<String>()
+        var blockingPath: String? = null
         var firstProcessedFileName: String? = null
         val total = items.size
+
+        fun resolveItemPath(item: ClipItem): String =
+            item.relativePath.ifEmpty { getRelativePath(item.file, project) }
+
+        fun recordSizeLimitStop(stopIndex: Int, stopRelativePath: String) {
+            stoppedEarly = true
+            blockingPath = stopRelativePath
+            skippedLimitCount = total - stopIndex
+            skippedLimitPaths.add(stopRelativePath)
+            for (j in (stopIndex + 1) until total) {
+                skippedLimitPaths.add(resolveItemPath(items[j]))
+            }
+        }
 
         if (indicator != null && total > 0) {
             indicator.isIndeterminate = false
@@ -540,11 +586,11 @@ object MarkdownFormatter {
 
             val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR.length.toLong()
             val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
+            val relativePath = resolveItemPath(item)
             if (remaining <= 0L) {
-                stoppedEarly = true
+                recordSizeLimitStop(index, relativePath)
                 break
             }
-            val relativePath = item.relativePath.ifEmpty { getRelativePath(item.file, project) }
             val block = if (!item.isSnippet && isBinaryFile(item.file)) {
                 "File: $relativePath\n"
             } else if (item.isSnippet) {
@@ -556,10 +602,11 @@ object MarkdownFormatter {
                 when (val read = readFileContentSafely(item.file, remaining)) {
                     is FileReadResult.Missing -> {
                         skippedMissing++
+                        skippedMissingPaths.add(relativePath)
                         continue
                     }
                     is FileReadResult.TooLarge -> {
-                        stoppedEarly = true
+                        recordSizeLimitStop(index, relativePath)
                         break
                     }
                     is FileReadResult.Binary -> {
@@ -573,7 +620,7 @@ object MarkdownFormatter {
             }
 
             if (block.length.toLong() > remaining) {
-                stoppedEarly = true
+                recordSizeLimitStop(index, relativePath)
                 break
             }
             if (firstProcessedFileName == null) {
@@ -584,6 +631,16 @@ object MarkdownFormatter {
         }
 
         val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
-        return ProcessResult(finalContent, formattedContents.size, stoppedEarly, skippedMissing, firstProcessedFileName)
+        return ProcessResult(
+            content = finalContent,
+            processedCount = formattedContents.size,
+            stoppedEarly = stoppedEarly,
+            skippedMissingCount = skippedMissing,
+            firstProcessedFileName = firstProcessedFileName,
+            skippedMissingPaths = skippedMissingPaths.toList(),
+            skippedLimitCount = skippedLimitCount,
+            skippedLimitPaths = skippedLimitPaths.toList(),
+            blockingPath = blockingPath
+        )
     }
 }

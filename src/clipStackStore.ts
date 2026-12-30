@@ -24,6 +24,10 @@ export interface FormatAllResult {
   processedCount: number
   stoppedEarly: boolean
   skippedMissingCount: number
+  skippedMissingPaths: string[]
+  skippedLimitCount: number
+  skippedLimitPaths: string[]
+  blockingPath?: string
   firstProcessedPath?: string
   cancelled?: boolean
 }
@@ -138,6 +142,7 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
       isCancelled: options?.isCancelled,
       onProgress: options?.onProgress,
       getFirstProcessedPath: (item) => item.fsPath,
+      getItemPath: (item) => item.relativePath,
       canResolveSync: (item) => item.isSnippet || isBinaryFile(item.fsPath),
       resolveSync: (item) => {
         if (!item.isSnippet && isBinaryFile(item.fsPath)) {

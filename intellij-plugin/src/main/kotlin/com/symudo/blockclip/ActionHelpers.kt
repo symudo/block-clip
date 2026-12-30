@@ -1,5 +1,6 @@
 package com.symudo.blockclip
 
+import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionPlaces
@@ -7,8 +8,11 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import java.awt.datatransfer.StringSelection
 
 internal object ActionHelpers {
     const val NOTIFICATION_GROUP_ID = "BlockClip Notification"
@@ -55,11 +59,54 @@ internal object ActionHelpers {
         return emptyList()
     }
 
-    fun notify(project: Project?, content: String, type: NotificationType) {
+    fun createOpenSettingsAction(project: Project?): NotificationAction {
+        return NotificationAction.createSimpleExpiring(BlockClipBundle.message("action.OpenSettings.text")) {
+            if (project != null && project.isDisposed) return@createSimpleExpiring
+            ShowSettingsUtil.getInstance().showSettingsDialog(project, BlockClipConfigurable::class.java)
+        }
+    }
+
+    fun createCopyOmittedPathsAction(project: Project?, omittedSummary: String, omittedCount: Int): NotificationAction {
+        return NotificationAction.createSimpleExpiring(BlockClipBundle.message("action.CopyOmittedPaths.text")) {
+            if (project != null && project.isDisposed) return@createSimpleExpiring
+            CopyPasteManager.getInstance().setContents(StringSelection(omittedSummary))
+            notify(
+                project,
+                BlockClipBundle.message("notification.omitted.paths.copied", omittedCount),
+                NotificationType.INFORMATION
+            )
+        }
+    }
+
+    fun notify(
+        project: Project?,
+        content: String,
+        type: NotificationType,
+        actions: List<NotificationAction> = emptyList()
+    ) {
         if (project != null && project.isDisposed) return
-        NotificationGroupManager.getInstance()
+        val notification = NotificationGroupManager.getInstance()
             .getNotificationGroup(NOTIFICATION_GROUP_ID)
             .createNotification(content, type)
-            .notify(project)
+        for (action in actions) {
+            notification.addAction(action)
+        }
+        notification.notify(project)
+    }
+
+    fun notifyCopyResult(
+        project: Project?,
+        descriptor: CopyNotificationDescriptor,
+        extraActions: List<NotificationAction> = emptyList()
+    ) {
+        val actions = mutableListOf<NotificationAction>()
+        actions.addAll(extraActions)
+        if (descriptor.showOpenSettings) {
+            actions.add(createOpenSettingsAction(project))
+        }
+        if (!descriptor.omittedSummary.isNullOrEmpty()) {
+            actions.add(createCopyOmittedPathsAction(project, descriptor.omittedSummary, descriptor.omittedCount))
+        }
+        notify(project, descriptor.message, descriptor.type, actions)
     }
 }

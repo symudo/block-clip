@@ -70,12 +70,12 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
                     val result = MarkdownFormatter.processFiles(files, project, maxLength, indicator)
 
                     if (result.processedCount == 0) {
-                        val warnMsg = if (result.stoppedEarly) {
-                            BlockClipBundle.message("notification.error.too.large", maxSizeMB)
-                        } else {
-                            BlockClipBundle.message("notification.empty.folder")
-                        }
-                        ActionHelpers.notify(project, warnMsg, NotificationType.WARNING)
+                        val descriptor = CopyNotificationHelper.buildFolderCopyNotification(
+                            result = result,
+                            folderName = folderName,
+                            sizeMB = maxSizeMB
+                        )
+                        ActionHelpers.notifyCopyResult(project, descriptor)
                         return
                     }
 
@@ -83,25 +83,13 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
                     if (project != null && project.isDisposed) return
                     CopyPasteManager.getInstance().setContents(StringSelection(result.content))
                     val stats = MarkdownFormatter.formatStats(result.content)
-
-                    val message = if (result.stoppedEarly) {
-                        BlockClipBundle.message(
-                            "notification.copied.truncated.folder",
-                            folderName,
-                            result.processedCount,
-                            stats
-                        )
-                    } else {
-                        BlockClipBundle.message(
-                            "notification.copied.folder",
-                            folderName,
-                            result.processedCount,
-                            stats
-                        )
-                    }
-
-                    val type = if (result.stoppedEarly) NotificationType.WARNING else NotificationType.INFORMATION
-                    ActionHelpers.notify(project, message, type)
+                    val descriptor = CopyNotificationHelper.buildFolderCopyNotification(
+                        result = result,
+                        folderName = folderName,
+                        sizeMB = maxSizeMB,
+                        contentStats = stats
+                    )
+                    ActionHelpers.notifyCopyResult(project, descriptor)
                 } catch (ex: Exception) {
                     if (ex is ProcessCanceledException) {
                         throw ex

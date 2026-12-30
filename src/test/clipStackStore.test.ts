@@ -214,6 +214,10 @@ describe('ClipStackStore', () => {
 
     assert.strictEqual(res.processedCount, 1)
     assert.strictEqual(res.skippedMissingCount, 1)
+    assert.deepStrictEqual(res.skippedMissingPaths, ['deleted.ts'])
+    assert.strictEqual(res.skippedLimitCount, 0)
+    assert.deepStrictEqual(res.skippedLimitPaths, [])
+    assert.strictEqual(res.blockingPath, undefined)
     assert.strictEqual(res.stoppedEarly, false)
     assert.ok(!res.content.includes('deleted.ts'))
     assert.ok(res.content.includes('alive.ts'))
@@ -234,6 +238,9 @@ describe('ClipStackStore', () => {
     const res = await store.formatAll(async () => ({ status: 'too_large' }), 100)
     assert.strictEqual(res.processedCount, 0)
     assert.strictEqual(res.stoppedEarly, true)
+    assert.strictEqual(res.skippedLimitCount, 1)
+    assert.deepStrictEqual(res.skippedLimitPaths, ['huge.sql'])
+    assert.strictEqual(res.blockingPath, 'huge.sql')
     assert.strictEqual(res.content, '')
   })
 

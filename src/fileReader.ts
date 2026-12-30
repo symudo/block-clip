@@ -33,6 +33,10 @@ export interface ProcessItemsResult {
   processedCount: number
   stoppedEarly: boolean
   skippedMissingCount: number
+  skippedMissingPaths: string[]
+  skippedLimitCount: number
+  skippedLimitPaths: string[]
+  blockingPath?: string
   firstProcessedPath?: string
   cancelled: boolean
 }
@@ -43,6 +47,7 @@ export interface ProcessItemsOptions<T> {
   isCancelled?: () => boolean
   onProgress?: (processed: number, total: number, item: T) => void
   getFirstProcessedPath: (item: T) => string
+  getItemPath?: (item: T) => string
   canResolveSync?: (item: T) => boolean
   resolveSync?: (item: T, remainingBudget: number) => ItemResolution | undefined
   readAsync: (item: T, remainingBudget: number) => Promise<ItemResolution>
@@ -152,27 +157,46 @@ export async function processItemsWithBoundedConcurrency<T>(
     isCancelled,
     onProgress,
     getFirstProcessedPath,
+    getItemPath,
     canResolveSync,
     resolveSync,
     readAsync
   } = options
 
+  const resolveItemPath = getItemPath ?? getFirstProcessedPath
   const maxConcurrency = resolveConcurrency(concurrency)
   const total = items.length
   const formattedBlocks: string[] = []
   let currentLength = 0
   let stoppedEarly = false
   let skippedMissingCount = 0
+  const skippedMissingPaths: string[] = []
+  let skippedLimitCount = 0
+  const skippedLimitPaths: string[] = []
+  let blockingPath: string | undefined
   let firstProcessedPath: string | undefined
 
   let nextToSchedule = 0
   const inFlight = new Map<number, Promise<ItemResolution>>()
+
+  const recordSizeLimitStop = (stopIndex: number): void => {
+    stoppedEarly = true
+    blockingPath = resolveItemPath(items[stopIndex])
+    skippedLimitCount = total - stopIndex
+    for (let j = stopIndex; j < total; j++) {
+      skippedLimitPaths.push(resolveItemPath(items[j]))
+    }
+  }
 
   const cancelledResult = (): ProcessItemsResult => ({
     content: '',
     processedCount: 0,
     stoppedEarly: false,
     skippedMissingCount,
+    skippedMissingPaths,
+    skippedLimitCount: 0,
+    skippedLimitPaths: [],
+    blockingPath: undefined,
     cancelled: true
   })
 
@@ -220,7 +244,7 @@ export async function processItemsWithBoundedConcurrency<T>(
     const separatorLength = formattedBlocks.length > 0 ? BLOCK_SEPARATOR.length : 0
     const remaining = maxLength - currentLength - separatorLength
     if (remaining <= 0) {
-      stoppedEarly = true
+      recordSizeLimitStop(i)
       break
     }
 
@@ -263,18 +287,19 @@ export async function processItemsWithBoundedConcurrency<T>(
 
     if (resolution.status === 'missing') {
       skippedMissingCount++
+      skippedMissingPaths.push(resolveItemPath(item))
       if (inFlight.size > 0) {
         fillWindow(i + 1)
       }
       continue
     }
     if (resolution.status === 'too_large') {
-      stoppedEarly = true
+      recordSizeLimitStop(i)
       break
     }
 
     if (resolution.block.length > remaining) {
-      stoppedEarly = true
+      recordSizeLimitStop(i)
       break
     }
 
@@ -294,6 +319,10 @@ export async function processItemsWithBoundedConcurrency<T>(
     processedCount: formattedBlocks.length,
     stoppedEarly,
     skippedMissingCount,
+    skippedMissingPaths,
+    skippedLimitCount,
+    skippedLimitPaths,
+    blockingPath,
     firstProcessedPath,
     cancelled: false
   }
