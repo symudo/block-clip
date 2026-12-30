@@ -183,11 +183,12 @@
   "scripts": {
     "vscode:prepublish": "node esbuild.config.js --production",
     "build": "node esbuild.config.js",
+    "build:userscripts": "node esbuild.userscripts.js",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "pretest": "pnpm run compile && pnpm run check",
     "lint": "pnpm exec biome check",
-    "test": "pnpm run compile && node --test out/test/*.test.js",
+    "test": "pnpm run compile && node --test out/test/*.test.js userscript/test/*.test.js",
     "check": "pnpm exec biome check",
     "format": "pnpm exec biome format --write",
     "prepare": "simple-git-hooks",

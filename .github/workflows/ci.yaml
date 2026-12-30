@@ -63,6 +63,11 @@ jobs:
           pnpm test
           pnpm run build
 
+      - name: Verify Userscript Bundles
+        run: |
+          pnpm run build:userscripts
+          git diff --exit-code -- userscript/*.user.js
+
       # ------------------- 2. IntelliJ 插件端校验（按需执行 + Gradle 缓存） -------------------
       - name: Setup Java
         if: steps.changes.outputs.intellij == 'true'

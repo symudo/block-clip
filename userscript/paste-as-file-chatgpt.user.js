@@ -16,3002 +16,2940 @@
 // @noframes
 // ==/UserScript==
 
-/*
- * 快捷键：
- *   Ctrl/Cmd + Shift + V  将剪贴板文本转为文件附件上传
- *   Alt + Shift + V       主动读取剪贴板并上传
- *   Alt + T               打开 / 关闭右侧「TXT 助手」面板
- *   Ctrl/Cmd + Enter      面板内直接转换并上传
- *   Esc                   关闭面板
- *
- * 投递模式：⚡ 粘贴 | 🖱️ 拖拽 | 📎 文件框 | 🔄 自动（默认，文件框 → 粘贴 → 拖拽）
- */
-
-;(() => {
-  const HOST_ID = 'chatgpt-txt-helper-host'
-  const BUTTON_ID = 'chatgpt-paste-as-file-btn'
-  const BLOCKCLIP_HOST_ID = 'blockclip-to-zip-chatgpt-root'
-  const BLOCKCLIP_BTN_ID = 'blockclip-chatgpt-paste-as-zip-btn'
-  const DOCK_SYNC_EVENT = 'blockclip-chatgpt-dock-sync'
-  const ACCENT = '#10a37f'
-
-  if (document.getElementById(HOST_ID)) return
-
-  const IS_FIREFOX = /Firefox\//i.test(navigator.userAgent)
-  const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
-  const rawWin =
-    (typeof unsafeWindow !== 'undefined' && (unsafeWindow.wrappedJSObject || unsafeWindow)) ||
-    window.wrappedJSObject ||
-    window
-
-  const unwrap = (el) => (el?.wrappedJSObject ? el.wrappedJSObject : el)
-  const noop = () => {}
-  // [FIX-15] 跨 realm 安全判定，Firefox Xray 下 instanceof Node 会误判
-  const isNode = (n) => Boolean(n) && typeof n.nodeType === 'number'
-  const isElement = (n) => isNode(n) && n.nodeType === 1
-
-  // ------------------------------------------------------------------
-  // 持久化配置管理（[FIX-14] 逐字段白名单归一化）
-  // ------------------------------------------------------------------
-  const STORAGE_KEY = 'chatgpt_txt_helper_config_v1'
-  const MODES = ['paste', 'drop', 'input', 'auto']
-  const STRATEGIES = ['paste', 'drop', 'input']
-  const EXTS = ['.txt', '.md', '.json', '.csv', '.py', '.log']
-  const VALID_EDGES = ['left', 'right', 'top', 'bottom']
-
-  const defaultConfig = {
-    uploadMode: 'auto', // 'paste' | 'drop' | 'input' | 'auto'
-    lastStrategy: 'input', // 上次成功的投递通道（auto 模式下优先复用）
-    autoIntercept: true, // 原生 Ctrl+V 超长文本自动转文件
-    threshold: 4000, // 自动转文件字数阈值
-    smartName: true, // 提取首行作为文件名
-    ext: '.txt', // 默认扩展名
-    btnEdge: 'right', // 吸附边缘：left | right | top | bottom
-    btnPosPct: 42 // 沿吸附边缘的位置百分比（与 BlockClip 54% 错开）
-  }
-
-  function clampPct(val, fallback) {
-    const n = Number(val)
-    if (!Number.isFinite(n)) return fallback
-    return Number(Math.min(95, Math.max(5, n)).toFixed(2))
-  }
-
-  function migrateLegacyBtnTop(rawTop, fallback) {
-    if (typeof rawTop !== 'string') return fallback
-    const s = rawTop.trim()
-    const pctMatch = s.match(/^(\d{1,3}(?:\.\d+)?)%$/)
-    if (pctMatch) return clampPct(pctMatch[1], fallback)
-    const pxMatch = s.match(/^(\d{1,4}(?:\.\d+)?)px$/)
-    if (pxMatch) {
-      const vh = window.innerHeight || document.documentElement.clientHeight || 800
-      return clampPct((Number(pxMatch[1]) / vh) * 100, fallback)
-    }
-    return fallback
-  }
-
-  function normalizeConfig(raw) {
-    const cfg = { ...defaultConfig }
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return cfg
-
-    if (MODES.includes(raw.uploadMode)) cfg.uploadMode = raw.uploadMode
-    if (STRATEGIES.includes(raw.lastStrategy)) cfg.lastStrategy = raw.lastStrategy
-    if (typeof raw.autoIntercept === 'boolean') cfg.autoIntercept = raw.autoIntercept
-    if (typeof raw.smartName === 'boolean') cfg.smartName = raw.smartName
-    if (EXTS.includes(raw.ext)) cfg.ext = raw.ext
-
-    const th = Number(raw.threshold)
-    if (Number.isFinite(th)) cfg.threshold = Math.min(200000, Math.max(200, Math.round(th)))
-
-    if (VALID_EDGES.includes(raw.btnEdge)) cfg.btnEdge = raw.btnEdge
-    if (raw.btnPosPct !== undefined) {
-      cfg.btnPosPct = clampPct(raw.btnPosPct, defaultConfig.btnPosPct)
-    } else if (raw.btnTop !== undefined) {
-      cfg.btnPosPct = migrateLegacyBtnTop(raw.btnTop, defaultConfig.btnPosPct)
-    }
-    return cfg
-  }
-
-  let config = { ...defaultConfig }
-  try {
-    const saved = localStorage.getItem(STORAGE_KEY)
-    if (saved) config = normalizeConfig(JSON.parse(saved))
-  } catch {
-    config = { ...defaultConfig }
-  }
-
-  function saveConfig() {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(config))
-    } catch {}
-  }
-
-  const T = {
-    label: '📄 粘贴为文件',
-    tooltip: '把剪贴板文本作为文件上传 (Ctrl+Shift+V / Alt+Shift+V | 打开面板: Alt+T)',
-    noEditor: '未找到 ChatGPT 输入框，请先打开一个对话或新对话页面。',
-    denied: IS_FIREFOX
-      ? '剪贴板读取受阻：请按 Ctrl+Shift+V 免弹窗秒传，或在 about:config 开启 dom.events.testing.asyncClipboard'
-      : '剪贴板访问被拒绝，请点击地址栏左侧图标允许本站访问剪贴板。',
-    empty: '剪贴板为空，未检测到文本。',
-    attached: '已转为文件附件',
-    failed: '未检测到附件挂载，请在右侧【TXT 助手】面板切换投递模式后重试。',
-    busy: '正在处理上一个附件，请稍候…',
-    ffTip:
-      '💡 提示：Firefox 下按 Ctrl+Shift+V 可免点第二次直接秒传；或在 about:config 将 dom.events.testing.asyncClipboard 设为 true 永久解锁鼠标一键秒传。'
-  }
-
-  const SINGLE_MODE_VERIFY_MS = 1200
-  const PRIMARY_TIMEOUT_MS = 1400
-  const FALLBACK_TIMEOUT_MS = 700
-  const SWEEP_MS = 800
-  const MISSING_EDITOR_GRACE_MS = 350
-  const OBSERVER_THROTTLE_MS = 180
-  const OBSERVER_WINDOW_MS = 4000
-  const MIN_AUTO_THRESHOLD = 200
-  const MAX_AUTO_THRESHOLD = 200000
-
-  let ffTipShown = false
-  let busy = false
-  let isDispatchingSynthetic = false // 同步事件防重入锁
-
-  // ------------------------------------------------------------------
-  // 基础 DOM 与安全元素构建器（零 innerHTML，100% 兼容 Trusted Types）
-  // ------------------------------------------------------------------
-  function h(tag, props = {}, children = []) {
-    const node = document.createElement(tag)
-    for (const [k, v] of Object.entries(props)) {
-      if (v === undefined || v === null) continue
-      if (k === 'style' && typeof v === 'object') {
-        Object.assign(node.style, v)
-      } else if (k === 'text') {
-        node.textContent = String(v)
-      } else if (k === 'dataset' && typeof v === 'object') {
-        Object.assign(node.dataset, v)
-      } else if (k.startsWith('on') && typeof v === 'function') {
-        node.addEventListener(k.slice(2).toLowerCase(), v)
-      } else if (k in node && k !== 'list') {
-        node[k] = v
-      } else {
-        node.setAttribute(k, String(v))
-      }
-    }
-    const list = Array.isArray(children) ? children : [children]
-    for (const child of list) {
-      if (child === null || child === undefined || child === false) continue
-      if (typeof child === 'string' || typeof child === 'number') {
-        node.appendChild(document.createTextNode(String(child)))
-      } else {
-        node.appendChild(child)
-      }
-    }
-    return node
-  }
-
-  // [FIX-22] 焦点在 Shadow DOM 内时 document.activeElement 只会返回宿主 host，
-  // 必须穿透 shadowRoot.activeElement 才能拿到真正的 <select>/<textarea>
-  function deepActiveElement() {
-    let active = document.activeElement
-    while (active?.shadowRoot?.activeElement) {
-      active = active.shadowRoot.activeElement
-    }
-    return active
-  }
-
-  function isVisibleOnce(el) {
-    if (!el || !el.isConnected) return false
-    const r = el.getBoundingClientRect()
-    return r.width > 0 && r.height > 0
-  }
-
-  function firstVisible(selectors, excludeSelector = null, root = document) {
-    for (const sel of selectors) {
-      const nodes = root.querySelectorAll(sel)
-      for (const node of nodes) {
-        if (excludeSelector && node.closest(excludeSelector)) continue
-        if (isVisibleOnce(node)) return node
-      }
-    }
-    return null
-  }
-
-  function lastVisible(selectors, excludeSelector = null, root = document) {
-    for (const sel of selectors) {
-      const nodes = root.querySelectorAll(sel)
-      for (let i = nodes.length - 1; i >= 0; i--) {
-        const node = nodes[i]
-        if (excludeSelector && node.closest(excludeSelector)) continue
-        if (isVisibleOnce(node)) return node
-      }
-    }
-    return null
-  }
-
-  function countLinesFast(str) {
-    if (!str) return 0
-    let count = 1
-    for (let i = 0, len = str.length; i < len; i++) {
-      if (str.charCodeAt(i) === 10) count++
-    }
-    return count
-  }
-
-  // [FIX-17] 纯码点循环统计 UTF-8 字节数，避免 TextEncoder 在 10MB 文本上分配大数组
+"use strict";
+(() => {
+  // userscript/src/shared/env.js
+  var hasWindow = typeof window !== "undefined";
+  var hasNavigator = typeof navigator !== "undefined";
+  var IS_FIREFOX = hasNavigator ? /firefox/i.test(navigator.userAgent || "") : false;
+  var IS_MAC = hasNavigator ? /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "") : false;
+  var rawWin = hasWindow ? typeof unsafeWindow !== "undefined" && (unsafeWindow.wrappedJSObject || unsafeWindow) || window.wrappedJSObject || window : globalThis;
+  var unwrap = (el) => el?.wrappedJSObject ? el.wrappedJSObject : el;
+  var noop = () => {
+  };
+  var isNode = (n) => Boolean(n) && typeof n.nodeType === "number";
+  var isElement = (n) => isNode(n) && n.nodeType === 1;
+  var SHARED_ENCODER = new TextEncoder();
   function utf8ByteLength(str) {
-    let bytes = 0
+    if (!str) return 0;
+    let bytes = 0;
     for (let i = 0, n = str.length; i < n; i++) {
-      const c = str.charCodeAt(i)
-      if (c < 0x80) {
-        bytes += 1
-      } else if (c < 0x800) {
-        bytes += 2
-      } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < n) {
-        const next = str.charCodeAt(i + 1)
-        if (next >= 0xdc00 && next <= 0xdfff) {
-          bytes += 4
-          i++
+      const c = str.charCodeAt(i);
+      if (c < 128) {
+        bytes += 1;
+      } else if (c < 2048) {
+        bytes += 2;
+      } else if (c >= 55296 && c <= 56319 && i + 1 < n) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 56320 && next <= 57343) {
+          bytes += 4;
+          i++;
         } else {
-          bytes += 3
+          bytes += 3;
         }
       } else {
-        bytes += 3
+        bytes += 3;
       }
     }
-    return bytes
+    return bytes;
   }
-
-  function formatBytes(str) {
-    const bytes = utf8ByteLength(str)
-    if (bytes < 1024) return `${bytes} B`
-    if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`
-    return `${(bytes / 1048576).toFixed(2)} MB`
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+    const k = 1024;
+    const sizes = ["B", "KB", "MB", "GB", "TB"];
+    const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
+    return `${parseFloat((bytes / k ** i).toFixed(2))} ${sizes[i]}`;
   }
-
-  // [FIX-20] 后台标签页 rAF 会被挂起，和 setTimeout 竞速避免 busy 锁长时间占用
   function nextFrame() {
+    if (typeof requestAnimationFrame !== "function") {
+      return new Promise((resolve) => setTimeout(resolve, 0));
+    }
     return Promise.race([
       new Promise((resolve) => requestAnimationFrame(() => resolve())),
-      new Promise((resolve) => setTimeout(resolve, 32))
-    ])
+      new Promise((resolve) => setTimeout(resolve, 60))
+    ]);
   }
 
-  // ------------------------------------------------------------------
-  // 站点适配器（ChatGPT Web）
-  //   ChatGPT 的输入框是 ProseMirror contenteditable（#prompt-textarea），
-  //   老版本为 textarea#prompt-textarea，两者都兼容。
-  // ------------------------------------------------------------------
-  const EDITOR_SELECTORS = [
+  // userscript/src/shared/dom.js
+  function h(tag, attrs = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === void 0 || v === null) continue;
+      if (k === "style" && typeof v === "object") Object.assign(node.style, v);
+      else if (k === "text") node.textContent = String(v);
+      else if (k === "className") node.className = v;
+      else if (k === "checked" || k === "disabled" || k === "value") node[k] = v;
+      else node.setAttribute(k, String(v));
+    }
+    for (const c of children) {
+      if (c === null || c === void 0 || c === false) continue;
+      node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+    }
+    return node;
+  }
+  function isEditableElement(el) {
+    if (!isElement(el)) return false;
+    const tag = el.tagName;
+    if (tag === "TEXTAREA") return !el.disabled && !el.readOnly;
+    if (tag === "INPUT") {
+      const type = (el.type || "text").toLowerCase();
+      if (["button", "submit", "reset", "checkbox", "radio", "file", "range", "color"].includes(type)) return false;
+      return !el.disabled && !el.readOnly;
+    }
+    return Boolean(el.isContentEditable);
+  }
+  function clipboardHasFile(cd) {
+    if (!cd) return false;
+    try {
+      if (cd.files && cd.files.length > 0) return true;
+      if (cd.items) {
+        for (const item of Array.from(cd.items)) {
+          if (item && item.kind === "file") return true;
+        }
+      }
+    } catch {
+    }
+    return false;
+  }
+  function deepActiveElement() {
+    let active = document.activeElement;
+    while (active?.shadowRoot?.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  }
+  function isVisibleOnce(el) {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    try {
+      const cs = getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse") return false;
+      if (parseFloat(cs.opacity) <= 0.01) return false;
+    } catch {
+    }
+    return true;
+  }
+  function lastVisible(selectors, excludeSelector = null, root = document) {
+    for (const sel of selectors) {
+      let nodes;
+      try {
+        nodes = root.querySelectorAll(sel);
+      } catch {
+        continue;
+      }
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const node = nodes[i];
+        if (excludeSelector && node.closest?.(excludeSelector)) continue;
+        if (isVisibleOnce(node)) return node;
+      }
+    }
+    return null;
+  }
+  function escapeCssAttrValue(str) {
+    return String(str).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/[\r\n\f]/g, " ");
+  }
+  function buildFileAttrSelector(primaryValue, secondaryValue) {
+    const parts = [];
+    if (primaryValue) {
+      const esc = escapeCssAttrValue(primaryValue);
+      parts.push(`[title*="${esc}"]`, `[aria-label*="${esc}"]`);
+    }
+    if (secondaryValue) {
+      const esc = escapeCssAttrValue(secondaryValue);
+      parts.push(`[title*="${esc}"]`, `[aria-label*="${esc}"]`);
+    }
+    return parts.join(", ");
+  }
+  function isEventFromHost(e, hostEl) {
+    if (!hostEl) return false;
+    if (e.target === hostEl || e.target === unwrap(hostEl)) return true;
+    try {
+      if (e.composedPath) {
+        const path = e.composedPath();
+        if (path.includes(hostEl) || path.includes(unwrap(hostEl))) return true;
+      }
+    } catch {
+    }
+    return isNode(e.target) && hostEl.contains(e.target);
+  }
+
+  // userscript/src/adapters/chatgpt.js
+  var CHATGPT_EDITOR_SELECTORS = [
     'div.ProseMirror[contenteditable="true"]',
     'div#prompt-textarea.ProseMirror[contenteditable="true"]',
     '#prompt-textarea[contenteditable="true"]',
-    '#prompt-textarea',
-    'textarea#mobile-composer-prompt',
+    "#prompt-textarea",
+    "textarea#prompt-textarea",
+    "textarea#mobile-composer-prompt",
     'form div[contenteditable="true"][role="textbox"]',
     'div[contenteditable="true"][role="textbox"]',
-    'textarea#prompt-textarea',
-    'form textarea[placeholder]',
-    'form textarea'
-  ]
-  const EXCLUDE_EDITOR_SEL = 'dialog, [role="dialog"], [role="search"], [data-testid^="conversation-turn-"]'
-
+    'form textarea[data-id="root"]',
+    "form textarea[placeholder]",
+    "form textarea"
+  ];
+  var EXCLUDE_EDITOR_SEL = 'dialog, [role="dialog"], [role="search"], [data-testid^="conversation-turn-"]';
   function composerScopeOf(editor) {
-    if (!editor) return null
-    return (
-      editor.closest('form[data-type="unified-composer"]') ||
-      editor.closest('form') ||
-      editor.closest('#composer-background') ||
-      editor.closest('[data-testid="composer"]') ||
-      null
-    )
+    if (!editor) return null;
+    return editor.closest('form[data-type="unified-composer"]') || editor.closest("form") || editor.closest("#composer-background") || editor.closest('[data-testid="composer"]') || null;
   }
-
-  const ADAPTERS = {
-    chatgpt: {
-      defaultStrategy: 'auto',
-      // 自动模式下优先尝试的顺序（ChatGPT 的文件框最稳定）
-      strategyOrder: ['input', 'paste', 'drop'],
-
+  function createChatGptAdapter() {
+    const site = {
+      defaultStrategy: "paste",
+      strategyOrder: ["input", "paste", "drop"],
       findEditor: () => {
-        const active = document.activeElement
-        if (
-          active?.matches &&
-          EDITOR_SELECTORS.some((s) => active.matches(s)) &&
-          isVisibleOnce(active) &&
-          !active.closest?.(EXCLUDE_EDITOR_SEL) &&
-          !active.disabled &&
-          !active.readOnly
-        ) {
-          return active
+        const active = document.activeElement;
+        if (active?.matches && CHATGPT_EDITOR_SELECTORS.some((s) => active.matches(s)) && isVisibleOnce(active) && !active.closest?.(EXCLUDE_EDITOR_SEL) && !active.disabled && !active.readOnly) {
+          return active;
         }
-        // ChatGPT 输入框永远在页面最下方，取最后一个可见的
-        return lastVisible(EDITOR_SELECTORS, EXCLUDE_EDITOR_SEL)
+        return lastVisible(CHATGPT_EDITOR_SELECTORS, EXCLUDE_EDITOR_SEL);
       },
-
-      // 定位输入框外框容器，供 Shadow DOM 磁吸按钮零侵入对齐
       findComposerBox: (editorArg = null) => {
-        const editor = editorArg || SITE.findEditor()
-        if (!editor || !editor.isConnected) return null
-        const vw = window.innerWidth || document.documentElement.clientWidth || 1280
-        const vh = window.innerHeight || document.documentElement.clientHeight || 800
+        const editor = editorArg || site.findEditor();
+        if (!editor || !editor.isConnected) return null;
+        const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 800;
         const isReasonable = (el) => {
-          if (!el || !el.isConnected) return false
-          const r = el.getBoundingClientRect()
-          return r.width >= 180 && r.height >= 36 && r.height <= vh * 0.72
-        }
-        const bg = editor.closest('#composer-background')
-        if (bg && isReasonable(bg)) return bg
-        const fieldset = editor.closest('form fieldset')
+          if (!el || !el.isConnected) return false;
+          const r = el.getBoundingClientRect();
+          return r.width >= 180 && r.height >= 36 && r.height <= vh * 0.72;
+        };
+        const bg = editor.closest("#composer-background");
+        if (bg && isReasonable(bg)) return bg;
+        const fieldset = editor.closest("form fieldset");
         if (fieldset && isReasonable(fieldset) && fieldset.getBoundingClientRect().width <= vw * 0.88) {
-          return fieldset
+          return fieldset;
         }
-        const form = editor.closest('form[data-type="unified-composer"]') || editor.closest('form')
+        const form = editor.closest('form[data-type="unified-composer"]') || editor.closest("form");
         if (form && isReasonable(form)) {
-          const formRect = form.getBoundingClientRect()
-          // 当 form 本身即为居中圆角输入框卡片时直接锚定，避免多行换行时误缩到内部文本列
-          if (formRect.width <= vw * 0.88) return form
-          let cur = editor.parentElement
-          let best = form
+          const formRect = form.getBoundingClientRect();
+          if (formRect.width <= vw * 0.88) return form;
+          let cur = editor.parentElement;
+          let best = form;
           while (cur && cur !== form) {
             if (isReasonable(cur)) {
-              const cr = cur.getBoundingClientRect()
+              const cr = cur.getBoundingClientRect();
               if (cr.width >= 240 && cr.width < formRect.width - 24 && cr.height >= formRect.height * 0.7) {
-                best = cur
+                best = cur;
               }
             }
-            cur = cur.parentElement
+            cur = cur.parentElement;
           }
-          return best
+          return best;
         }
-        if (isReasonable(editor.parentElement)) return editor.parentElement
-        return isReasonable(editor) ? editor : null
+        if (isReasonable(editor.parentElement)) return editor.parentElement;
+        return isReasonable(editor) ? editor : null;
       },
-
-      // [FIX-10] 拖拽落点同样以 editor 为锚点
-      findDropTarget: (editor) => composerScopeOf(editor) || editor?.closest('form') || editor,
-
-      // 上传作用域：用于检测附件是否挂载成功
-      findUploadScope: (editor) =>
-        composerScopeOf(editor) ||
-        document.querySelector('#composer-background') ||
-        editor?.closest('[data-testid="composer"]') ||
-        document.body
-    }
-  }
-
-  const SITE = ADAPTERS.chatgpt
-  // [FIX-21] 复用上次成功的通道，而不是每次刷新都硬编码回 input
-  let preferredStrategy = config.uploadMode === 'auto' ? config.lastStrategy : config.uploadMode
-
-  // ------------------------------------------------------------------
-  // 剪贴板读取（主动读取通道，[FIX-19] GM 失败降级到标准 API）
-  // ------------------------------------------------------------------
-  async function readClipboardActive() {
-    const tryGm = async () => {
-      try {
-        if (typeof GM !== 'undefined' && GM && typeof GM.getClipboard === 'function') {
-          const text = await GM.getClipboard('text/plain')
-          // [FIX-38] 空串也是合法结果（剪贴板为空），不要因为长度 0 就去走降级通道
-          if (typeof text === 'string') return text
+      findDropTarget: (editor) => composerScopeOf(editor) || editor?.closest("form") || editor,
+      findUploadScope: (editor) => {
+        if (!editor) return document.body;
+        const explicit = composerScopeOf(editor) || document.querySelector("#composer-background") || editor.closest('[data-testid="composer"]');
+        if (explicit) return explicit;
+        let el = editor;
+        for (let i = 0; i < 5 && el.parentElement; i++) {
+          if (el.parentElement === document.body || el.parentElement.tagName === "MAIN") break;
+          el = el.parentElement;
         }
-      } catch {}
-      try {
-        if (typeof GM_getClipboard === 'function') {
-          const text = await GM_getClipboard('text/plain')
-          if (typeof text === 'string') return text
-        }
-      } catch {}
-      return null
-    }
-
-    const gmText = await tryGm()
-    if (typeof gmText === 'string') return gmText
-
-    if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
-      const t0 = performance.now()
-      const text = await navigator.clipboard.readText()
-      if (IS_FIREFOX && !ffTipShown && performance.now() - t0 > 220) {
-        ffTipShown = true
-        setTimeout(() => notify(T.ffTip, 'info', 4500), 600)
+        return el || document.body;
       }
-      return text
-    }
-    throw new DOMException('NO_CLIPBOARD_API', 'NotAllowedError')
-  }
-
-  // ------------------------------------------------------------------
-  // 零残留生命周期管理（[FIX-02] 每次投递独立定时器，互不覆盖）
-  // ------------------------------------------------------------------
-  const activeDataTransfers = new Set()
-  const touchedFileInputs = new Set()
-  const pendingReleases = new Set() // { timer, fn }
-
-  function trackDT(dt) {
-    if (dt) activeDataTransfers.add(dt)
-    return dt
-  }
-
-  function releaseDT(dt) {
-    if (!dt) return
-    try {
-      if (dt.items && typeof dt.items.clear === 'function') dt.items.clear()
-    } catch {}
-    try {
-      if (typeof dt.clearData === 'function') dt.clearData()
-    } catch {}
-    activeDataTransfers.delete(dt)
-  }
-
-  function scheduleRelease(fn, delayMs) {
-    if (typeof fn !== 'function') return
-    const record = { timer: 0, fn }
-    record.timer = setTimeout(
-      () => {
-        pendingReleases.delete(record)
-        try {
-          fn()
-        } catch {}
+    };
+    return {
+      platform: "chatgpt",
+      isGemini: false,
+      isAiStudio: false,
+      tagLabel: "ChatGPT",
+      ids: {
+        zipHostId: "blockclip-to-zip-chatgpt-root",
+        zipInlineBtnId: "blockclip-chatgpt-paste-as-zip-btn",
+        pasteHostId: "chatgpt-txt-helper-host",
+        pasteInlineBtnId: "chatgpt-paste-as-file-btn",
+        dockSyncEvent: "blockclip-chatgpt-dock-sync"
       },
-      Math.max(0, delayMs)
-    )
-    pendingReleases.add(record)
+      site,
+      shellSelectors: "main, aside, nav",
+      parentDepth: 6,
+      uploaderHintSelector: 'form[data-type="unified-composer"], form, main, [class*="upload" i], [data-testid*="upload" i], [data-testid*="composer" i]',
+      themeOptions: {
+        rootFirst: true,
+        fallbackSelector: "main",
+        checkLightToken: true
+      },
+      themeAttributeFilter: ["class", "data-theme", "data-color-scheme", "data-oled"],
+      zipAttachmentSignals: {
+        chipSelector: [
+          '[data-testid*="attachment" i]',
+          '[data-testid*="file-tile" i]',
+          '[data-testid*="composer-attachment" i]'
+        ].join(", "),
+        removeBtnSelector: [
+          'button[aria-label*="Remove" i]',
+          'button[aria-label*="Delete" i]',
+          'button[aria-label*="移除"]',
+          'button[aria-label*="删除"]',
+          'button[data-testid*="remove" i]'
+        ].join(", "),
+        actionAreaExcludeSelector: '[data-testid="composer-footer-actions"], [data-testid="composer-trailing-actions"]',
+        nonAttachmentBtnSelector: '#composer-submit-button, #composer-plus-btn, [data-testid="send-button"], [data-testid="composer-speech-button"], [data-testid="composer-plus-btn"], [type="submit"]',
+        editableExcludeSelector: '#prompt-textarea, textarea, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'
+      },
+      pastePreviewSelector: [
+        '[data-testid="composer-attachment"]',
+        '[data-testid*="attachment"]',
+        'div[class*="file-attachment"]',
+        'div[class*="attachment-item"]'
+      ].join(","),
+      pasteProgressSelector: [
+        '[role="progressbar"]',
+        '[data-testid*="progress"]',
+        '[data-testid*="uploading"]',
+        "svg.animate-spin"
+      ].join(","),
+      computeZipDockPosition: ({ rect, vw, vh, btnW, btnH }) => {
+        const rawX = rect.right - 4 - btnW;
+        let rawY = rect.top - btnH - 6;
+        if (rawY < 8) rawY = rect.bottom + 6;
+        const x = Math.round(Math.min(Math.max(8, rawX), Math.max(8, vw - btnW - 8)));
+        const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 8)));
+        return { x, y, key: `${x},${y},${btnW}` };
+      },
+      computePasteDockPosition: ({ rect, vw, vh, btnW, btnH }) => {
+        const bcHost = document.getElementById("blockclip-to-zip-chatgpt-root");
+        const bcWidth = bcHost ? Number(bcHost.dataset.bcDockWidth) || 0 : 0;
+        const rightOffset = bcWidth > 0 ? 4 + bcWidth + 6 : 4;
+        const rawX = rect.right - rightOffset - btnW;
+        let rawY = rect.top - btnH - 6;
+        if (rawY < 8) rawY = rect.bottom + 6;
+        const x = Math.round(Math.min(Math.max(8, rawX), Math.max(8, vw - btnW - 8)));
+        const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 8)));
+        return { x, y, key: `${x},${y},${btnW},${bcWidth}` };
+      }
+    };
   }
 
-  function flushReleases() {
-    for (const record of Array.from(pendingReleases)) {
-      clearTimeout(record.timer)
-      pendingReleases.delete(record)
+  // userscript/src/shared/blockclip-detect.js
+  var BC_HEADER_RE = /^File:\s*(.+?)(?:\s*\((lines?\s*[\d\s,-]+)\))?\s*$/i;
+  var BC_FENCE_START_RE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/;
+  var SINGLE_FILE_INTERCEPT_MIN_CHARS = 4096;
+  function matchFenceStart(line) {
+    if (!line) return null;
+    const m = line.match(BC_FENCE_START_RE);
+    if (!m) return null;
+    const fenceStr = m[1];
+    const infoStr = (m[2] || "").trim();
+    if (fenceStr[0] === "`" && infoStr.includes("`")) return null;
+    return { fenceChar: fenceStr[0], fenceLen: fenceStr.length, infoStr };
+  }
+  function buildFenceEndRegex(fenceChar, fenceLen) {
+    return new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}\\s*$`);
+  }
+  function normalizePath(filePath) {
+    if (!filePath) return "";
+    let normalized = String(filePath).trim();
+    if (normalized.length >= 2 && normalized[0] === normalized[normalized.length - 1] && (normalized[0] === "`" || normalized[0] === '"' || normalized[0] === "'")) {
+      normalized = normalized.slice(1, -1).trim();
+    }
+    normalized = normalized.replace(/\\/g, "/").replace(/^[a-zA-Z]:\/+/, "");
+    const segments = [];
+    for (const rawSeg of normalized.split("/")) {
+      const seg = rawSeg.trim();
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        if (segments.length > 0) segments.pop();
+        continue;
+      }
+      const cleaned = seg.replace(/[\p{Cc}<>:"|?*]/gu, "_");
+      if (cleaned && cleaned !== "." && cleaned !== "..") segments.push(cleaned);
+    }
+    return segments.join("/");
+  }
+  function estimateBlockClipForChat(text) {
+    if (!text || text.length < 24) return { match: false, estimatedFiles: 0 };
+    const sample = text.length > 65536 ? text.slice(0, 65536) : text;
+    if (!/file:/i.test(sample)) return { match: false, estimatedFiles: 0 };
+    const clean = (sample.charCodeAt(0) === 65279 ? sample.slice(1) : sample).replace(/\r\n?/g, "\n");
+    if (!/^ {0,3}(`{3,}|~{3,})/m.test(clean)) return { match: false, estimatedFiles: 0 };
+    const lines = clean.split("\n");
+    const uniquePaths = /* @__PURE__ */ new Set();
+    let headerCount = 0;
+    let fencedHeaderCount = 0;
+    let hasPendingHeader = false;
+    let inFence = false;
+    let fenceEndRe = null;
+    let firstNonEmptyLine = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (firstNonEmptyLine === null && line.trim() !== "") firstNonEmptyLine = line;
+      if (inFence) {
+        if (fenceEndRe?.test(line)) {
+          inFence = false;
+          fenceEndRe = null;
+        }
+        continue;
+      }
+      const fileMatch = line.match(BC_HEADER_RE);
+      if (fileMatch) {
+        headerCount++;
+        hasPendingHeader = true;
+        const p = normalizePath(fileMatch[1]);
+        if (p) uniquePaths.add(p);
+        continue;
+      }
+      const fence = matchFenceStart(line);
+      if (fence) {
+        if (hasPendingHeader) {
+          fencedHeaderCount++;
+          hasPendingHeader = false;
+        }
+        inFence = true;
+        fenceEndRe = buildFenceEndRegex(fence.fenceChar, fence.fenceLen);
+        continue;
+      }
+      if (hasPendingHeader && line.trim() === "---") {
+        let upcoming = null;
+        for (let j = i + 1; j < lines.length; j++) {
+          if (lines[j].trim() !== "") {
+            upcoming = lines[j];
+            break;
+          }
+        }
+        if (!matchFenceStart(upcoming)) hasPendingHeader = false;
+      }
+    }
+    if (headerCount >= 2 && uniquePaths.size >= 1 && fencedHeaderCount >= 1) {
+      return { match: true, estimatedFiles: uniquePaths.size };
+    }
+    if (headerCount === 1 && uniquePaths.size === 1 && fencedHeaderCount === 1 && text.length >= SINGLE_FILE_INTERCEPT_MIN_CHARS && firstNonEmptyLine && BC_HEADER_RE.test(firstNonEmptyLine)) {
+      return { match: true, estimatedFiles: 1 };
+    }
+    return { match: false, estimatedFiles: 0 };
+  }
+  function looksLikeBlockClipText(text) {
+    return estimateBlockClipForChat(text).match;
+  }
+
+  // userscript/src/shared/clipboard.js
+  async function readClipboardActive(options = {}) {
+    const { onFirefoxPrompt } = options;
+    try {
+      if (typeof GM !== "undefined" && GM && typeof GM.getClipboard === "function") {
+        const text = await GM.getClipboard("text/plain");
+        if (typeof text === "string") return text;
+      }
+    } catch {
+    }
+    try {
+      if (typeof GM_getClipboard === "function") {
+        const text = await GM_getClipboard("text/plain");
+        if (typeof text === "string") return text;
+      }
+    } catch {
+    }
+    if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+      const t0 = performance.now();
+      const text = await navigator.clipboard.readText();
+      if (IS_FIREFOX && typeof onFirefoxPrompt === "function" && performance.now() - t0 > 350) {
+        onFirefoxPrompt();
+      }
+      return text;
+    }
+    throw new Error("CLIPBOARD_UNAVAILABLE");
+  }
+
+  // userscript/src/shared/dock.js
+  function applyDockTabPosition(el, edge, posPct, marginPx = 12) {
+    if (!el) return;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    el.dataset.edge = edge;
+    el.style.left = "auto";
+    el.style.right = "auto";
+    el.style.top = "auto";
+    el.style.bottom = "auto";
+    if (edge === "left" || edge === "right") {
+      const halfH = (el.offsetHeight || 44) / 2;
+      const minY = Math.min(vh / 2, halfH + marginPx);
+      const maxY = Math.max(vh / 2, vh - halfH - marginPx);
+      const y = Math.min(maxY, Math.max(minY, posPct / 100 * vh));
+      el.style.top = `${Math.round(y)}px`;
+      el.style[edge] = "0";
+    } else {
+      const halfW = (el.offsetWidth || 44) / 2;
+      const minX = Math.min(vw / 2, halfW + marginPx);
+      const maxX = Math.max(vw / 2, vw - halfW - marginPx);
+      const x = Math.min(maxX, Math.max(minX, posPct / 100 * vw));
+      el.style.left = `${Math.round(x)}px`;
+      el.style[edge] = "0";
+    }
+  }
+  function positionPanelNearDock(panelEl, options = {}) {
+    if (!panelEl) return;
+    const {
+      edge = "right",
+      posPct = 50,
+      marginPx = 14,
+      defaultWidth = 445,
+      defaultHeight = 360,
+      manuallyDragged = false
+    } = options;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    const rect = panelEl.getBoundingClientRect();
+    const w = panelEl.offsetWidth || rect.width || defaultWidth;
+    const h2 = panelEl.offsetHeight || rect.height || defaultHeight;
+    let left;
+    let top;
+    if (manuallyDragged && panelEl.style.left && panelEl.style.top) {
+      left = parseFloat(panelEl.style.left);
+      top = parseFloat(panelEl.style.top);
+      if (!Number.isFinite(left)) left = vw - w - marginPx;
+      if (!Number.isFinite(top)) top = (vh - h2) / 2;
+    } else if (edge === "left") {
+      left = marginPx;
+      top = posPct / 100 * vh - h2 / 2;
+    } else if (edge === "right") {
+      left = vw - w - marginPx;
+      top = posPct / 100 * vh - h2 / 2;
+    } else if (edge === "top") {
+      left = posPct / 100 * vw - w / 2;
+      top = marginPx;
+    } else {
+      left = posPct / 100 * vw - w / 2;
+      top = vh - h2 - marginPx;
+    }
+    const clampedLeft = Math.min(Math.max(marginPx, left), Math.max(marginPx, vw - w - marginPx));
+    const clampedTop = Math.min(Math.max(marginPx, top), Math.max(marginPx, vh - h2 - marginPx));
+    panelEl.style.left = `${Math.round(clampedLeft)}px`;
+    panelEl.style.top = `${Math.round(clampedTop)}px`;
+    panelEl.style.right = "auto";
+    panelEl.style.bottom = "auto";
+  }
+  function createComposerDockController(options) {
+    const {
+      getHost,
+      getDockBtn,
+      findEditor,
+      findComposerBox,
+      computeDockPosition,
+      shellSelectors = "main, aside, nav",
+      parentDepth = 4,
+      missingEditorGraceMs = 350,
+      defaultBtnWidth = 104,
+      defaultBtnHeight = 26,
+      onDockHidden = null,
+      onDocked = null
+    } = options;
+    let boxResizeObserver = null;
+    let observedComposerBox = null;
+    let missingEditorSince = 0;
+    let lastDockKey = "";
+    let dockSyncRafId = 0;
+    if (typeof ResizeObserver === "function") {
+      boxResizeObserver = new ResizeObserver(() => {
+        scheduleDockSync();
+      });
+    }
+    function hideDockBtn() {
+      const dockBtn = getDockBtn();
+      if (!dockBtn) return;
+      if (!dockBtn.classList.contains("hidden")) dockBtn.classList.add("hidden");
+      lastDockKey = "hidden";
+      onDockHidden?.();
+    }
+    function watchComposerBox(box) {
+      if (observedComposerBox === box) return;
+      if (boxResizeObserver) {
+        boxResizeObserver.disconnect();
+        if (box?.isConnected) {
+          try {
+            boxResizeObserver.observe(box);
+            let p = box.parentElement;
+            for (let i = 0; i < parentDepth && p && p !== document.body; i++) {
+              const pr = p.getBoundingClientRect();
+              if (pr.width > 0 && pr.height > 0) {
+                boxResizeObserver.observe(p);
+                break;
+              }
+              p = p.parentElement;
+            }
+            for (const shell of document.querySelectorAll(shellSelectors)) {
+              if (shell && shell !== box) boxResizeObserver.observe(shell);
+            }
+          } catch {
+          }
+        }
+      }
+      observedComposerBox = box || null;
+    }
+    function syncComposerDock(forceNotify = false) {
+      const hostEl = getHost();
+      const mountParent = document.body || document.documentElement;
+      if (hostEl && mountParent && !hostEl.isConnected) mountParent.appendChild(hostEl);
+      const dockBtn = getDockBtn();
+      if (!dockBtn) return "none";
+      const editor = findEditor();
+      const box = editor ? findComposerBox(editor) : null;
+      if (!editor || !box) {
+        watchComposerBox(null);
+        const now = performance.now();
+        if (!missingEditorSince) missingEditorSince = now;
+        if (now - missingEditorSince >= missingEditorGraceMs) hideDockBtn();
+        return "none";
+      }
+      missingEditorSince = 0;
+      watchComposerBox(box);
+      const rect = box.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        hideDockBtn();
+        return "none";
+      }
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+      const btnW = dockBtn.offsetWidth || Math.round(dockBtn.getBoundingClientRect().width) || defaultBtnWidth;
+      const btnH = dockBtn.offsetHeight || Math.round(dockBtn.getBoundingClientRect().height) || defaultBtnHeight;
+      const { x, y, key } = computeDockPosition({ box, rect, vw, vh, btnW, btnH });
+      if (dockBtn.classList.contains("hidden")) dockBtn.classList.remove("hidden");
+      if (key !== lastDockKey) {
+        dockBtn.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+        lastDockKey = key;
+      }
+      onDocked?.(btnW, forceNotify);
+      return "docked";
+    }
+    function scheduleDockSync() {
+      if (dockSyncRafId) return;
+      dockSyncRafId = requestAnimationFrame(() => {
+        dockSyncRafId = 0;
+        syncComposerDock();
+      });
+    }
+    function cancelDockSyncRaf() {
+      if (dockSyncRafId) {
+        cancelAnimationFrame(dockSyncRafId);
+        dockSyncRafId = 0;
+      }
+    }
+    function isDockHealthy() {
+      const hostEl = getHost();
+      const dockBtn = getDockBtn();
+      return Boolean(
+        observedComposerBox?.isConnected && (!hostEl || hostEl.isConnected) && !dockBtn?.classList.contains("hidden")
+      );
+    }
+    function getObservedBox() {
+      return observedComposerBox;
+    }
+    return {
+      hideDockBtn,
+      watchComposerBox,
+      syncComposerDock,
+      scheduleDockSync,
+      cancelDockSyncRaf,
+      isDockHealthy,
+      getObservedBox
+    };
+  }
+
+  // userscript/src/shared/lifecycle.js
+  function createRouteLifecycle(options) {
+    const {
+      dock,
+      isEventFromHost: isEventFromHost2,
+      observerThrottleMs = 180,
+      observerWindowMs = 4e3,
+      sweepMs = 800,
+      onHrefChange = null,
+      onWake = null,
+      onSleep = null,
+      onPageHide = null,
+      onBeforeUnload = null,
+      onPopOrHash = null
+    } = options;
+    let checkQueued = false;
+    let domCheckTimer = null;
+    let domCheckRafId = 0;
+    let lastCheckTime = 0;
+    let domObserverActive = false;
+    let domObserverSleepTimer = null;
+    let routeClickTimers = [];
+    let forceWatchUntil = 0;
+    let sweepTimer = null;
+    let lastHref = location.href;
+    function clearRouteClickTimers() {
+      for (const id of routeClickTimers) clearTimeout(id);
+      routeClickTimers = [];
+    }
+    function clearPendingDomCheck() {
+      if (domCheckTimer) {
+        clearTimeout(domCheckTimer);
+        domCheckTimer = null;
+      }
+      if (domCheckRafId) {
+        cancelAnimationFrame(domCheckRafId);
+        domCheckRafId = 0;
+      }
+      dock.cancelDockSyncRaf();
+      checkQueued = false;
+    }
+    function stopDomObserver() {
+      if (domObserverSleepTimer) {
+        clearTimeout(domObserverSleepTimer);
+        domObserverSleepTimer = null;
+      }
+      clearRouteClickTimers();
+      forceWatchUntil = 0;
+      clearPendingDomCheck();
+      if (domObserverActive) {
+        domObserver.disconnect();
+        domObserverActive = false;
+      }
+    }
+    function runMountCheck() {
+      const state = dock.syncComposerDock();
+      if (state === "docked" && performance.now() >= forceWatchUntil) stopDomObserver();
+      return state;
+    }
+    function startWatchWindow(durationMs = observerWindowMs, force = false) {
+      if (document.visibilityState !== "visible" || !document.body) return;
+      if (force) forceWatchUntil = Math.max(forceWatchUntil, performance.now() + durationMs);
+      if (!force && performance.now() >= forceWatchUntil && dock.isDockHealthy()) {
+        stopDomObserver();
+        return;
+      }
+      if (!domObserverActive) {
+        domObserver.observe(document.body, { childList: true, subtree: true });
+        domObserverActive = true;
+      }
+      if (domObserverSleepTimer) clearTimeout(domObserverSleepTimer);
+      domObserverSleepTimer = setTimeout(stopDomObserver, durationMs);
+    }
+    const domObserver = new MutationObserver(() => {
+      const hrefChanged = location.href !== lastHref;
+      if (hrefChanged) {
+        lastHref = location.href;
+        forceWatchUntil = Math.max(forceWatchUntil, performance.now() + observerWindowMs);
+        onHrefChange?.();
+      }
+      const inForceWindow = performance.now() < forceWatchUntil;
+      if (!hrefChanged && !inForceWindow && dock.isDockHealthy()) {
+        stopDomObserver();
+        return;
+      }
+      if (checkQueued) return;
+      checkQueued = true;
+      const elapsed = performance.now() - lastCheckTime;
+      const delay = elapsed >= observerThrottleMs ? 0 : observerThrottleMs - elapsed;
+      domCheckTimer = setTimeout(() => {
+        domCheckTimer = null;
+        domCheckRafId = requestAnimationFrame(() => {
+          domCheckRafId = 0;
+          checkQueued = false;
+          lastCheckTime = performance.now();
+          const state = runMountCheck();
+          if (performance.now() >= forceWatchUntil && state === "docked") {
+            stopDomObserver();
+          }
+        });
+      }, delay);
+    });
+    function onRouteOrWake(windowMs = observerWindowMs, force = false) {
+      const hrefChanged = location.href !== lastHref;
+      if (hrefChanged) {
+        lastHref = location.href;
+        onHrefChange?.();
+      }
+      const needForce = force || hrefChanged;
+      const state = runMountCheck();
+      if (needForce || state !== "docked") startWatchWindow(windowMs, needForce);
+    }
+    function startSweep() {
+      if (sweepTimer) return;
+      sweepTimer = setInterval(() => {
+        if (document.visibilityState !== "visible") return;
+        if (location.href !== lastHref) {
+          onRouteOrWake(observerWindowMs, true);
+          return;
+        }
+        const state = runMountCheck();
+        if (state !== "docked") startWatchWindow(observerWindowMs, false);
+      }, sweepMs);
+    }
+    function stopSweep() {
+      if (sweepTimer) {
+        clearInterval(sweepTimer);
+        sweepTimer = null;
+      }
+    }
+    function bindLifecycleEvents() {
       try {
-        record.fn()
-      } catch {}
+        const nav = rawWin?.navigation || window.navigation;
+        if (nav && typeof nav.addEventListener === "function") {
+          nav.addEventListener("navigatesuccess", () => onRouteOrWake(observerWindowMs, true));
+        }
+      } catch {
+      }
+      document.addEventListener(
+        "click",
+        (e) => {
+          const target = e.target;
+          if (!isElement(target) || isEventFromHost2(e)) return;
+          if (!target.closest('a[href], [role="link"], nav button, aside button, header button')) return;
+          clearRouteClickTimers();
+          for (const ms of [120, 360, 750]) {
+            routeClickTimers.push(
+              setTimeout(() => {
+                onRouteOrWake(observerWindowMs, ms === 120);
+              }, ms)
+            );
+          }
+        },
+        true
+      );
+      document.addEventListener(
+        "keydown",
+        (e) => {
+          if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !isEventFromHost2(e)) {
+            onRouteOrWake(2500, true);
+          }
+        },
+        true
+      );
+      window.addEventListener("scroll", dock.scheduleDockSync, { passive: true });
+      document.addEventListener(
+        "focusin",
+        (e) => {
+          if (!isEventFromHost2(e)) dock.scheduleDockSync();
+        },
+        true
+      );
+      document.addEventListener(
+        "transitionend",
+        (e) => {
+          const target = e.target;
+          const box = dock.getObservedBox();
+          if (!box || !isElement(target) || isEventFromHost2(e)) return;
+          if (target === box || target.contains(box)) dock.scheduleDockSync();
+        },
+        true
+      );
+      window.addEventListener(
+        "pagehide",
+        (e) => {
+          stopDomObserver();
+          dock.watchComposerBox(null);
+          stopSweep();
+          onPageHide?.(e);
+        },
+        true
+      );
+      window.addEventListener(
+        "beforeunload",
+        () => {
+          stopDomObserver();
+          dock.watchComposerBox(null);
+          stopSweep();
+          onBeforeUnload?.();
+        },
+        true
+      );
+      window.addEventListener(
+        "pageshow",
+        () => {
+          startSweep();
+          onWake?.();
+          onRouteOrWake(observerWindowMs);
+        },
+        true
+      );
+      for (const evtName of ["popstate", "hashchange"]) {
+        window.addEventListener(
+          evtName,
+          () => {
+            onPopOrHash?.();
+            onRouteOrWake(observerWindowMs, true);
+          },
+          true
+        );
+      }
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+          startSweep();
+          onWake?.();
+          onRouteOrWake(observerWindowMs);
+        } else {
+          stopDomObserver();
+          dock.watchComposerBox(null);
+          stopSweep();
+          onSleep?.();
+        }
+      });
+    }
+    return {
+      clearRouteClickTimers,
+      stopDomObserver,
+      startWatchWindow,
+      runMountCheck,
+      onRouteOrWake,
+      startSweep,
+      stopSweep,
+      bindLifecycleEvents
+    };
+  }
+  function boot(initFn) {
+    if (typeof window !== "undefined" && window.top !== window.self) return;
+    if (document.body) {
+      initFn();
+    } else {
+      document.addEventListener("DOMContentLoaded", initFn, { once: true });
     }
   }
 
+  // userscript/src/shared/theme.js
+  function parseBgLuma(el) {
+    if (!el) return null;
+    try {
+      const bg = getComputedStyle(el).backgroundColor || "";
+      const m = bg.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)/i);
+      if (!m) return null;
+      const alphaRaw = m[4];
+      if (alphaRaw !== void 0) {
+        const a = alphaRaw.endsWith("%") ? parseFloat(alphaRaw) / 100 : parseFloat(alphaRaw);
+        if (a <= 0.05) return null;
+      }
+      return 0.299 * parseFloat(m[1]) + 0.587 * parseFloat(m[2]) + 0.114 * parseFloat(m[3]);
+    } catch {
+      return null;
+    }
+  }
+  function isPageDark(options = {}) {
+    const { rootFirst = false, fallbackSelector = "chat-app, ms-app, main", checkLightToken = false } = options;
+    const root = document.documentElement;
+    const body = document.body;
+    const order = rootFirst ? [root, body] : [body, root];
+    for (const el of order) {
+      if (!el) continue;
+      const cls = typeof el.className === "string" ? el.className.toLowerCase().trim() : "";
+      if (cls) {
+        const tokens = cls.split(/\s+/);
+        if (tokens.includes("dark") || tokens.includes("dark-theme") || tokens.includes("theme-dark")) return true;
+        if (checkLightToken && tokens.includes("light") || tokens.includes("light-theme") || tokens.includes("theme-light")) {
+          return false;
+        }
+      }
+      const dataTheme = (el.getAttribute("data-theme") || el.getAttribute("data-color-scheme") || "").toLowerCase();
+      if (dataTheme === "dark") return true;
+      if (dataTheme === "light") return false;
+    }
+    for (const el of order) {
+      if (!el) continue;
+      try {
+        const cs = (getComputedStyle(el).colorScheme || "").trim().toLowerCase();
+        if (cs === "dark") return true;
+        if (cs === "light") return false;
+      } catch {
+      }
+    }
+    for (const el of [body, root, document.querySelector(fallbackSelector)]) {
+      const luma = parseBgLuma(el);
+      if (luma !== null) return luma < 128;
+    }
+    return Boolean(window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+  }
+
+  // userscript/src/shared/transfer.js
+  function setNativeInputValue(win, el, nextValue) {
+    try {
+      const proto = win.HTMLInputElement?.prototype || HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, "value");
+      if (desc && typeof desc.set === "function") {
+        desc.set.call(el, nextValue);
+        return;
+      }
+    } catch {
+    }
+    el.value = nextValue;
+  }
+  function setNativeInputFiles(win, el, fileList) {
+    try {
+      const proto = win.HTMLInputElement?.prototype || HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, "files");
+      if (desc && typeof desc.set === "function") {
+        desc.set.call(el, fileList);
+        return;
+      }
+    } catch {
+    }
+    el.files = fileList;
+  }
   function clearSingleFileInput(input) {
-    if (!input) return
+    if (!input || !input.isConnected) return;
     for (const [win, el] of [
       [rawWin, unwrap(input)],
       [window, input]
     ]) {
       try {
-        el.value = ''
-        if (el.files && el.files.length > 0) {
-          el.files = new win.DataTransfer().files
+        setNativeInputValue(win, el, "");
+        if (el.files && el.files.length > 0) setNativeInputFiles(win, el, new win.DataTransfer().files);
+      } catch {
+      }
+    }
+  }
+  function createResidualManager(defaultCleanupDelayMs = 800) {
+    const activeDataTransfers = /* @__PURE__ */ new Set();
+    const touchedFileInputs = /* @__PURE__ */ new Set();
+    const pendingReleases = /* @__PURE__ */ new Set();
+    let cleanupTimer = null;
+    function trackDT(dt) {
+      if (dt) activeDataTransfers.add(dt);
+      return dt;
+    }
+    function releaseDT(dt) {
+      if (!dt) return;
+      try {
+        dt.items?.clear?.();
+      } catch {
+      }
+      try {
+        dt.clearData?.();
+      } catch {
+      }
+      activeDataTransfers.delete(dt);
+    }
+    function clearTrackedDataTransfers() {
+      for (const dt of Array.from(activeDataTransfers)) releaseDT(dt);
+      activeDataTransfers.clear();
+    }
+    function scheduleRelease(fn, delayMs) {
+      const entry = { timer: null, fn };
+      entry.timer = setTimeout(() => {
+        pendingReleases.delete(entry);
+        try {
+          fn();
+        } catch {
         }
-      } catch {}
+      }, delayMs);
+      pendingReleases.add(entry);
     }
-  }
-
-  function clearAllResiduals() {
-    flushReleases()
-    for (const dt of Array.from(activeDataTransfers)) releaseDT(dt)
-    activeDataTransfers.clear()
-    for (const input of Array.from(touchedFileInputs)) clearSingleFileInput(input)
-    touchedFileInputs.clear()
-  }
-
-  // ------------------------------------------------------------------
-  // 智能文件名生成（[FIX-09] 清洗 + 扩展名判定 + 码点截断）
-  // ------------------------------------------------------------------
-  let lastStamp = ''
-  let sameSecondSeq = 0
-
-  const ILLEGAL_NAME_CHARS = /[\\/:*?"<>|\p{Cc}]/gu
-
-  function sanitizeBaseName(raw) {
-    const cleaned = String(raw || '')
-      .replace(ILLEGAL_NAME_CHARS, '_')
-      .replace(/\s+/g, ' ')
-      .replace(/^[.\s_]+|[.\s_]+$/g, '')
-    // [FIX-31] 按码点截断，避免把 Emoji 劈成孤立代理字符
-    return Array.from(cleaned).slice(0, 80).join('')
-  }
-
-  // 只认「点 + 字母开头」的常见扩展名，避免 需求文档_v1.2 里的 .2 被当成后缀
-  function hasRealExtension(name) {
-    return /\.[A-Za-z][A-Za-z0-9]{0,7}$/.test(name)
-  }
-
-  // [FIX-31] 用户只输入扩展名（如 ".md"）时，直接把它当成目标扩展名
-  // [FIX-42] 与 hasRealExtension 对齐：后缀必须以字母开头，".123" 不再被当成扩展名
-  const PURE_EXT_RE = /^\s*\.([A-Za-z][A-Za-z0-9]{0,7})\s*$/
-
-  function makeFileName(text = '', customName = '', ext = config.ext) {
-    const d = new Date()
-    const p = (n) => String(n).padStart(2, '0')
-    const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
-    const shortStamp = `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
-    if (stamp === lastStamp) {
-      sameSecondSeq += 1
-    } else {
-      lastStamp = stamp
-      sameSecondSeq = 1
+    function flushReleases() {
+      for (const entry of Array.from(pendingReleases)) {
+        clearTimeout(entry.timer);
+        try {
+          entry.fn();
+        } catch {
+        }
+      }
+      pendingReleases.clear();
     }
-    const suffix = sameSecondSeq > 1 ? `_${sameSecondSeq}` : ''
-    const timeStem = `${shortStamp}${suffix}`
-
-    // [FIX-31] 必须在清洗前判断：sanitizeBaseName 会把开头的点剥掉
-    const rawName = String(customName || '')
-    const pureExtMatch = rawName.match(PURE_EXT_RE)
-    let effectiveExt = ext
-    if (pureExtMatch) effectiveExt = `.${pureExtMatch[1].toLowerCase()}`
-
-    let base = pureExtMatch ? '' : sanitizeBaseName(rawName)
-
-    if (!base && config.smartName && text) {
-      // 只取前 1024 字符提取首行，避免百万字长文全量 split
-      const headChunk = text.slice(0, 1024)
-      const firstLineMatch = headChunk.match(/[^\r\n\s][^\r\n]*/)
-      const firstLine = firstLineMatch ? firstLineMatch[0].trim() : ''
-      const cleanTitle = sanitizeBaseName(firstLine.replace(/\s+/g, '_'))
-      // [FIX-09] 按 Unicode 码点截断，避免把 Emoji 劈成孤立代理字符
-      const safeTitle = Array.from(cleanTitle).slice(0, 12).join('')
-      if (safeTitle) base = `${safeTitle}_${timeStem}`
+    function cancelScheduledCleanup() {
+      if (cleanupTimer) {
+        clearTimeout(cleanupTimer);
+        cleanupTimer = null;
+      }
     }
-
-    if (!base) base = `剪贴板文本_${stamp}${suffix}`
-
-    if (!hasRealExtension(base)) base += effectiveExt
-
-    return { fileName: base, timeStem }
+    function clearAllResiduals() {
+      cancelScheduledCleanup();
+      flushReleases();
+      clearTrackedDataTransfers();
+      if (touchedFileInputs.size > 0) {
+        for (const inp of Array.from(touchedFileInputs)) clearSingleFileInput(inp);
+        touchedFileInputs.clear();
+      }
+    }
+    function scheduleCleanup(delayMs = defaultCleanupDelayMs) {
+      cancelScheduledCleanup();
+      cleanupTimer = setTimeout(clearAllResiduals, delayMs);
+    }
+    function trackFileInput(inputEl) {
+      if (inputEl) touchedFileInputs.add(inputEl);
+    }
+    function untrackFileInput(inputEl) {
+      if (inputEl) touchedFileInputs.delete(inputEl);
+    }
+    function buildDataTransfer(win, fileForWin) {
+      const dt = trackDT(new win.DataTransfer());
+      dt.items.add(fileForWin);
+      return dt;
+    }
+    return {
+      trackDT,
+      releaseDT,
+      clearTrackedDataTransfers,
+      scheduleRelease,
+      flushReleases,
+      cancelScheduledCleanup,
+      clearAllResiduals,
+      scheduleCleanup,
+      trackFileInput,
+      untrackFileInput,
+      buildDataTransfer
+    };
   }
-
-  function getMimeType(fileName) {
-    const lower = fileName.toLowerCase()
-    if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown'
-    if (lower.endsWith('.json')) return 'application/json'
-    if (lower.endsWith('.csv')) return 'text/csv'
-    if (lower.endsWith('.py')) return 'text/x-python'
-    if (lower.endsWith('.html')) return 'text/html'
-    return 'text/plain'
-  }
-
-  function createTransferPayload(win, text, fileName) {
-    const parts = new win.Array()
-    parts.push(text)
-
-    const fileOpts = new win.Object()
-    fileOpts.type = getMimeType(fileName)
-
-    const file = new win.File(parts, fileName, fileOpts)
-    const dt = trackDT(new win.DataTransfer())
-    dt.items.add(file)
-    return { dt, file }
-  }
-
-  // ------------------------------------------------------------------
-  // 三种投递方式（[FIX-02][FIX-12] 统一返回 { ok, release }，异常收敛为 false）
-  // ------------------------------------------------------------------
-  function dispatchPasteEvent(target, text, fileName) {
-    if (!target) return { ok: false, release: noop }
-
-    let dispatched = false
-    let payload = null
-    // [FIX-40] 引擎自建的 clipboardData 也要纳入释放范围
-    let extraDT = null
-
-    const attempt = (win, el) => {
-      const { dt, file } = createTransferPayload(win, text, fileName)
-      payload = dt
-
-      const opts = new win.Object()
-      opts.bubbles = true
-      opts.cancelable = true
-      opts.composed = true
-      opts.clipboardData = dt
-
-      const evt = new win.ClipboardEvent('paste', opts)
+  function dispatchPasteEvent(target, createPayload, options = {}) {
+    if (!target) return { ok: false, release: noop };
+    const { preferPageSide = true, residuals = null, onBeforeDispatch = null, onAfterDispatch = null } = options;
+    let dispatched = false;
+    let payload = null;
+    let extraDT = null;
+    const attempt = (win, el, isPageWin) => {
+      const { dt, file } = createPayload(win, isPageWin);
+      payload = dt;
+      const opts = new win.Object();
+      opts.bubbles = true;
+      opts.cancelable = true;
+      opts.composed = true;
+      opts.clipboardData = dt;
+      const evt = new win.ClipboardEvent("paste", opts);
       if (!evt.clipboardData) {
         try {
-          win.Object.defineProperty(evt, 'clipboardData', { value: dt, configurable: true })
-        } catch {}
+          const desc = new win.Object();
+          desc.value = dt;
+          desc.configurable = true;
+          win.Object.defineProperty(evt, "clipboardData", desc);
+        } catch {
+        }
       } else if (evt.clipboardData.items && evt.clipboardData.files && evt.clipboardData.files.length === 0) {
-        // [FIX-23] 部分引擎构造 ClipboardEvent 时会忽略 opts.clipboardData 并自建空 DataTransfer，
-        // 这时必须把文件补进它自己的 clipboardData，否则 paste 通道静默失效
         try {
-          evt.clipboardData.items.add(file)
-          trackDT(evt.clipboardData)
-          extraDT = evt.clipboardData
-        } catch {}
+          evt.clipboardData.items.add(file);
+          residuals?.trackDT?.(evt.clipboardData);
+          extraDT = evt.clipboardData;
+        } catch {
+        }
       }
-
-      // [FIX-24] 恢复同步防重入锁：合成 paste 会再次经过 window 捕获监听
-      isDispatchingSynthetic = true
+      onBeforeDispatch?.();
       try {
-        el.dispatchEvent(evt)
+        el.dispatchEvent(evt);
       } finally {
-        isDispatchingSynthetic = false
+        onAfterDispatch?.();
       }
-      dispatched = true
-    }
-
+      dispatched = true;
+    };
+    const primaryWin = preferPageSide ? rawWin : window;
+    const primaryEl = preferPageSide ? unwrap(target) : target;
     try {
-      attempt(rawWin, unwrap(target))
+      attempt(primaryWin, primaryEl, preferPageSide);
     } catch {
-      if (!dispatched) {
-        // [FIX-25] 回退前先释放上一次已创建的 DataTransfer，避免引用丢失导致泄漏
-        if (payload) releaseDT(payload)
-        payload = null
-        if (extraDT) releaseDT(extraDT)
-        extraDT = null
+      if (!dispatched && preferPageSide) {
+        if (payload) residuals?.releaseDT?.(payload);
+        payload = null;
+        if (extraDT) residuals?.releaseDT?.(extraDT);
+        extraDT = null;
         try {
-          attempt(window, target)
-        } catch {}
+          attempt(window, target, false);
+        } catch {
+        }
       }
     }
-
-    // [FIX-40] 双回退都失败时调用方不会走 release()，必须在这里自己清干净
     if (!dispatched) {
-      if (payload) releaseDT(payload)
-      if (extraDT) releaseDT(extraDT)
-      return { ok: false, release: noop }
+      if (payload) residuals?.releaseDT?.(payload);
+      if (extraDT) residuals?.releaseDT?.(extraDT);
+      return { ok: false, release: noop };
     }
-
     return {
       ok: true,
       release: () => {
-        releaseDT(payload)
-        if (extraDT && extraDT !== payload) releaseDT(extraDT)
+        residuals?.releaseDT?.(payload);
+        if (extraDT) residuals?.releaseDT?.(extraDT);
       }
-    }
+    };
   }
-
-  function dispatchDropEvent(target, text, fileName) {
-    if (!target) return { ok: false, release: noop }
-
-    let dispatched = false
-    let payload = null
-
-    const attempt = (win, el) => {
-      const { dt } = createTransferPayload(win, text, fileName)
-      payload = dt
-
-      // 构造与派发分离：单个事件失败不影响已成功的投递，也不会重投一遍
+  function dispatchDropEvent(target, createPayload, options = {}) {
+    if (!target) return { ok: false, release: noop };
+    const { preferPageSide = true, residuals = null, emitDragLeaveOnEnd = false } = options;
+    let dispatched = false;
+    let payload = null;
+    const attempt = (win, el, isPageWin) => {
+      const { dt } = createPayload(win, isPageWin);
+      payload = dt;
       const fire = (type, dataTransfer) => {
-        const opts = new win.Object()
-        opts.bubbles = true
-        opts.cancelable = type !== 'dragleave' && type !== 'dragend'
-        opts.composed = true
-        opts.dataTransfer = dataTransfer
-        let evt
+        const opts = new win.Object();
+        opts.bubbles = true;
+        opts.cancelable = true;
+        opts.composed = true;
+        if (dataTransfer) opts.dataTransfer = dataTransfer;
+        let evt;
         try {
-          evt = new win.DragEvent(type, opts)
+          const DragCtor = typeof win.DragEvent === "function" ? win.DragEvent : win.Event;
+          evt = new DragCtor(type, opts);
         } catch {
-          return false
+          evt = new win.Event(type, opts);
         }
-        if (!evt.dataTransfer) {
+        if (dataTransfer && !evt.dataTransfer) {
           try {
-            win.Object.defineProperty(evt, 'dataTransfer', { value: dataTransfer, configurable: true })
-          } catch {}
-        }
-        try {
-          el.dispatchEvent(evt)
-          return true
-        } catch {
-          return false
-        }
-      }
-
-      fire('dragenter', dt)
-      fire('dragover', dt)
-      // [FIX-26] 只有 drop 真的派发成功才算投递成功
-      dispatched = fire('drop', dt)
-
-      // 收尾事件用空 DataTransfer，避免残留拖拽态
-      let emptyDT = null
-      try {
-        emptyDT = new win.DataTransfer()
-      } catch {}
-      fire('dragleave', emptyDT || dt)
-      fire('dragend', emptyDT || dt)
-    }
-
-    try {
-      attempt(rawWin, unwrap(target))
-    } catch {}
-
-    // [FIX-46] attempt 内部把 DragEvent 构造与派发异常都吃掉了，不会抛到这里，
-    // 所以回退必须放在 try/catch 外面，靠 dispatched 标志判断
-    if (!dispatched) {
-      if (payload) releaseDT(payload)
-      payload = null
-      try {
-        attempt(window, target)
-      } catch {}
-    }
-
-    // [FIX-40] 失败态调用方不释放，这里自己兜底
-    if (!dispatched) {
-      if (payload) releaseDT(payload)
-      return { ok: false, release: noop }
-    }
-
-    return {
-      ok: true,
-      release: () => releaseDT(payload)
-    }
-  }
-
-  // [FIX-03] 只接受文本的文件输入框筛选
-  function inputAcceptsText(input) {
-    const accept = (input.accept || '').toLowerCase().trim()
-    if (!accept) return true
-    const parts = accept
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-    if (parts.length === 0) return true
-
-    // 注意：image/* 里的 * 不算「通配所有类型」，只有 * 和 */* 才算
-    const isWildcardAll = (p) => p === '*' || p === '*/*'
-    const textish = parts.some(
-      (p) => isWildcardAll(p) || p.includes('text/') || /\.(txt|md|markdown|csv|json|log|py|html?)$/.test(p)
-    )
-    if (textish) return true
-
-    // 明确只收图片/音视频的输入框直接排除
-    const allMedia = parts.every(
-      (p) =>
-        /^(image|audio|video)\//.test(p) || /\.(png|jpe?g|gif|webp|avif|heic|bmp|mp4|mov|webm|mp3|wav|m4a|ogg)$/.test(p)
-    )
-    return !allMedia
-  }
-
-  // 在作用域内挑选最合适的文件输入框
-  function pickFileInput(scope) {
-    const roots = []
-    if (scope) roots.push(scope)
-    roots.push(document)
-
-    const candidates = []
-    for (const root of roots) {
-      for (const input of root.querySelectorAll('input[type="file"]')) {
-        if (!candidates.includes(input)) candidates.push(input)
-      }
-    }
-
-    const score = (input) => {
-      let s = 0
-      const accept = (input.accept || '').toLowerCase()
-      if (scope?.contains(input)) s += 6
-      if (input.multiple) s += 2
-      if (!accept) s += 2
-      if (accept.includes('text') || /\.(txt|md|markdown|csv|json|log|py)/.test(accept)) s += 3
-      if (accept === '*' || accept.includes('*/*')) s += 1
-      // 头像上传等一次性小输入框通常位于 dialog 内
-      if (input.closest('[role="dialog"]')) s -= 5
-      return s
-    }
-
-    let best = null
-    let bestScore = -Infinity
-    for (const input of candidates) {
-      // [FIX-03] 硬性过滤：禁用、明确只收媒体类型
-      if (input.disabled) continue
-      if (!inputAcceptsText(input)) continue
-      const sc = score(input)
-      if (sc > bestScore) {
-        best = input
-        bestScore = sc
-      }
-    }
-
-    // [FIX-03] 最低分门槛，避免选中页面角落里不相干的输入框
-    return bestScore >= 2 ? best : null
-  }
-
-  function dispatchNativeFileInput(text, fileName, scope) {
-    const targetInput = pickFileInput(scope)
-    if (!targetInput) return { ok: false, release: noop }
-
-    touchedFileInputs.add(targetInput)
-
-    let payload = null
-    let assigned = false
-    let dispatched = false
-
-    const attempt = (win, el) => {
-      const { dt } = createTransferPayload(win, text, fileName)
-      payload = dt
-
-      try {
-        el.files = dt.files
-        assigned = Boolean(el.files && el.files.length > 0)
-      } catch {}
-
-      if (!assigned) {
-        // React / 严格模式下的兜底：走原型上的原生 setter
-        const desc = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'files')
-        if (desc?.set) {
-          desc.set.call(el, dt.files)
-          assigned = Boolean(el.files && el.files.length > 0)
-        }
-      }
-      if (!assigned) throw new Error('FILE_ASSIGN_FAILED')
-
-      const opts = new win.Object()
-      opts.bubbles = true
-      opts.composed = true
-      // [FIX-27] 赋值成功不等于派发成功，两者分开判定
-      el.dispatchEvent(new win.Event('change', opts))
-      dispatched = true
-    }
-
-    try {
-      attempt(rawWin, unwrap(targetInput))
-    } catch {
-      if (!dispatched) {
-        if (payload) releaseDT(payload)
-        payload = null
-        assigned = false
-        try {
-          attempt(window, targetInput)
-        } catch {}
-      }
-    }
-
-    if (!dispatched) {
-      clearSingleFileInput(targetInput)
-      touchedFileInputs.delete(targetInput)
-      if (payload) releaseDT(payload)
-      return { ok: false, release: noop }
-    }
-
-    return {
-      ok: true,
-      release: () => {
-        clearSingleFileInput(targetInput)
-        touchedFileInputs.delete(targetInput)
-        releaseDT(payload)
-      }
-    }
-  }
-
-  // ------------------------------------------------------------------
-  // 附件挂载检测（[FIX-01][FIX-45][FIX-48] 数量快照 + 名字令牌 + 双脚本宿主隔离）
-  // ------------------------------------------------------------------
-  // 只保留指向「附件芯片」的结构特征，去掉过宽的 [data-testid^="file-"]
-  const PREVIEW_SEL = [
-    '[data-testid="composer-attachment"]',
-    '[data-testid*="attachment"]',
-    'div[class*="file-attachment"]',
-    'div[class*="attachment-item"]'
-  ].join(',')
-
-  const PROGRESS_SEL = [
-    '[role="progressbar"]',
-    '[data-testid*="progress"]',
-    '[data-testid*="uploading"]',
-    'svg.animate-spin'
-  ].join(',')
-
-  function escapeCssAttrValue(str) {
-    return String(str)
-      .replace(/\\/g, '\\\\')
-      .replace(/"/g, '\\"')
-      .replace(/[\r\n\f]/g, ' ')
-  }
-
-  // 名字令牌：去掉扩展名后的主体，太短（1~2 字符）就不参与文本匹配，避免 test / 1 误报
-  function buildNameToken(fileName) {
-    const token = String(fileName || '')
-      .replace(/\.[A-Za-z0-9]{1,8}$/, '')
-      .trim()
-    return token.length >= 3 ? token : ''
-  }
-
-  function buildFileAttrSelector(nameToken, timeStem) {
-    const parts = []
-    if (timeStem) {
-      const esc = escapeCssAttrValue(timeStem)
-      parts.push(`[title*="${esc}"]`, `[aria-label*="${esc}"]`)
-    }
-    if (nameToken) {
-      const esc = escapeCssAttrValue(nameToken)
-      parts.push(`[title*="${esc}"]`, `[aria-label*="${esc}"]`)
-    }
-    return parts.join(',')
-  }
-
-  function waitForAttachment(scope, fileName, timeStem, timeoutMs, editor = null) {
-    const root = scope || document.body
-    const nameToken = buildNameToken(fileName)
-    // [FIX-01] 只有文件名里真的含时分秒时才匹配 timeStem（自定义名通常不含）
-    const stemToken = fileName.includes(timeStem) ? timeStem : ''
-    const attrSel = buildFileAttrSelector(nameToken, stemToken)
-    const blockClipHost = document.getElementById(BLOCKCLIP_HOST_ID)
-
-    // [FIX-48] 严格排除自身宿主、BlockClip 宿主及双脚本内嵌按钮，防止 HUD/提示语引起假阳性
-    const isIgnoredNode = (node) => {
-      if (!isNode(node)) return false
-      const el = node.nodeType === 1 ? node : node.parentElement
-      if (!el) return false
-      if (host && (el === host || host.contains(el))) return true
-      if (blockClipHost && (el === blockClipHost || blockClipHost.contains(el))) return true
-      if (el.id === BUTTON_ID || el.id === BLOCKCLIP_BTN_ID) return true
-      if (el.closest && (el.closest(`#${BUTTON_ID}`) || el.closest(`#${BLOCKCLIP_BTN_ID}`))) return true
-      return false
-    }
-
-    const countAttachments = (targetRoot) => {
-      if (!targetRoot || !targetRoot.querySelectorAll) return 0
-      try {
-        let count = 0
-        for (const el of targetRoot.querySelectorAll(PREVIEW_SEL)) {
-          if (!isIgnoredNode(el)) count++
-        }
-        return count
-      } catch {
-        return 0
-      }
-    }
-
-    const countAttrMatches = () => {
-      if (!attrSel) return 0
-      try {
-        let count = 0
-        for (const el of document.querySelectorAll(attrSel)) {
-          if (!isIgnoredNode(el)) count++
-        }
-        return count
-      } catch {
-        return 0
-      }
-    }
-
-    const baseline = countAttachments(root)
-    // [FIX-29] 同名重传时页面上可能已有同名旧芯片，必须记录属性命中的基线数量
-    const baselineAttr = countAttrMatches()
-
-    // [FIX-41] 基线芯片快照：React 重渲染会把旧芯片重新挂进 DOM，
-    // 只判断「节点匹配选择器」会把旧芯片当成本次上传成功
-    const baselineChips = new WeakSet()
-    const snapshotChips = (sel) => {
-      if (!sel) return
-      try {
-        document.querySelectorAll(sel).forEach((el) => {
-          if (!isIgnoredNode(el)) baselineChips.add(el)
-        })
-      } catch {}
-    }
-    snapshotChips(PREVIEW_SEL)
-    snapshotChips(attrSel)
-
-    // el 内部是否存在「基线快照之外」的芯片
-    const hasNewChip = (el) => {
-      if (!isElement(el) || !el.querySelectorAll) return false
-      try {
-        for (const chip of el.querySelectorAll(PREVIEW_SEL)) {
-          if (!isIgnoredNode(chip) && !baselineChips.has(chip)) return true
-        }
-        if (attrSel) {
-          for (const chip of el.querySelectorAll(attrSel)) {
-            if (!isIgnoredNode(chip) && !baselineChips.has(chip)) return true
+            const desc = new win.Object();
+            desc.value = dataTransfer;
+            desc.configurable = true;
+            win.Object.defineProperty(evt, "dataTransfer", desc);
+          } catch {
           }
         }
-      } catch {}
-      return false
+        try {
+          el.dispatchEvent(evt);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      fire("dragenter", dt);
+      fire("dragover", dt);
+      dispatched = fire("drop", dt);
+      if (emitDragLeaveOnEnd) {
+        let emptyDT = null;
+        try {
+          emptyDT = new win.DataTransfer();
+        } catch {
+        }
+        fire("dragleave", emptyDT);
+        fire("dragend", emptyDT);
+      }
+    };
+    const primaryWin = preferPageSide ? rawWin : window;
+    const primaryEl = preferPageSide ? unwrap(target) : target;
+    try {
+      attempt(primaryWin, primaryEl, preferPageSide);
+    } catch {
     }
-
-    let settled = false
-    let resolveFn = null
-    let primaryObs = null
-    let globalObs = null
-    let timer = null
-
-    const cleanup = () => {
-      if (primaryObs) primaryObs.disconnect()
-      if (globalObs) globalObs.disconnect()
-      if (timer) clearTimeout(timer)
-      primaryObs = null
-      globalObs = null
-      timer = null
+    if (!dispatched && preferPageSide) {
+      if (payload) residuals?.releaseDT?.(payload);
+      payload = null;
+      try {
+        attempt(window, target, false);
+      } catch {
+      }
     }
-
-    const promise = new Promise((resolve) => {
-      resolveFn = resolve
-    })
-
-    // [FIX-30] cancel 也走 finish，避免 promise 永久 pending
-    const finish = (ok) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      if (resolveFn) resolveFn(ok)
+    if (!dispatched) {
+      if (payload) residuals?.releaseDT?.(payload);
+      return { ok: false, release: noop };
     }
+    return {
+      ok: true,
+      release: () => residuals?.releaseDT?.(payload)
+    };
+  }
+  function dispatchNativeFileInput(inputEl, createPayload, options = {}) {
+    if (!inputEl || !inputEl.isConnected) return { ok: false, release: noop };
+    const {
+      preferPageSide = true,
+      residuals = null,
+      resetValueFirst = false,
+      events = ["input", "change"],
+      clearOnRelease = false
+    } = options;
+    residuals?.trackFileInput?.(inputEl);
+    let payload = null;
+    let assigned = false;
+    let dispatched = false;
+    const attempt = (win, el, isPageWin) => {
+      const { dt } = createPayload(win, isPageWin);
+      payload = dt;
+      if (resetValueFirst) {
+        setNativeInputValue(win, el, "");
+      }
+      try {
+        el.files = dt.files;
+        assigned = Boolean(el.files && el.files.length > 0);
+      } catch {
+      }
+      if (!assigned) {
+        setNativeInputFiles(win, el, dt.files);
+        assigned = Boolean(el.files && el.files.length > 0);
+      }
+      if (!assigned) throw new Error("FILE_ASSIGN_FAILED");
+      for (const evType of events) {
+        const opts = new win.Object();
+        opts.bubbles = true;
+        opts.composed = true;
+        el.dispatchEvent(new win.Event(evType, opts));
+      }
+      dispatched = true;
+    };
+    const primaryWin = preferPageSide ? rawWin : window;
+    const primaryEl = preferPageSide ? unwrap(inputEl) : inputEl;
+    try {
+      attempt(primaryWin, primaryEl, preferPageSide);
+    } catch {
+      if (!dispatched && preferPageSide) {
+        if (payload) residuals?.releaseDT?.(payload);
+        payload = null;
+        assigned = false;
+        try {
+          attempt(window, inputEl, false);
+        } catch {
+        }
+      }
+    }
+    if (!dispatched) {
+      if (payload) residuals?.releaseDT?.(payload);
+      return { ok: false, release: noop };
+    }
+    return {
+      ok: true,
+      release: () => {
+        residuals?.releaseDT?.(payload);
+        if (clearOnRelease) {
+          clearSingleFileInput(inputEl);
+          residuals?.untrackFileInput?.(inputEl);
+        }
+      }
+    };
+  }
 
-    // 判据 A：附件芯片数量增加（同名重传也能命中）
-    const countIncreased = () => countAttachments(root) > baseline
+  // userscript/src/paste/config.js
+  var STRATEGIES = ["paste", "drop", "input"];
+  var EXTS = [".txt", ".md", ".json", ".csv", ".py", ".log"];
+  var VALID_EDGES = ["left", "right", "top", "bottom"];
+  var MIN_AUTO_THRESHOLD = 200;
+  var MAX_AUTO_THRESHOLD = 2e5;
+  function clampPct(v, fallback = 42) {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(96, Math.max(4, Math.round(n * 10) / 10)) : fallback;
+  }
+  function migrateLegacyBtnTop(rawTop, fallback = 42, viewportHeight = null) {
+    if (typeof rawTop !== "string") return fallback;
+    const trimmed = rawTop.trim();
+    if (trimmed.endsWith("%")) return clampPct(parseFloat(trimmed), fallback);
+    if (trimmed.endsWith("px")) {
+      const vh = viewportHeight || typeof window !== "undefined" && (window.innerHeight || document?.documentElement?.clientHeight) || 800;
+      return clampPct(parseFloat(trimmed) / vh * 100, fallback);
+    }
+    return fallback;
+  }
+  function normalizeConfig(raw, defaultConfig, validModes) {
+    const cfg = { ...defaultConfig };
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return cfg;
+    if (validModes.includes(raw.uploadMode)) cfg.uploadMode = raw.uploadMode;
+    if (STRATEGIES.includes(raw.lastStrategy)) cfg.lastStrategy = raw.lastStrategy;
+    if (typeof raw.autoIntercept === "boolean") cfg.autoIntercept = raw.autoIntercept;
+    if (typeof raw.smartName === "boolean") cfg.smartName = raw.smartName;
+    if (EXTS.includes(raw.ext)) cfg.ext = raw.ext;
+    const th = Number(raw.threshold);
+    if (Number.isFinite(th)) {
+      cfg.threshold = Math.min(MAX_AUTO_THRESHOLD, Math.max(MIN_AUTO_THRESHOLD, Math.round(th)));
+    }
+    if (VALID_EDGES.includes(raw.btnEdge)) cfg.btnEdge = raw.btnEdge;
+    if (raw.btnPosPct !== void 0) {
+      cfg.btnPosPct = clampPct(raw.btnPosPct, defaultConfig.btnPosPct);
+    } else if (typeof raw.btnTop === "string") {
+      cfg.btnPosPct = migrateLegacyBtnTop(raw.btnTop, defaultConfig.btnPosPct);
+    }
+    return cfg;
+  }
+  function createPasteConfigStore({ storageKey, defaultConfig, validModes }) {
+    function loadConfig() {
+      try {
+        const saved = localStorage.getItem(storageKey);
+        return saved ? normalizeConfig(JSON.parse(saved), defaultConfig, validModes) : { ...defaultConfig };
+      } catch {
+        return { ...defaultConfig };
+      }
+    }
+    function saveConfig(config) {
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(config));
+      } catch {
+      }
+    }
+    return { loadConfig, saveConfig };
+  }
 
-    // 判据 A2：属性命中数量超过基线，同名旧芯片不会让兜底误判成功
-    const attrIncreased = () => Boolean(attrSel) && countAttrMatches() > baselineAttr
+  // userscript/src/paste/filename.js
+  var ILLEGAL_NAME_CHARS = /[\\/:*?"<>|\p{Cc}]/gu;
+  var PURE_EXT_RE = /^\s*\.([A-Za-z][A-Za-z0-9]{0,7})\s*$/;
+  function sanitizeBaseName(raw) {
+    const cleaned = String(raw || "").replace(ILLEGAL_NAME_CHARS, "_").replace(/\s+/g, " ").replace(/^[.\s_]+|[.\s_]+$/g, "");
+    return Array.from(cleaned).slice(0, 80).join("");
+  }
+  function hasRealExtension(name) {
+    return /\.[A-Za-z][A-Za-z0-9]{0,7}$/.test(name);
+  }
+  function countLinesFast(str) {
+    if (!str) return 0;
+    let count = 1;
+    for (let i = 0; i < str.length; i++) {
+      if (str.charCodeAt(i) === 10) count++;
+    }
+    return count;
+  }
+  function getMimeType(fileName) {
+    const lower = String(fileName || "").toLowerCase();
+    if (lower.endsWith(".md")) return "text/markdown";
+    if (lower.endsWith(".json")) return "application/json";
+    if (lower.endsWith(".csv")) return "text/csv";
+    if (lower.endsWith(".py")) return "text/x-python";
+    if (lower.endsWith(".html")) return "text/html";
+    return "text/plain";
+  }
+  function createFileNameGenerator({ stripHashInTitle = false } = {}) {
+    let lastStamp = "";
+    let sameSecondSeq = 0;
+    return function makeFileName(text = "", customName = "", ext = ".txt", options = {}) {
+      const { smartName = true, now = /* @__PURE__ */ new Date() } = options;
+      const d = now instanceof Date ? now : new Date(now);
+      const p = (n) => String(n).padStart(2, "0");
+      const shortStamp = `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+      const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${shortStamp}`;
+      if (stamp === lastStamp) {
+        sameSecondSeq++;
+      } else {
+        lastStamp = stamp;
+        sameSecondSeq = 1;
+      }
+      const suffix = sameSecondSeq > 1 ? `_${sameSecondSeq}` : "";
+      const timeStem = `${shortStamp}${suffix}`;
+      const rawName = String(customName || "");
+      const pureExtMatch = rawName.match(PURE_EXT_RE);
+      let effectiveExt = ext;
+      if (pureExtMatch) effectiveExt = `.${pureExtMatch[1].toLowerCase()}`;
+      let base = pureExtMatch ? "" : sanitizeBaseName(rawName);
+      if (!base && smartName && text) {
+        const headChunk = text.slice(0, 1024);
+        const firstLineMatch = headChunk.match(/[^\r\n\s][^\r\n]*/);
+        const firstLine = firstLineMatch ? firstLineMatch[0].trim() : "";
+        const normalizedLine = stripHashInTitle ? firstLine.replace(/[#\s]+/g, "_") : firstLine.replace(/\s+/g, "_");
+        const cleanTitle = sanitizeBaseName(normalizedLine);
+        const safeTitle = Array.from(cleanTitle).slice(0, 12).join("");
+        if (safeTitle) base = `${safeTitle}_${timeStem}`;
+      }
+      if (!base) base = `剪贴板文本_${stamp}${suffix}`;
+      if (!hasRealExtension(base)) base += effectiveExt;
+      return { fileName: base, timeStem };
+    };
+  }
 
-    // 判据 B：文本 / 属性里出现本次文件名令牌
+  // userscript/src/paste/uploader.js
+  function createTransferPayload(win, text, fileName, residuals) {
+    const parts = new win.Array();
+    parts.push(text);
+    const opts = new win.Object();
+    opts.type = getMimeType(fileName);
+    opts.lastModified = Date.now();
+    const file = new win.File(parts, fileName, opts);
+    const dt = residuals.trackDT(new win.DataTransfer());
+    dt.items.add(file);
+    return { dt, file };
+  }
+  function inputAcceptsText(input) {
+    if (!input || input.disabled || input.webkitdirectory || input.hasAttribute?.("webkitdirectory")) return false;
+    const accept = (input.accept || "").toLowerCase().trim();
+    if (!accept) return true;
+    const parts = accept.split(",").map((s) => s.trim()).filter(Boolean);
+    if (parts.length === 0) return true;
+    const isWildcardAll = (p) => p === "*" || p === "*/*";
+    const textish = parts.some(
+      (p) => isWildcardAll(p) || p.includes("text/") || /\.(txt|md|markdown|csv|json|log|py|html?)$/.test(p)
+    );
+    if (textish) return true;
+    const allMedia = parts.every(
+      (p) => /^(image|audio|video)\//.test(p) || /\.(png|jpe?g|gif|webp|avif|heic|bmp|mp4|mov|webm|mp3|wav|m4a|ogg)$/.test(p)
+    );
+    return !allMedia;
+  }
+  function pickFileInput(scope, { useScoring = false } = {}) {
+    const roots = scope && scope !== document.body ? [scope, document] : [document];
+    if (!useScoring) {
+      for (const root of roots) {
+        for (const inp of root.querySelectorAll('input[type="file"]')) {
+          if (inputAcceptsText(inp)) return inp;
+        }
+      }
+      return null;
+    }
+    const candidates = [];
+    for (const root of roots) {
+      for (const input of root.querySelectorAll('input[type="file"]')) {
+        if (!candidates.includes(input)) candidates.push(input);
+      }
+    }
+    const score = (input) => {
+      let s = 0;
+      const accept = (input.accept || "").toLowerCase();
+      if (scope?.contains(input)) s += 6;
+      if (input.multiple) s += 2;
+      if (!accept) s += 2;
+      if (accept.includes("text") || /\.(txt|md|markdown|csv|json|log|py)/.test(accept)) s += 3;
+      if (accept === "*" || accept.includes("*/*")) s += 1;
+      if (input.closest('[role="dialog"]')) s -= 5;
+      return s;
+    };
+    let best = null;
+    let bestScore = -Infinity;
+    for (const input of candidates) {
+      if (!inputAcceptsText(input)) continue;
+      const sc = score(input);
+      if (sc > bestScore) {
+        best = input;
+        bestScore = sc;
+      }
+    }
+    return bestScore >= 2 ? best : null;
+  }
+  function dispatchPasteText(target, text, fileName, { residuals, onBeforeDispatch, onAfterDispatch }) {
+    return dispatchPasteEvent(target, (win) => createTransferPayload(win, text, fileName, residuals), {
+      preferPageSide: true,
+      residuals,
+      onBeforeDispatch,
+      onAfterDispatch
+    });
+  }
+  function dispatchDropText(target, text, fileName, { residuals }) {
+    return dispatchDropEvent(target, (win) => createTransferPayload(win, text, fileName, residuals), {
+      preferPageSide: true,
+      residuals,
+      emitDragLeaveOnEnd: true
+    });
+  }
+  function dispatchFileInputText(text, fileName, scope, { residuals, useScoring = false, events = ["input", "change"] }) {
+    const targetInput = pickFileInput(scope, { useScoring });
+    if (!targetInput) return { ok: false, release: noop };
+    return dispatchNativeFileInput(targetInput, (win) => createTransferPayload(win, text, fileName, residuals), {
+      preferPageSide: true,
+      residuals,
+      events,
+      clearOnRelease: true
+    });
+  }
+  function buildNameToken(fileName) {
+    const token = String(fileName || "").replace(/\.[A-Za-z0-9]{1,8}$/, "").trim();
+    return token.length >= 3 ? token : "";
+  }
+  function waitForAttachment({
+    scope,
+    fileName,
+    timeStem,
+    timeoutMs,
+    editor = null,
+    host = null,
+    dockBtn = null,
+    buttonId,
+    blockClipHostId,
+    blockClipBtnId,
+    previewSelector,
+    progressSelector,
+    useGlobalObserver = false,
+    useNameToken = false
+  }) {
+    const root = scope?.isConnected ? scope : document.body;
+    const nameToken = useNameToken ? buildNameToken(fileName) : fileName;
+    const stemToken = timeStem && fileName && fileName.includes(timeStem) ? timeStem : "";
+    const attrSel = buildFileAttrSelector(nameToken, stemToken);
+    const selfBtn = dockBtn?.isConnected ? dockBtn : document.getElementById(buttonId);
+    const blockClipHost = document.getElementById(blockClipHostId);
+    const blockClipBtn = document.getElementById(blockClipBtnId);
+    const isIgnoredNode = (node) => {
+      if (!isNode(node)) return false;
+      const el = node.nodeType === 1 ? node : node.parentElement;
+      if (!el) return false;
+      if (host && (el === host || host.contains(el))) return true;
+      if (selfBtn && (el === selfBtn || selfBtn.contains(el))) return true;
+      if (blockClipHost && (el === blockClipHost || blockClipHost.contains(el))) return true;
+      if (blockClipBtn && (el === blockClipBtn || blockClipBtn.contains(el))) return true;
+      if (el.id === buttonId || el.id === blockClipBtnId) return true;
+      if (el.closest && (el.closest(`#${buttonId}`) || el.closest(`#${blockClipBtnId}`))) return true;
+      return false;
+    };
+    const inEditor = (node) => Boolean(editor) && isNode(node) && (node === editor || editor.contains(node));
     const textHit = (value) => {
-      if (!value || typeof value !== 'string') return false
-      if (nameToken && value.includes(nameToken)) return true
-      if (stemToken && value.includes(stemToken)) return true
-      return false
-    }
-
-    // [FIX-28] 输入框自身的文本变化必须排除：智能命名取的是正文首行，
-    // 一旦文本被误粘进输入框，editor 内的 characterData 会 100% 命中 nameToken
-    const inEditor = (node) => Boolean(editor) && isNode(node) && (node === editor || editor.contains(node))
-
-    // [FIX-45] 纯文本附件芯片兜底：ChatGPT 改版后附件卡片可能只是一组 Tailwind div，
-    // 既没有 data-testid 也没有 title/aria-label，只有文件名文本。
-    // 用 TreeWalker 数「命中本次文件名的文本节点」，只认相对基线的增量：
-    // 旧卡片被 React 重新挂载时文本节点身份不变，数量也不会变，因此不会误判。
-    const nameHitCount = () => {
-      let n = 0
+      if (!value || typeof value !== "string") return false;
+      if (nameToken && value.includes(nameToken)) return true;
+      if (stemToken && value.includes(stemToken)) return true;
+      return false;
+    };
+    const countSelectorNodes = (targetRoot, selector) => {
+      if (!targetRoot?.querySelectorAll || !selector) return 0;
+      let count = 0;
+      try {
+        for (const el of targetRoot.querySelectorAll(selector)) {
+          if (!isIgnoredNode(el) && !inEditor(el)) count++;
+        }
+      } catch {
+        return 0;
+      }
+      return count;
+    };
+    const countNameHits = () => {
+      let n = 0;
       try {
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
           acceptNode(node) {
-            if (isIgnoredNode(node) || inEditor(node)) return NodeFilter.FILTER_REJECT
-            const v = node.nodeValue
-            if (!v || v.length > 200) return NodeFilter.FILTER_SKIP
-            return textHit(v) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP
+            if (isIgnoredNode(node) || inEditor(node)) return NodeFilter.FILTER_REJECT;
+            const v = node.nodeValue;
+            if (!v || v.length > 200) return NodeFilter.FILTER_SKIP;
+            return textHit(v) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
           }
-        })
-        while (walker.nextNode()) n++
-      } catch {}
-      return n
-    }
-
-    const nameBaseline = nameHitCount()
-    // 派发前页面上是否已出现这个名字（同名重传场景）
-    const nameExistedBefore = nameBaseline > 0
-    let lastNameCheckAt = 0
-    const nameIncreased = (force) => {
-      const now = performance.now()
-      if (!force && now - lastNameCheckAt < 120) return false
-      lastNameCheckAt = now
-      return nameHitCount() > nameBaseline
-    }
-
-    // 单个芯片节点是否带着本次文件名（用于全局观察者，避免整页误判）
+        });
+        while (walker.nextNode()) n++;
+      } catch {
+      }
+      return n;
+    };
+    const attrCountRoot = useGlobalObserver ? document : root;
+    const baselinePreview = countSelectorNodes(root, previewSelector);
+    const baselineAttr = countSelectorNodes(attrCountRoot, attrSel);
+    const nameBaseline = countNameHits();
+    const nameExistedBefore = nameBaseline > 0;
+    const baselineChips = /* @__PURE__ */ new WeakSet();
+    const snapshotRoot = useGlobalObserver ? document : root;
+    const snapshotChips = (sel) => {
+      if (!sel || !snapshotRoot?.querySelectorAll) return;
+      try {
+        for (const el of snapshotRoot.querySelectorAll(sel)) {
+          if (!isIgnoredNode(el)) baselineChips.add(el);
+        }
+      } catch {
+      }
+    };
+    snapshotChips(previewSelector);
+    snapshotChips(attrSel);
+    if (!useGlobalObserver && progressSelector) snapshotChips(progressSelector);
+    const hasNewChip = (el) => {
+      if (!isElement(el) || !el.querySelectorAll) return false;
+      try {
+        if (el.matches(previewSelector) && !baselineChips.has(el)) return true;
+        for (const chip of el.querySelectorAll(previewSelector)) {
+          if (!isIgnoredNode(chip) && !baselineChips.has(chip)) return true;
+        }
+      } catch {
+      }
+      return false;
+    };
+    const countIncreased = () => countSelectorNodes(root, previewSelector) > baselinePreview;
+    const attrIncreased = () => Boolean(attrSel) && countSelectorNodes(attrCountRoot, attrSel) > baselineAttr;
+    let lastNameCheckAt = 0;
+    const nameIncreased = (force = false) => {
+      const now = performance.now();
+      if (!force && now - lastNameCheckAt < 120) return false;
+      lastNameCheckAt = now;
+      return countNameHits() > nameBaseline;
+    };
+    let settled = false;
+    let resolveFn = null;
+    let primaryObs = null;
+    let globalObs = null;
+    let timer = null;
+    const cleanup = () => {
+      if (primaryObs) primaryObs.disconnect();
+      if (globalObs) globalObs.disconnect();
+      if (timer) clearTimeout(timer);
+      primaryObs = null;
+      globalObs = null;
+      timer = null;
+    };
+    const promise = new Promise((resolve) => {
+      resolveFn = resolve;
+    });
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (resolveFn) resolveFn(ok);
+    };
     const chipCarriesName = (chip) => {
-      if (!isElement(chip) || isIgnoredNode(chip) || inEditor(chip) || baselineChips.has(chip)) return false
-      const title = chip.getAttribute('title') || ''
-      const label = chip.getAttribute('aria-label') || ''
-      if (textHit(title) || textHit(label)) return true
-      const txt = chip.textContent || ''
-      return txt.length <= 200 && textHit(txt)
-    }
-
+      if (!isElement(chip) || isIgnoredNode(chip) || inEditor(chip) || baselineChips.has(chip)) return false;
+      const title = chip.getAttribute("title") || "";
+      const label = chip.getAttribute("aria-label") || "";
+      if (textHit(title) || textHit(label)) return true;
+      const txt = chip.textContent || "";
+      return txt.length <= 200 && textHit(txt);
+    };
     const elementHit = (el, allowText) => {
-      if (!isElement(el)) return false
-      if (isIgnoredNode(el) || inEditor(el)) return false
-      // [FIX-41] 旧芯片被重新挂载时不能算命中
-      if (baselineChips.has(el)) return false
-      const title = el.getAttribute('title') || ''
-      const label = el.getAttribute('aria-label') || ''
-      if (textHit(title) || textHit(label)) return true
+      if (!isElement(el)) return false;
+      if (isIgnoredNode(el) || inEditor(el)) return false;
+      if (baselineChips.has(el)) return false;
+      const title = el.getAttribute("title") || "";
+      const label = el.getAttribute("aria-label") || "";
+      if (textHit(title) || textHit(label)) {
+        if (useGlobalObserver || !nameExistedBefore || attrIncreased()) return true;
+      }
       if (attrSel) {
         try {
-          if (el.matches(attrSel)) return true
-        } catch {}
+          if (el.matches(attrSel) && (useGlobalObserver || !nameExistedBefore || attrIncreased())) return true;
+        } catch {
+        }
       }
       if (allowText) {
-        const text = el.textContent || ''
-        // [FIX-45] 派发前整个 composer 里根本没出现过这个名字（绝大多数场景）：
-        // 只要新节点里渲染出文件名就算成功，不要求 testid / title
-        if (!nameExistedBefore && text.length <= 4000 && textHit(text)) return true
-        // 同名重传：必须看到基线之外的新芯片或数量增长，防止旧芯片重挂载误判
-        if (hasNewChip(el) || countIncreased() || attrIncreased()) {
-          if (text.length <= 4000 && textHit(text)) return true
-          if (attrSel) {
-            try {
-              if (el.querySelector(attrSel)) return true
-            } catch {}
-          }
+        if (!useGlobalObserver && progressSelector) {
           try {
-            if (el.querySelector(PREVIEW_SEL) && countIncreased()) return true
-          } catch {}
+            if (el.matches(previewSelector) && countIncreased()) return true;
+            if (hasNewChip(el) && (countIncreased() || attrIncreased())) return true;
+            if (el.matches(progressSelector)) return true;
+            for (const prog of el.querySelectorAll(progressSelector)) {
+              if (!isIgnoredNode(prog) && !baselineChips.has(prog)) return true;
+            }
+          } catch {
+          }
+          if (!nameExistedBefore && el !== document.body && el.tagName !== "MAIN") {
+            const txt = el.textContent || "";
+            if (txt.length <= 4e3 && textHit(txt)) return true;
+          }
+        } else {
+          const text = el.textContent || "";
+          if (!nameExistedBefore && text.length <= 4e3 && textHit(text)) return true;
+          if (hasNewChip(el) || countIncreased() || attrIncreased()) {
+            if (text.length <= 4e3 && textHit(text)) return true;
+            if (attrSel) {
+              try {
+                if (el.querySelector(attrSel)) return true;
+              } catch {
+              }
+            }
+            try {
+              if (el.querySelector(previewSelector) && countIncreased()) return true;
+            } catch {
+            }
+          }
         }
       }
-      return false
-    }
-
+      return false;
+    };
     primaryObs = new MutationObserver((mutations) => {
       for (const m of mutations) {
-        if (isIgnoredNode(m.target) || inEditor(m.target)) continue
-
-        if (m.type === 'characterData') {
-          // [FIX-45] 同名重传时纯文本命中不可信（可能是旧芯片重绘），交给批量末尾的数量判据
-          if (!nameExistedBefore && textHit(m.target.nodeValue)) return finish(true)
-          continue
+        if (isIgnoredNode(m.target) || inEditor(m.target)) continue;
+        if (m.type === "characterData") {
+          if (!nameExistedBefore && textHit(m.target.nodeValue)) return finish(true);
+          continue;
         }
-        // [FIX-28] 补上属性变更分支，否则 attributeFilter 形同虚设
-        if (m.type === 'attributes') {
-          if (elementHit(m.target, false)) return finish(true)
-          continue
+        if (m.type === "attributes") {
+          if (elementHit(m.target, false)) return finish(true);
+          continue;
         }
         for (const node of m.addedNodes) {
-          if (isIgnoredNode(node) || inEditor(node)) continue
+          if (isIgnoredNode(node) || inEditor(node)) continue;
           if (isNode(node) && node.nodeType === 3) {
-            if (!nameExistedBefore && textHit(node.nodeValue)) return finish(true)
+            if (!nameExistedBefore && textHit(node.nodeValue)) return finish(true);
           } else if (elementHit(node, true)) {
-            return finish(true)
+            return finish(true);
           }
         }
       }
-      if (countIncreased() || attrIncreased() || nameIncreased()) finish(true)
-    })
-
-    // 全局轻量观察者：只认「带着本次文件名」的结构特征，防止附件渲染到 composer 之外时漏检
-    globalObs = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        if (isIgnoredNode(m.target)) continue
-        for (const node of m.addedNodes) {
-          if (!isElement(node) || isIgnoredNode(node) || inEditor(node)) continue
-          // [FIX-41] 重新挂载的旧芯片不算新附件
-          if (baselineChips.has(node)) continue
-          try {
-            if (attrSel && node.matches(attrSel)) return finish(true)
-          } catch {}
-          // [FIX-45] 全页面范围不认「无名字的附件样式节点」，只认名字对得上的芯片本身
-          try {
-            const sel = attrSel ? `${PREVIEW_SEL},${attrSel}` : PREVIEW_SEL
-            if (node.matches(sel) && chipCarriesName(node)) return finish(true)
-            for (const chip of node.querySelectorAll(sel)) {
-              if (chipCarriesName(chip)) return finish(true)
+      if (countIncreased() || attrIncreased() || nameIncreased(false)) finish(true);
+    });
+    if (useGlobalObserver) {
+      globalObs = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          if (isIgnoredNode(m.target)) continue;
+          for (const node of m.addedNodes) {
+            if (!isElement(node) || isIgnoredNode(node) || inEditor(node)) continue;
+            if (baselineChips.has(node)) continue;
+            try {
+              if (attrSel && node.matches(attrSel)) return finish(true);
+            } catch {
             }
-          } catch {}
+            try {
+              const sel = attrSel ? `${previewSelector},${attrSel}` : previewSelector;
+              if (node.matches(sel) && chipCarriesName(node)) return finish(true);
+              for (const chip of node.querySelectorAll(sel)) {
+                if (chipCarriesName(chip)) return finish(true);
+              }
+            } catch {
+            }
+          }
         }
-      }
-      if (countIncreased() || attrIncreased() || nameIncreased()) finish(true)
-    })
-
+        if (countIncreased() || attrIncreased() || nameIncreased(false)) finish(true);
+      });
+    }
     try {
       primaryObs.observe(root, {
         childList: true,
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ['title', 'aria-label']
-      })
-      if (root !== document.body) {
-        globalObs.observe(document.body, { childList: true, subtree: true })
+        attributeFilter: ["title", "aria-label"]
+      });
+      if (useGlobalObserver && root !== document.body) {
+        globalObs.observe(document.body, { childList: true, subtree: true });
       }
     } catch {
-      finish(false)
-      return { promise, cancel: () => finish(false) }
+      finish(false);
+      return { promise, cancel: () => finish(false) };
     }
-
     timer = setTimeout(() => {
-      // 兜底只认「相对基线有增量」，同名旧芯片不算数
-      // [FIX-45] 补 nameIncreased(true)：即使附件卡片彻底没有 testid / title，也能靠文件名文本命中
-      if (countIncreased() || attrIncreased() || nameIncreased(true)) return finish(true)
-      finish(false)
-    }, timeoutMs)
-
+      finish(countIncreased() || attrIncreased() || nameIncreased(true));
+    }, timeoutMs);
     return {
       promise,
       cancel: () => finish(false)
-    }
+    };
   }
 
-  // 上传进度跟踪（可取消，避免切页/卸载/连续上传后定时器残留）
-  let uploadIdleTimer = null
-  function cancelUploadIdle() {
-    if (uploadIdleTimer) {
-      clearTimeout(uploadIdleTimer)
-      uploadIdleTimer = null
-    }
-  }
-
-  function watchUploadIdle(scope, fileName) {
-    cancelUploadIdle()
-    if (!scope || !scope.isConnected) return
-    const started = performance.now()
-    const hasProgress = () => {
-      if (!scope.isConnected) return false
-      try {
-        return Boolean(scope.querySelector(PROGRESS_SEL))
-      } catch {
-        return false
-      }
-    }
-
-    let seenProgress = false
-    const tick = () => {
-      uploadIdleTimer = null
-      if (!scope.isConnected) return
-      const elapsed = performance.now() - started
-      if (hasProgress()) {
-        seenProgress = true
-      } else if (seenProgress) {
-        notify(`✅ 上传完成：${fileName}`, 'info', 1500)
-        return
-      }
-      if (!seenProgress && elapsed > 1500) return
-      if (elapsed > 30000) return
-      uploadIdleTimer = setTimeout(tick, 350)
-    }
-    uploadIdleTimer = setTimeout(tick, 300)
-  }
-
-  // ------------------------------------------------------------------
-  // Toast 提示
-  // ------------------------------------------------------------------
-  let host = null
-  let hostShadow = null
-  let activeToast = null
-  let toastFadeTimer = null
-  let toastRemoveTimer = null
-
-  function notify(message, type = 'info', durationMs = 1800) {
-    const mountRoot = hostShadow || document.body || document.documentElement
-    if (!mountRoot) return
-
-    if (toastFadeTimer) clearTimeout(toastFadeTimer)
-    if (toastRemoveTimer) clearTimeout(toastRemoveTimer)
-    if (activeToast) {
-      activeToast.remove()
-      activeToast = null
-    }
-
-    const el = h('div', {
-      text: message,
-      style: {
-        position: 'fixed',
-        top: '24px',
-        left: '50%',
-        transform: 'translateX(-50%)',
-        maxWidth: '86vw',
-        backgroundColor: type === 'error' ? '#c5221f' : ACCENT,
-        color: '#ffffff',
-        padding: '8px 16px',
-        borderRadius: '8px',
-        zIndex: '2147483647',
-        boxShadow: '0 4px 14px rgba(0, 0, 0, 0.28)',
-        fontSize: '13px',
-        fontWeight: '500',
-        fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-        pointerEvents: 'none',
-        transition: 'opacity 0.18s ease, transform 0.18s ease',
-        opacity: '1'
-      }
-    })
-
-    activeToast = el
-    mountRoot.appendChild(el)
-
-    toastFadeTimer = setTimeout(() => {
-      el.style.opacity = '0'
-      el.style.transform = 'translateX(-50%) translateY(-6px)'
-    }, durationMs)
-
-    toastRemoveTimer = setTimeout(() => {
-      el.remove()
-      if (activeToast === el) activeToast = null
-    }, durationMs + 250)
-  }
-
-  // ------------------------------------------------------------------
-  // 并发锁（[FIX-04] 前移到读剪贴板之前，堵住授权弹窗期间的空窗）
-  // ------------------------------------------------------------------
-  function acquireLock() {
-    if (busy) {
-      notify(T.busy, 'error')
-      return false
-    }
-    busy = true
-    return true
-  }
-
-  // ------------------------------------------------------------------
-  // 核心文件附加执行器
-  // ------------------------------------------------------------------
-  function releaseDelayFor(mode) {
-    // 文件框模式要给 React onChange 留出同步读取 files 的时间
-    return mode === 'input' ? 1500 : 350
-  }
-
-  // [FIX-39] 按钮忙碌态统一入口：任何路径都必须成对调用，避免停在半透明
-  function setBtnBusy(flag) {
-    if (!dockBtn) return
-    dockBtn.classList.toggle('busy', Boolean(flag))
-  }
-
-  async function attachTextAsFile(text, options = {}) {
+  // userscript/src/paste/app.js
+  function runPasteAsFileApp(options) {
     const {
-      editorOverride = null,
-      customName = '',
-      onSuccess = null,
-      onFail = null,
-      silent = false,
-      lockHeld = false
-    } = options
-
-    if (!lockHeld && !acquireLock()) return false
-    busy = true
-    setBtnBusy(true)
-
-    const failure = () => {
-      notify(T.failed, 'error', 2800)
-      if (typeof onFail === 'function') onFail()
-      return false
+      hostId,
+      buttonId,
+      blockClipHostId,
+      blockClipBtnId,
+      dockSyncEvent,
+      storageKey,
+      accent,
+      dockZIndex = 2147483643,
+      panelTitle,
+      panelVersion,
+      defaultConfig,
+      validModes,
+      modeMeta,
+      strategyOrder = STRATEGIES,
+      primaryTimeoutMs = 1300,
+      fallbackTimeoutMs = 650,
+      singleModeVerifyMs = 1200,
+      inputReleaseDelayMs = 800,
+      otherReleaseDelayMs = 250,
+      sweepMs = 800,
+      missingEditorGraceMs = 350,
+      observerThrottleMs = 180,
+      observerWindowMs = 4e3,
+      site,
+      previewSelector,
+      progressSelector,
+      useGlobalObserver = false,
+      useNameToken = false,
+      useFileInputScoring = false,
+      fileInputEvents = ["input", "change"],
+      enableUploadIdleWatch = false,
+      stripHashInTitle = false,
+      autoRowTooltip,
+      darkPalette = { panel: "#1e1f22", subtle: "#2b2d31", input: "#2b2d31", segBg: "#141517" },
+      themeOptions = {},
+      themeAttributeFilter = ["class", "data-theme", "data-color-scheme"],
+      shellSelectors = 'main, chat-app, ms-app, [data-testid="vega-shell"], .chunk-editor-main',
+      parentDepth = 4,
+      computeDockPosition,
+      texts
+    } = options;
+    if (window.top !== window.self) return;
+    if (document.getElementById(hostId)) return;
+    const configStore = createPasteConfigStore({ storageKey, defaultConfig, validModes });
+    const config = configStore.loadConfig();
+    const saveConfig = () => configStore.saveConfig(config);
+    const makeFileName = createFileNameGenerator({ stripHashInTitle });
+    let preferredStrategy = config.uploadMode === "auto" ? config.lastStrategy : config.uploadMode;
+    let ffTipShown = false;
+    let busy = false;
+    let isDispatchingSynthetic = false;
+    const residuals = createResidualManager();
+    let uploadIdleTimer = null;
+    function cancelUploadIdle() {
+      if (uploadIdleTimer) {
+        clearTimeout(uploadIdleTimer);
+        uploadIdleTimer = null;
+      }
     }
-
-    try {
-      // [FIX-39] 前置校验全部移进 try：任何提前 return 都必须走 finally 恢复按钮，
-      // 否则读剪贴板拿到的空串会让按钮永久停在 opacity 0.5
-      const editor = editorOverride || SITE.findEditor()
-      if (!editor) {
-        notify(T.noEditor, 'error')
-        return false
-      }
-
-      if (!text || !text.trim()) {
-        notify(T.empty, 'error')
-        return false
-      }
-
-      const { fileName, timeStem } = makeFileName(text, customName, config.ext)
-
-      if (document.activeElement !== editor) {
+    function watchUploadIdle(scope, fileName) {
+      if (!enableUploadIdleWatch) return;
+      cancelUploadIdle();
+      if (!scope || !scope.isConnected) return;
+      const started = performance.now();
+      const hasProgress = () => {
+        if (!scope.isConnected) return false;
         try {
-          editor.focus({ preventScroll: true })
-        } catch {}
-        await nextFrame()
-      }
-
-      const scope = SITE.findUploadScope(editor)
-
-      const success = (prefix) => {
-        if (!silent) notify(`${prefix} ${T.attached}：${fileName}`)
-        if (typeof onSuccess === 'function') onSuccess(fileName)
-        if (!silent) watchUploadIdle(scope, fileName)
-        return true
-      }
-
-      // 统一执行一次投递：派发 → 失败立刻 cancel 观察者 → 成功等挂载
-      const runStrategy = async (name, timeout) => {
-        const waiter = waitForAttachment(scope, fileName, timeStem, timeout, editor)
-        let result = { ok: false, release: noop }
-
-        if (name === 'input') {
-          result = dispatchNativeFileInput(text, fileName, scope)
-        } else if (name === 'paste') {
-          result = dispatchPasteEvent(editor, text, fileName)
-        } else {
-          result = dispatchDropEvent(SITE.findDropTarget(editor), text, fileName)
+          return Boolean(scope.querySelector(progressSelector));
+        } catch {
+          return false;
         }
-
-        if (!result.ok) {
-          // [FIX-02] 派发都没成功，不必干等，立即取消观察者
-          waiter.cancel()
-          return false
+      };
+      let seenProgress = false;
+      const tick = () => {
+        uploadIdleTimer = null;
+        if (!scope.isConnected) return;
+        const elapsed = performance.now() - started;
+        if (hasProgress()) {
+          seenProgress = true;
+        } else if (seenProgress) {
+          notify(`✅ 上传完成：${fileName}`, "info", 1500);
+          return;
         }
-
-        scheduleRelease(result.release, releaseDelayFor(name))
-        return await waiter.promise
-      }
-
-      // 单模式
-      if (config.uploadMode !== 'auto') {
-        const mode = config.uploadMode
-        const ok = await runStrategy(mode, SINGLE_MODE_VERIFY_MS)
-        if (!ok) return failure()
-        const prefix = mode === 'drop' ? '🖱️' : mode === 'input' ? '📎' : '⚡'
-        return success(prefix)
-      }
-
-      // 自动兜底
-      const order = [preferredStrategy, ...SITE.strategyOrder.filter((k) => k !== preferredStrategy)]
-      for (let i = 0; i < order.length; i++) {
-        const name = order[i]
-        const timeout = i === 0 ? PRIMARY_TIMEOUT_MS : FALLBACK_TIMEOUT_MS
-        if (await runStrategy(name, timeout)) {
-          if (preferredStrategy !== name) {
-            preferredStrategy = name
-            config.lastStrategy = name
-            saveConfig()
-          }
-          return success(name === 'drop' ? '🖱️' : name === 'input' ? '📎' : '⚡')
-        }
-      }
-
-      return failure()
-    } catch (err) {
-      console.error('[PasteAsFile] 附件投递异常:', err)
-      return failure()
-    } finally {
-      busy = false
-      setBtnBusy(false)
+        if (!seenProgress && elapsed > 1500) return;
+        if (elapsed > 3e4) return;
+        uploadIdleTimer = setTimeout(tick, 350);
+      };
+      uploadIdleTimer = setTimeout(tick, 300);
     }
-  }
-
-  async function triggerActivePasteAsFile(customName = '', onSuccess = null, onFail = null) {
-    // [FIX-04] 先抢锁再读剪贴板，避免授权弹窗期间的并发
-    if (!acquireLock()) return
-
-    // [FIX-35] 先校验输入框，避免在非对话页误触时先弹剪贴板授权、读完才报「找不到输入框」
-    if (!SITE.findEditor()) {
-      busy = false
-      notify(T.noEditor, 'error')
-      return
-    }
-
-    setBtnBusy(true)
-
-    let text
-    try {
-      text = await readClipboardActive()
-    } catch (err) {
-      busy = false
-      setBtnBusy(false)
-      notify(T.denied, 'error', 3200)
-      console.error('[PasteAsFile] 剪贴板读取异常:', err)
-      return
-    }
-
-    await attachTextAsFile(text, { customName, onSuccess, onFail, lockHeld: true })
-  }
-
-  // ------------------------------------------------------------------
-  // Shadow DOM 悬浮面板 + 对话框外框磁吸按钮
-  // ------------------------------------------------------------------
-  let toggleBtn
-  let panel
-  let dockBtn = null
-  let observedComposerBox = null
-  let missingEditorSince = 0
-  let lastDockKey = ''
-
-  function parseBgLuma(el) {
-    if (!el) return null
-    try {
-      const bg = getComputedStyle(el).backgroundColor
-      const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/)
-      if (m) {
-        const alpha = m[4] !== undefined ? parseFloat(m[4]) : 1
-        if (alpha > 0.1) {
-          return 0.2126 * +m[1] + 0.7152 * +m[2] + 0.0722 * +m[3]
-        }
+    let host = null;
+    let hostShadow = null;
+    let dockBtn = null;
+    let activeToast = null;
+    let activeToastTimer = null;
+    let panelApi = null;
+    function notify(msg, type = "info", duration = 2200) {
+      if (activeToastTimer) {
+        clearTimeout(activeToastTimer);
+        activeToastTimer = null;
       }
-    } catch {}
-    return null
-  }
-
-  function isPageDark() {
-    const root = document.documentElement
-    const body = document.body
-    for (const el of [root, body]) {
-      if (!el) continue
-      const cls = typeof el.className === 'string' ? el.className.toLowerCase().trim() : ''
-      if (cls) {
-        const tokens = cls.split(/\s+/)
-        if (tokens.includes('dark') || tokens.includes('dark-theme') || tokens.includes('theme-dark')) {
-          return true
-        }
-        if (tokens.includes('light') || tokens.includes('light-theme') || tokens.includes('theme-light')) {
-          return false
-        }
+      if (activeToast) {
+        activeToast.remove();
+        activeToast = null;
       }
-      const dataTheme = (el.getAttribute('data-theme') || el.getAttribute('data-color-scheme') || '').toLowerCase()
-      if (dataTheme === 'dark') return true
-      if (dataTheme === 'light') return false
-    }
-    for (const el of [root, body]) {
-      if (!el) continue
-      try {
-        const cs = (getComputedStyle(el).colorScheme || '').trim().toLowerCase()
-        if (cs === 'dark') return true
-        if (cs === 'light') return false
-      } catch {}
-    }
-    for (const el of [body, root, document.querySelector('main')]) {
-      const luma = parseBgLuma(el)
-      if (luma !== null) return luma < 128
-    }
-    return Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches)
-  }
-
-  function buildSidePanel() {
-    host = h('div', {
-      id: HOST_ID,
-      style: {
-        position: 'fixed',
-        zIndex: '2147483646',
-        top: '0',
-        left: '0',
-        width: '0',
-        height: '0'
-      }
-    })
-
-    const shadow = host.attachShadow({ mode: 'open' })
-    hostShadow = shadow
-
-    // [FIX-06] 优先 Constructable Stylesheet：未挂载的 <style> 取不到 .sheet，
-    // 旧写法在严格 style-src 下必然退化成 textContent 并被 CSP 拦掉
-    const cssText = [
-      '* { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }',
-      'button { transition: opacity 0.15s ease, background-color 0.15s ease; }',
-      'button:hover { opacity: 0.92; }',
-      `.txt-dock-tab { position: fixed; margin: 0; background: ${ACCENT}; color: #ffffff; border: 1px solid rgba(255,255,255,0.24); font-size: 11px; font-weight: 700; letter-spacing: 1px; line-height: 1; cursor: grab; user-select: none; touch-action: none; opacity: 0.72; box-shadow: 0 2px 10px rgba(0,0,0,0.24); transition: transform 0.14s ease, opacity 0.14s ease, border-radius 0.14s ease; }`,
-      '.txt-dock-tab:hover, .txt-dock-tab:focus-visible { opacity: 1; outline: none; }',
-      '.txt-dock-tab[data-edge="right"] { writing-mode: vertical-rl; padding: 7px 4px; border-right: none; border-radius: 6px 0 0 6px; transform: translate(calc(100% - 7px), -50%); }',
-      '.txt-dock-tab[data-edge="right"]:hover, .txt-dock-tab[data-edge="right"]:focus-visible { transform: translate(0, -50%); }',
-      '.txt-dock-tab[data-edge="left"] { writing-mode: vertical-rl; padding: 7px 4px; border-left: none; border-radius: 0 6px 6px 0; transform: translate(calc(-100% + 7px), -50%); }',
-      '.txt-dock-tab[data-edge="left"]:hover, .txt-dock-tab[data-edge="left"]:focus-visible { transform: translate(0, -50%); }',
-      '.txt-dock-tab[data-edge="top"] { writing-mode: horizontal-tb; padding: 4px 8px; border-top: none; border-radius: 0 0 6px 6px; transform: translate(-50%, calc(-100% + 7px)); }',
-      '.txt-dock-tab[data-edge="top"]:hover, .txt-dock-tab[data-edge="top"]:focus-visible { transform: translate(-50%, 0); }',
-      '.txt-dock-tab[data-edge="bottom"] { writing-mode: horizontal-tb; padding: 4px 8px; border-bottom: none; border-radius: 6px 6px 0 0; transform: translate(-50%, calc(100% - 7px)); }',
-      '.txt-dock-tab[data-edge="bottom"]:hover, .txt-dock-tab[data-edge="bottom"]:focus-visible { transform: translate(-50%, 0); }',
-      '.txt-dock-tab.dragging { cursor: grabbing; opacity: 1; transition: none; border: 1px solid rgba(255,255,255,0.34); border-radius: 6px; transform: translate(-50%, -50%) !important; }',
-      '.txt-composer-dock-btn { position: fixed; top: 0; left: 0; margin: 0; display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px; border-radius: 999px; background: rgba(38, 38, 42, 0.86); color: #f4f4f5; border: 1px solid rgba(255, 255, 255, 0.16); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; cursor: pointer; user-select: none; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22); z-index: 2147483644; opacity: 0.92; transition: opacity 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, visibility 0.14s ease; }',
-      ':host([data-theme="light"]) .txt-composer-dock-btn { background: rgba(255, 255, 255, 0.9); color: #18181b; border-color: rgba(15, 23, 42, 0.14); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08); }',
-      '.txt-composer-dock-btn:hover { opacity: 1; background: rgba(56, 56, 62, 0.94); border-color: rgba(255, 255, 255, 0.3); }',
-      ':host([data-theme="light"]) .txt-composer-dock-btn:hover { background: rgba(244, 244, 245, 0.98); border-color: rgba(15, 23, 42, 0.28); }',
-      '.txt-composer-dock-btn.busy { opacity: 0.5; cursor: progress; }',
-      '.txt-composer-dock-btn.hidden { opacity: 0; visibility: hidden; pointer-events: none; }'
-    ].join('\n')
-
-    let styleInjected = false
-    try {
-      if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
-        const sheet = new CSSStyleSheet()
-        sheet.replaceSync(cssText)
-        shadow.adoptedStyleSheets = [sheet]
-        styleInjected = true
-      }
-    } catch {}
-    if (!styleInjected) {
-      try {
-        const styleEl = document.createElement('style')
-        styleEl.textContent = cssText
-        shadow.appendChild(styleEl)
-      } catch {}
-    }
-
-    toggleBtn = h('button', {
-      type: 'button',
-      className: 'txt-dock-tab',
-      text: 'TXT',
-      title: '点击打开 TXT 助手面板 (Alt+T) / 自由拖动吸附上下左右四边',
-      dataset: { edge: config.btnEdge }
-    })
-
-    const titleText = h(
-      'span',
-      {
-        style: { fontSize: '14px', fontWeight: '600', display: 'inline-flex', alignItems: 'center', gap: '6px' }
-      },
-      [
-        'ChatGPT 转文件助手',
-        h('small', { text: 'v1.2.5', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
-      ]
-    )
-
-    const closeBtn = h('button', {
-      type: 'button',
-      text: '×',
-      title: '关闭 (Esc)',
-      style: {
-        background: 'transparent',
-        border: 'none',
-        fontSize: '20px',
-        lineHeight: '1',
-        cursor: 'pointer',
-        padding: '2px 6px',
-        borderRadius: '4px',
-        color: 'inherit'
-      }
-    })
-
-    const headerRow = h(
-      'div',
-      {
-        style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }
-      },
-      [titleText, closeBtn]
-    )
-
-    const fileNameInput = h('input', {
-      type: 'text',
-      placeholder: '留空则提取首行智能命名...',
-      style: {
-        flex: '1',
-        minWidth: '0',
-        padding: '6px 10px',
-        fontSize: '12px',
-        borderRadius: '6px',
-        outline: 'none',
-        border: '1px solid #d4d4d8'
-      }
-    })
-
-    const extSelect = h(
-      'select',
-      {
-        title: '选择文件扩展名',
+      const toast = h("div", {
+        text: msg,
         style: {
-          padding: '6px 8px',
-          fontSize: '12px',
-          borderRadius: '6px',
-          outline: 'none',
-          border: '1px solid #d4d4d8',
-          cursor: 'pointer'
+          position: "fixed",
+          bottom: "24px",
+          left: "50%",
+          transform: "translateX(-50%)",
+          maxWidth: "86vw",
+          backgroundColor: type === "error" ? "#c5221f" : accent,
+          color: "#ffffff",
+          padding: "8px 16px",
+          borderRadius: "8px",
+          fontSize: "13px",
+          fontWeight: "500",
+          zIndex: "2147483647",
+          boxShadow: "0 4px 12px rgba(0,0,0,0.28)",
+          pointerEvents: "none",
+          transition: "opacity 0.2s ease",
+          fontFamily: "system-ui, -apple-system, sans-serif"
         }
-      },
-      EXTS.map((ext) => h('option', { value: ext, text: ext }))
-    )
-    extSelect.value = config.ext
-
-    const nameRow = h(
-      'div',
-      {
-        style: { display: 'flex', gap: '6px', marginBottom: '8px' }
-      },
-      [fileNameInput, extSelect]
-    )
-
-    const textArea = h('textarea', {
-      placeholder: '在此粘贴长文本 (Ctrl+Enter 立即转文件放入输入框)...',
-      style: {
-        width: '100%',
-        height: '155px',
-        padding: '10px',
-        fontSize: '13px',
-        lineHeight: '1.5',
-        borderRadius: '8px',
-        resize: 'vertical',
-        outline: 'none',
-        border: '1px solid #d4d4d8',
-        boxSizing: 'border-box'
-      }
-    })
-
-    const metaCount = h('span', { text: '0 字 · 0 行 · 0 B' })
-    const clearBtn = h('button', {
-      type: 'button',
-      text: '清空内容',
-      style: {
-        background: 'transparent',
-        border: 'none',
-        cursor: 'pointer',
-        fontSize: '12px',
-        textDecoration: 'underline',
-        padding: '0',
-        color: 'inherit'
-      }
-    })
-
-    const metaBar = h(
-      'div',
-      {
-        style: {
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          margin: '6px 0 10px',
-          fontSize: '12px'
-        }
-      },
-      [metaCount, clearBtn]
-    )
-
-    const modeMeta = [
-      { id: 'paste', label: '⚡ 粘贴', tip: '向 ProseMirror 编辑器派发带 File 的 paste 事件，零遮罩闪烁' },
-      { id: 'drop', label: '🖱️ 拖拽', tip: '向 composer 派发 dragenter/dragover/drop 事件' },
-      { id: 'input', label: '📎 文件框', tip: '直接给 ChatGPT 隐藏的 input[type=file] 赋值并触发 change（最稳）' },
-      { id: 'auto', label: '🔄 自动', tip: '自动检测挂载状态并依次尝试 文件框 → 粘贴 → 拖拽' }
-    ]
-
-    const segContainer = h('div', {
-      style: {
-        display: 'flex',
-        padding: '2px',
-        borderRadius: '6px',
-        gap: '2px'
-      }
-    })
-
-    const modeBtns = modeMeta.map((m) => {
-      const b = h('button', {
-        type: 'button',
-        text: m.label,
-        title: m.tip,
-        dataset: { mode: m.id },
-        style: {
-          border: 'none',
-          fontSize: '11px',
-          padding: '4px 7px',
-          borderRadius: '4px',
-          cursor: 'pointer',
-          fontWeight: '500'
-        }
-      })
-      segContainer.appendChild(b)
-      return b
-    })
-
-    const modeRow = h(
-      'div',
-      {
-        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' }
-      },
-      [h('span', { text: '文件投递模式' }), segContainer]
-    )
-
-    const autoCheckbox = h('input', { type: 'checkbox', checked: config.autoIntercept })
-    const autoLabel = h(
-      'label',
-      {
-        style: { display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', userSelect: 'none' }
-      },
-      [autoCheckbox, h('span', { text: '网页原生粘贴超长自动转附件' })]
-    )
-
-    // [FIX-14] min 与 JS 校验下限统一为 200
-    const thresholdInput = h('input', {
-      type: 'number',
-      min: String(MIN_AUTO_THRESHOLD),
-      max: String(MAX_AUTO_THRESHOLD),
-      step: '500',
-      value: String(config.threshold),
-      style: {
-        width: '58px',
-        padding: '2px 6px',
-        fontSize: '12px',
-        borderRadius: '4px',
-        textAlign: 'center',
-        border: '1px solid #d4d4d8'
-      }
-    })
-
-    const thresholdWrap = h(
-      'span',
-      {
-        style: { display: 'inline-flex', alignItems: 'center', gap: '4px' }
-      },
-      ['≥', thresholdInput, '字']
-    )
-
-    const autoRow = h(
-      'div',
-      {
-        title: '开启后，直接在 ChatGPT 输入框 Ctrl+V 粘贴超过指定字数时，将自动拦截并转为文件附件',
-        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' }
-      },
-      [autoLabel, thresholdWrap]
-    )
-
-    const settingBox = h(
-      'div',
-      {
-        style: {
-          borderRadius: '8px',
-          padding: '8px 10px',
-          marginBottom: '12px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '8px',
-          fontSize: '12px'
-        }
-      },
-      [modeRow, autoRow]
-    )
-
-    const clipBtn = h('button', {
-      type: 'button',
-      text: '读取剪贴板直传',
-      title: '跳过渲染，直接读取剪贴板极速生成文件 (同 Ctrl+Shift+V)',
-      style: {
-        flex: '1',
-        padding: '8px 10px',
-        fontSize: '12px',
-        fontWeight: '500',
-        borderRadius: '6px',
-        cursor: 'pointer',
-        border: '1px solid #d4d4d8'
-      }
-    })
-
-    const dropBtn = h('button', {
-      type: 'button',
-      text: '转为文件放入输入框',
-      title: '快捷键: Ctrl + Enter',
-      style: {
-        flex: '1.4',
-        padding: '8px 12px',
-        fontSize: '13px',
-        fontWeight: '600',
-        color: '#ffffff',
-        backgroundColor: ACCENT,
-        border: 'none',
-        borderRadius: '6px',
-        cursor: 'pointer'
-      }
-    })
-
-    const btnGroup = h('div', { style: { display: 'flex', gap: '8px' } }, [clipBtn, dropBtn])
-    const statusDiv = h('div', {
-      style: { marginTop: '8px', fontSize: '12px', minHeight: '16px', textAlign: 'center' }
-    })
-
-    panel = h(
-      'div',
-      {
-        style: {
-          display: 'none',
-          position: 'fixed',
-          right: '16px',
-          top: '50%',
-          transform: 'translateY(-50%)',
-          width: '390px',
-          maxWidth: 'calc(100vw - 32px)',
-          maxHeight: '92vh',
-          overflowY: 'auto',
-          borderRadius: '12px',
-          boxShadow: '0 12px 36px rgba(0, 0, 0, 0.3)',
-          padding: '16px',
-          boxSizing: 'border-box',
-          fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
-        }
-      },
-      [headerRow, nameRow, textArea, metaBar, settingBox, btnGroup, statusDiv]
-    )
-
-    dockBtn = h('button', {
-      id: BUTTON_ID,
-      type: 'button',
-      className: 'txt-composer-dock-btn hidden',
-      text: T.label,
-      title: T.tooltip
-    })
-    dockBtn.addEventListener('pointerdown', (e) => {
-      e.preventDefault()
-    })
-    dockBtn.addEventListener('click', (e) => {
-      e.preventDefault()
-      e.stopPropagation()
-      triggerActivePasteAsFile()
-    })
-
-    shadow.appendChild(dockBtn)
-    shadow.appendChild(toggleBtn)
-    shadow.appendChild(panel)
-
-    // [FIX-44] 记录上次真正应用的明暗状态，避免无关属性变动触发重复重绘
-    let lastAppliedDark = null
-
-    function applyTheme() {
-      const dark = isPageDark()
-      lastAppliedDark = dark
-      host.dataset.theme = dark ? 'dark' : 'light'
-      const bgPanel = dark ? '#212121' : '#ffffff'
-      const bgSubtle = dark ? '#2f2f2f' : '#f4f4f5'
-      const bgInput = dark ? '#2f2f2f' : '#fafafa'
-      const textMain = dark ? '#f4f4f5' : '#18181b'
-      const textMuted = dark ? '#a1a1aa' : '#71717a'
-      const borderCol = dark ? '#3f3f46' : '#e4e4e7'
-      const borderIn = dark ? '#52525b' : '#d4d4d8'
-      const segBg = dark ? '#171717' : '#e4e4e7'
-      const segActive = dark ? '#3f3f46' : '#ffffff'
-
-      panel.style.backgroundColor = bgPanel
-      panel.style.color = textMain
-      panel.style.border = `1px solid ${borderCol}`
-      // [FIX-18] 让原生下拉框 / 滚动条跟随主题
-      panel.style.colorScheme = dark ? 'dark' : 'light'
-
-      closeBtn.style.color = textMuted
-      metaBar.style.color = textMuted
-
-      ;[fileNameInput, extSelect, thresholdInput].forEach((el) => {
-        el.style.backgroundColor = bgInput
-        el.style.color = textMain
-        el.style.border = `1px solid ${borderIn}`
-        el.style.colorScheme = dark ? 'dark' : 'light'
-      })
-
-      textArea.style.backgroundColor = bgPanel
-      textArea.style.color = textMain
-      textArea.style.border = `1px solid ${borderIn}`
-      textArea.style.colorScheme = dark ? 'dark' : 'light'
-
-      settingBox.style.backgroundColor = bgSubtle
-      segContainer.style.backgroundColor = segBg
-
-      clipBtn.style.backgroundColor = bgSubtle
-      clipBtn.style.color = textMain
-      clipBtn.style.border = `1px solid ${borderIn}`
-
-      modeBtns.forEach((btn) => {
-        const active = btn.dataset.mode === config.uploadMode
-        btn.style.backgroundColor = active ? segActive : 'transparent'
-        btn.style.color = active ? textMain : textMuted
-        btn.style.boxShadow = active ? '0 1px 3px rgba(0,0,0,0.16)' : 'none'
-      })
+      });
+      const container = hostShadow || document.body || document.documentElement;
+      if (!container) return;
+      container.appendChild(toast);
+      activeToast = toast;
+      activeToastTimer = setTimeout(() => {
+        toast.style.opacity = "0";
+        setTimeout(() => {
+          if (activeToast === toast) activeToast = null;
+          toast.remove();
+        }, 220);
+      }, duration);
     }
-
-    function updateModeUI() {
-      dropBtn.textContent =
-        config.uploadMode === 'drop'
-          ? '转为文件拖入框内'
-          : config.uploadMode === 'input'
-            ? '写入文件框上传'
-            : '转为文件放入输入框'
-      applyTheme()
-    }
-
-    function setStatus(msg, isError = false) {
-      statusDiv.style.color = isError ? '#ef4444' : ACCENT
-      statusDiv.textContent = msg
-    }
-
-    let metaDebounceTimer = null
-    function computeMetaNow() {
-      const val = textArea.value
-      if (!val) {
-        metaCount.textContent = '0 字 · 0 行 · 0 B'
-        return
+    function acquireLock() {
+      if (busy) {
+        notify(texts.busy, "info", 1400);
+        return false;
       }
-      const lines = countLinesFast(val)
-      metaCount.textContent = `${val.length.toLocaleString()} 字 · ${lines} 行 · ${formatBytes(val)}`
+      busy = true;
+      return true;
     }
-
-    function updateMeta() {
-      const len = textArea.value.length
-      if (len > 10000) {
-        if (metaDebounceTimer) clearTimeout(metaDebounceTimer)
-        metaDebounceTimer = setTimeout(computeMetaNow, 100)
-      } else {
-        computeMetaNow()
-      }
+    function setBtnBusy(flag) {
+      if (!dockBtn) return;
+      dockBtn.classList.toggle("busy", Boolean(flag));
     }
-
-    // [FIX-13] 自动关闭定时器可取消，避免 550ms 内重开被误关
-    let autoCloseTimer = null
-    const clearAutoClose = () => {
-      if (autoCloseTimer) {
-        clearTimeout(autoCloseTimer)
-        autoCloseTimer = null
-      }
+    function releaseDelayFor(mode) {
+      return mode === "input" ? inputReleaseDelayMs : otherReleaseDelayMs;
     }
-
-    function applyDockTabPosition(edge, posPct, marginPx = 12) {
-      const vw = window.innerWidth || document.documentElement.clientWidth || 1280
-      const vh = window.innerHeight || document.documentElement.clientHeight || 800
-      toggleBtn.dataset.edge = edge
-      toggleBtn.style.left = 'auto'
-      toggleBtn.style.right = 'auto'
-      toggleBtn.style.top = 'auto'
-      toggleBtn.style.bottom = 'auto'
-      if (edge === 'left' || edge === 'right') {
-        const halfH = (toggleBtn.offsetHeight || 44) / 2
-        const minY = Math.min(vh / 2, halfH + marginPx)
-        const maxY = Math.max(vh / 2, vh - halfH - marginPx)
-        const y = Math.min(maxY, Math.max(minY, (posPct / 100) * vh))
-        toggleBtn.style.top = `${Math.round(y)}px`
-        toggleBtn.style[edge] = '0'
-      } else {
-        const halfW = (toggleBtn.offsetWidth || 44) / 2
-        const minX = Math.min(vw / 2, halfW + marginPx)
-        const maxX = Math.max(vw / 2, vw - halfW - marginPx)
-        const x = Math.min(maxX, Math.max(minX, (posPct / 100) * vw))
-        toggleBtn.style.left = `${Math.round(x)}px`
-        toggleBtn.style[edge] = '0'
-      }
-    }
-
-    function positionPanelNearDock(marginPx = 14) {
-      const vw = window.innerWidth || document.documentElement.clientWidth || 1280
-      const vh = window.innerHeight || document.documentElement.clientHeight || 800
-      const rect = panel.getBoundingClientRect()
-      const w = panel.offsetWidth || rect.width || 390
-      const h = panel.offsetHeight || rect.height || 360
-      const edge = config.btnEdge
-      const pct = config.btnPosPct
-      let left
-      let top
-      if (edge === 'left') {
-        left = marginPx
-        top = (pct / 100) * vh - h / 2
-      } else if (edge === 'right') {
-        left = vw - w - marginPx
-        top = (pct / 100) * vh - h / 2
-      } else if (edge === 'top') {
-        left = (pct / 100) * vw - w / 2
-        top = marginPx
-      } else {
-        left = (pct / 100) * vw - w / 2
-        top = vh - h - marginPx
-      }
-      const clampedLeft = Math.min(Math.max(marginPx, left), Math.max(marginPx, vw - w - marginPx))
-      const clampedTop = Math.min(Math.max(marginPx, top), Math.max(marginPx, vh - h - marginPx))
-      panel.style.left = `${Math.round(clampedLeft)}px`
-      panel.style.top = `${Math.round(clampedTop)}px`
-      panel.style.right = 'auto'
-      panel.style.bottom = 'auto'
-      panel.style.transform = 'none'
-    }
-
-    function openPanel() {
-      clearAutoClose()
-      applyTheme()
-      setStatus('')
-      panel.style.display = 'block'
-      toggleBtn.style.display = 'none'
-      positionPanelNearDock()
-      textArea.focus()
-    }
-
-    function closePanel() {
-      clearAutoClose()
-      panel.style.display = 'none'
-      toggleBtn.style.display = 'block'
-      applyDockTabPosition(config.btnEdge, config.btnPosPct)
-    }
-
-    updateModeUI()
-    const mountParent = document.body || document.documentElement
-    if (mountParent) mountParent.appendChild(host)
-    applyDockTabPosition(config.btnEdge, config.btnPosPct)
-    window.addEventListener('resize', () => {
-      requestAnimationFrame(() => {
-        applyDockTabPosition(config.btnEdge, config.btnPosPct)
-        if (panel.style.display !== 'none') positionPanelNearDock()
-      })
-    })
-
-    ;['paste', 'keydown', 'keyup', 'input'].forEach((evtName) => {
-      panel.addEventListener(evtName, (e) => e.stopPropagation(), false)
-    })
-
-    modeBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        config.uploadMode = btn.dataset.mode
-        if (config.uploadMode !== 'auto') {
-          preferredStrategy = config.uploadMode
-          // [FIX-43] 手动选的通道要一起写进 lastStrategy，否则切回 auto 再刷新会跳回旧通道
-          config.lastStrategy = config.uploadMode
-        }
-        updateModeUI()
-        saveConfig()
-      })
-    })
-
-    // PointerEvent + setPointerCapture：二维自由拖动 → 松手就近吸附上下左右四边，严格抑制松手误开面板
-    let suppressClickUntil = 0
-
-    toggleBtn.addEventListener('pointerdown', (e) => {
-      if (e.pointerType === 'mouse' && e.button !== 0) return
-      const pointerId = e.pointerId
-      const startX = e.clientX
-      const startY = e.clientY
-      const rect = toggleBtn.getBoundingClientRect()
-      const startCenterX = rect.left + rect.width / 2
-      const startCenterY = rect.top + rect.height / 2
-      let curCenterX = startCenterX
-      let curCenterY = startCenterY
-      let moved = false
-      let finished = false
-
+    async function attachTextAsFile(text, attachOpts = {}) {
+      const {
+        editorOverride = null,
+        customName = "",
+        ext = config.ext,
+        silent = false,
+        onSuccess = null,
+        onFail = null,
+        lockHeld = false
+      } = attachOpts;
+      if (!lockHeld && !acquireLock()) return false;
+      busy = true;
+      setBtnBusy(true);
+      const failure = () => {
+        notify(texts.failed, "error", 2800);
+        if (typeof onFail === "function") onFail();
+        return false;
+      };
       try {
-        toggleBtn.setPointerCapture(pointerId)
-      } catch {}
-
-      const onMove = (moveEvt) => {
-        if (moveEvt.pointerId !== pointerId) return
-        const dx = moveEvt.clientX - startX
-        const dy = moveEvt.clientY - startY
-        if (!moved && Math.max(Math.abs(dx), Math.abs(dy)) > 4) {
-          moved = true
-          toggleBtn.classList.add('dragging')
+        const editor = editorOverride || site.findEditor();
+        if (!editor) {
+          notify(texts.noEditor, "error");
+          if (typeof onFail === "function") onFail();
+          return false;
         }
-        if (!moved) return
-        moveEvt.preventDefault()
-        const vw = window.innerWidth || document.documentElement.clientWidth || 1280
-        const vh = window.innerHeight || document.documentElement.clientHeight || 800
-        curCenterX = Math.min(vw - 12, Math.max(12, startCenterX + dx))
-        curCenterY = Math.min(vh - 12, Math.max(12, startCenterY + dy))
-        toggleBtn.style.left = `${Math.round(curCenterX)}px`
-        toggleBtn.style.top = `${Math.round(curCenterY)}px`
-        toggleBtn.style.right = 'auto'
-        toggleBtn.style.bottom = 'auto'
-      }
-
-      const finish = () => {
-        if (finished) return
-        finished = true
-        toggleBtn.removeEventListener('pointermove', onMove)
-        toggleBtn.removeEventListener('pointerup', finish)
-        toggleBtn.removeEventListener('pointercancel', finish)
-        toggleBtn.removeEventListener('lostpointercapture', finish)
-        window.removeEventListener('blur', finish)
-        try {
-          if (toggleBtn.hasPointerCapture?.(pointerId)) toggleBtn.releasePointerCapture(pointerId)
-        } catch {}
-        if (moved) {
-          toggleBtn.classList.remove('dragging')
-          suppressClickUntil = performance.now() + 400
-          const vw = window.innerWidth || document.documentElement.clientWidth || 1280
-          const vh = window.innerHeight || document.documentElement.clientHeight || 800
-          const dists = [
-            ['left', curCenterX],
-            ['right', vw - curCenterX],
-            ['top', curCenterY],
-            ['bottom', vh - curCenterY]
-          ]
-          dists.sort((a, b) => a[1] - b[1])
-          const nextEdge = dists[0][0]
-          const nextPct =
-            nextEdge === 'left' || nextEdge === 'right'
-              ? clampPct((curCenterY / vh) * 100, config.btnPosPct)
-              : clampPct((curCenterX / vw) * 100, config.btnPosPct)
-          config.btnEdge = nextEdge
-          config.btnPosPct = nextPct
-          applyDockTabPosition(nextEdge, nextPct)
-          saveConfig()
+        if (!text || !text.trim()) {
+          notify(texts.empty, "error");
+          if (typeof onFail === "function") onFail();
+          return false;
         }
-      }
-
-      toggleBtn.addEventListener('pointermove', onMove)
-      toggleBtn.addEventListener('pointerup', finish)
-      toggleBtn.addEventListener('pointercancel', finish)
-      toggleBtn.addEventListener('lostpointercapture', finish)
-      window.addEventListener('blur', finish)
-    })
-
-    // 鼠标单点、触摸轻点、键盘 Tab + Enter/Space 统一由此打开
-    toggleBtn.addEventListener('click', (e) => {
-      e.preventDefault()
-      if (performance.now() < suppressClickUntil) {
-        suppressClickUntil = 0
-        return
-      }
-      openPanel()
-    })
-
-    closeBtn.addEventListener('click', closePanel)
-
-    extSelect.addEventListener('change', () => {
-      config.ext = extSelect.value
-      saveConfig()
-    })
-    autoCheckbox.addEventListener('change', () => {
-      config.autoIntercept = autoCheckbox.checked
-      saveConfig()
-    })
-    thresholdInput.addEventListener('change', () => {
-      const val = parseInt(thresholdInput.value, 10)
-      config.threshold = Number.isFinite(val)
-        ? Math.min(MAX_AUTO_THRESHOLD, Math.max(MIN_AUTO_THRESHOLD, val))
-        : defaultConfig.threshold
-      thresholdInput.value = String(config.threshold)
-      saveConfig()
-    })
-
-    textArea.addEventListener('input', updateMeta)
-
-    clearBtn.addEventListener('click', () => {
-      textArea.value = ''
-      fileNameInput.value = ''
-      computeMetaNow()
-      setStatus('')
-      textArea.focus()
-    })
-
-    async function handleManualSubmit() {
-      const content = textArea.value
-      if (!content.trim()) {
-        setStatus('请先在上方粘贴文本内容', true)
-        return
-      }
-      await attachTextAsFile(content, {
-        customName: fileNameInput.value,
-        onSuccess: (finalName) => {
-          setStatus(`已成功放入：${finalName}`)
-          textArea.value = ''
-          fileNameInput.value = ''
-          computeMetaNow()
-          clearAutoClose()
-          autoCloseTimer = setTimeout(closePanel, 550)
-        },
-        onFail: () => {
-          setStatus('未检测到附件挂载，内容已保留，请重试或切换投递模式', true)
-        }
-      })
-    }
-
-    dropBtn.addEventListener('click', handleManualSubmit)
-
-    clipBtn.addEventListener('click', () => {
-      triggerActivePasteAsFile(
-        fileNameInput.value,
-        (finalName) => {
-          setStatus(`已从剪贴板直传：${finalName}`)
-          fileNameInput.value = ''
-          clearAutoClose()
-          autoCloseTimer = setTimeout(closePanel, 550)
-        },
-        () => {
-          setStatus('未检测到附件挂载，请切换投递模式后重试', true)
-        }
-      )
-    })
-
-    // [FIX-11] Esc 统一交给全局处理器（带输入法 / select 判定），这里只处理 Ctrl+Enter
-    panel.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-        e.preventDefault()
-        handleManualSubmit()
-      }
-    })
-
-    // [FIX-32][FIX-49] 跟随站点主题切换实时重绘面板与磁吸按钮（按 lastAppliedDark 去重，支持后台暂停）
-    let themeObserver = null
-    let themeWatching = false
-    const refreshTheme = () => {
-      if (lastAppliedDark !== null && isPageDark() === lastAppliedDark) return
-      applyTheme()
-    }
-    const startThemeWatch = () => {
-      if (themeWatching) return
-      if (!themeObserver) themeObserver = new MutationObserver(refreshTheme)
-      themeWatching = true
-      try {
-        themeObserver.observe(document.documentElement, {
-          attributes: true,
-          attributeFilter: ['class', 'data-theme', 'data-color-scheme', 'data-oled']
-        })
-        if (document.body) {
-          themeObserver.observe(document.body, {
-            attributes: true,
-            attributeFilter: ['class', 'data-theme', 'data-color-scheme', 'data-oled']
-          })
-        }
-      } catch {}
-    }
-    const stopThemeWatch = () => {
-      if (!themeWatching) return
-      themeWatching = false
-      try {
-        themeObserver?.disconnect()
-      } catch {}
-    }
-    try {
-      const mq = window.matchMedia('(prefers-color-scheme: dark)')
-      if (mq.addEventListener) mq.addEventListener('change', refreshTheme)
-      else if (mq.addListener) mq.addListener(refreshTheme)
-    } catch {}
-    startThemeWatch()
-
-    return {
-      openPanel,
-      closePanel,
-      isPanelOpen: () => panel.style.display !== 'none',
-      startThemeWatch,
-      stopThemeWatch,
-      refreshTheme
-    }
-  }
-
-  // ------------------------------------------------------------------
-  // Shadow DOM 对话框外框磁吸定位（零侵入 ChatGPT React DOM + 与 BlockClip 自动并排）
-  // ------------------------------------------------------------------
-  let boxResizeObserver = null
-  let dockSyncRafId = 0
-
-  function hideDockBtn() {
-    if (!dockBtn) return
-    if (!dockBtn.classList.contains('hidden')) dockBtn.classList.add('hidden')
-    lastDockKey = 'hidden'
-  }
-
-  function watchComposerBox(box) {
-    if (observedComposerBox === box) return
-    if (boxResizeObserver) {
-      boxResizeObserver.disconnect()
-      if (box?.isConnected) {
-        try {
-          boxResizeObserver.observe(box)
-          // 跳过 display:contents(0x0) 包装层，监听首个有尺寸的父容器及 main/aside/nav，确保侧边栏开关实时跟进
-          let p = box.parentElement
-          for (let i = 0; i < 6 && p && p !== document.body; i++) {
-            const pr = p.getBoundingClientRect()
-            if (pr.width > 0 && pr.height > 0) {
-              boxResizeObserver.observe(p)
-              break
-            }
-            p = p.parentElement
-          }
-          for (const shell of document.querySelectorAll('main, aside, nav')) {
-            if (shell && shell !== box) boxResizeObserver.observe(shell)
-          }
-        } catch {}
-      }
-    }
-    observedComposerBox = box || null
-  }
-
-  function syncComposerDock() {
-    const mountParent = document.body || document.documentElement
-    if (host && mountParent && !host.isConnected) {
-      mountParent.appendChild(host)
-    }
-    if (!dockBtn) return 'none'
-
-    const editor = SITE.findEditor()
-    const box = editor ? SITE.findComposerBox(editor) : null
-    if (!editor || !box) {
-      watchComposerBox(null)
-      const now = performance.now()
-      if (!missingEditorSince) missingEditorSince = now
-      if (now - missingEditorSince >= MISSING_EDITOR_GRACE_MS) hideDockBtn()
-      return 'none'
-    }
-
-    missingEditorSince = 0
-    watchComposerBox(box)
-
-    const rect = box.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) {
-      hideDockBtn()
-      return 'none'
-    }
-
-    const vw = window.innerWidth || document.documentElement.clientWidth || 1280
-    const vh = window.innerHeight || document.documentElement.clientHeight || 800
-    const btnW = dockBtn.offsetWidth || Math.round(dockBtn.getBoundingClientRect().width) || 96
-    const btnH = dockBtn.offsetHeight || Math.round(dockBtn.getBoundingClientRect().height) || 26
-
-    const bcHost = document.getElementById(BLOCKCLIP_HOST_ID)
-    const bcWidth = bcHost ? Number(bcHost.dataset.bcDockWidth) || 0 : 0
-    const rightOffset = bcWidth > 0 ? 4 + bcWidth + 6 : 4
-
-    const rawX = rect.right - rightOffset - btnW
-    let rawY = rect.top - btnH - 6
-    if (rawY < 8) rawY = rect.bottom + 6
-
-    const x = Math.round(Math.min(Math.max(8, rawX), Math.max(8, vw - btnW - 8)))
-    const y = Math.round(Math.min(Math.max(8, rawY), Math.max(8, vh - btnH - 8)))
-    const key = `${x},${y},${btnW},${bcWidth}`
-
-    if (dockBtn.classList.contains('hidden')) dockBtn.classList.remove('hidden')
-    if (key !== lastDockKey) {
-      dockBtn.style.transform = `translate3d(${x}px, ${y}px, 0)`
-      lastDockKey = key
-    }
-    return 'docked'
-  }
-
-  function scheduleDockSync() {
-    if (dockSyncRafId) return
-    dockSyncRafId = requestAnimationFrame(() => {
-      dockSyncRafId = 0
-      syncComposerDock()
-    })
-  }
-
-  if (typeof ResizeObserver === 'function') {
-    boxResizeObserver = new ResizeObserver(() => {
-      scheduleDockSync()
-    })
-  }
-
-  // ------------------------------------------------------------------
-  // 启动（[FIX-47] 短窗按需监听 + ResizeObserver + 后台暂停，杜绝长对话/双脚本卡顿）
-  // ------------------------------------------------------------------
-  let panelApi = null
-
-  function boot() {
-    try {
-      panelApi = buildSidePanel()
-    } catch (err) {
-      console.error('[PasteAsFile] 侧边悬浮面板构建失败:', err)
-    }
-
-    try {
-      let checkQueued = false
-      let domCheckTimer = null
-      let domCheckRafId = 0
-      let lastCheckTime = 0
-      let observerActive = false
-      let observerSleepTimer = null
-      let routeClickTimers = []
-      let forceWatchUntil = 0
-      let sweepTimer = null
-      let lastHref = location.href
-
-      function clearRouteClickTimers() {
-        for (const id of routeClickTimers) clearTimeout(id)
-        routeClickTimers = []
-      }
-
-      function clearPendingCheck() {
-        if (domCheckTimer) {
-          clearTimeout(domCheckTimer)
-          domCheckTimer = null
-        }
-        if (domCheckRafId) {
-          cancelAnimationFrame(domCheckRafId)
-          domCheckRafId = 0
-        }
-        if (dockSyncRafId) {
-          cancelAnimationFrame(dockSyncRafId)
-          dockSyncRafId = 0
-        }
-        checkQueued = false
-      }
-
-      function stopObserver() {
-        if (observerSleepTimer) {
-          clearTimeout(observerSleepTimer)
-          observerSleepTimer = null
-        }
-        clearRouteClickTimers()
-        forceWatchUntil = 0
-        clearPendingCheck()
-        if (observerActive) {
-          observer.disconnect()
-          observerActive = false
-        }
-      }
-
-      function isDockHealthy() {
-        return Boolean(
-          observedComposerBox?.isConnected && (!host || host.isConnected) && !dockBtn?.classList.contains('hidden')
-        )
-      }
-
-      function startWatchWindow(durationMs = OBSERVER_WINDOW_MS, force = false) {
-        if (document.visibilityState !== 'visible' || !document.body) return
-        if (force) forceWatchUntil = Math.max(forceWatchUntil, performance.now() + durationMs)
-        if (!force && performance.now() >= forceWatchUntil && isDockHealthy()) {
-          stopObserver()
-          return
-        }
-        if (!observerActive) {
-          observer.observe(document.body, { childList: true, subtree: true })
-          observerActive = true
-        }
-        if (observerSleepTimer) clearTimeout(observerSleepTimer)
-        observerSleepTimer = setTimeout(stopObserver, durationMs)
-      }
-
-      function runMountCheck() {
-        const state = syncComposerDock()
-        if (state === 'docked' && performance.now() >= forceWatchUntil) stopObserver()
-        return state
-      }
-
-      // 仅在切对话/锚点丢失时短窗监听 DOM；稳态下靠 ResizeObserver + 低频坐标对齐，零卡顿
-      const observer = new MutationObserver(() => {
-        const hrefChanged = location.href !== lastHref
-        if (hrefChanged) {
-          lastHref = location.href
-          forceWatchUntil = Math.max(forceWatchUntil, performance.now() + OBSERVER_WINDOW_MS)
-          cancelUploadIdle()
-        }
-        const inForceWindow = performance.now() < forceWatchUntil
-        if (!hrefChanged && !inForceWindow && isDockHealthy()) {
-          stopObserver()
-          return
-        }
-        if (checkQueued) return
-        checkQueued = true
-
-        const elapsed = performance.now() - lastCheckTime
-        const delay = elapsed >= OBSERVER_THROTTLE_MS ? 0 : OBSERVER_THROTTLE_MS - elapsed
-
-        domCheckTimer = setTimeout(() => {
-          domCheckTimer = null
-          domCheckRafId = requestAnimationFrame(() => {
-            domCheckRafId = 0
-            checkQueued = false
-            lastCheckTime = performance.now()
-            const state = runMountCheck()
-            if (performance.now() >= forceWatchUntil && state === 'docked') {
-              stopObserver()
-            }
-          })
-        }, delay)
-      })
-
-      function onRouteOrWake(windowMs = OBSERVER_WINDOW_MS, force = false) {
-        const hrefChanged = location.href !== lastHref
-        if (hrefChanged) {
-          lastHref = location.href
-          cancelUploadIdle()
-        }
-        const needForce = force || hrefChanged
-        const state = runMountCheck()
-        if (needForce || state !== 'docked') startWatchWindow(windowMs, needForce)
-      }
-
-      function startSweep() {
-        if (sweepTimer) return
-        sweepTimer = setInterval(() => {
-          if (document.visibilityState !== 'visible') return
-          if (location.href !== lastHref) {
-            onRouteOrWake(OBSERVER_WINDOW_MS, true)
-            return
-          }
-          const state = runMountCheck()
-          if (state !== 'docked') startWatchWindow(OBSERVER_WINDOW_MS, false)
-        }, SWEEP_MS)
-      }
-
-      function stopSweep() {
-        if (sweepTimer) {
-          clearInterval(sweepTimer)
-          sweepTimer = null
-        }
-      }
-
-      window.addEventListener(DOCK_SYNC_EVENT, scheduleDockSync)
-      window.addEventListener('resize', scheduleDockSync)
-      window.addEventListener('scroll', scheduleDockSync, { passive: true })
-      document.addEventListener(
-        'focusin',
-        (e) => {
-          if (!isEventFromHost(e)) scheduleDockSync()
-        },
-        true
-      )
-      document.addEventListener(
-        'transitionend',
-        (e) => {
-          const target = e.target
-          if (!observedComposerBox || !isElement(target) || isEventFromHost(e)) return
-          if (target === observedComposerBox || target.contains(observedComposerBox)) scheduleDockSync()
-        },
-        true
-      )
-      document.addEventListener(
-        'keydown',
-        (e) => {
-          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !isEventFromHost(e)) {
-            onRouteOrWake(2500, true)
-          }
-        },
-        true
-      )
-
-      try {
-        const nav = rawWin?.navigation || window.navigation
-        if (nav && typeof nav.addEventListener === 'function') {
-          nav.addEventListener('navigatesuccess', () => onRouteOrWake(OBSERVER_WINDOW_MS, true))
-        }
-      } catch {}
-
-      document.addEventListener(
-        'click',
-        (e) => {
-          const target = e.target
-          if (!isElement(target) || isEventFromHost(e)) return
-          if (!target.closest('a[href], [role="link"], nav button, aside button, header button')) return
-          clearRouteClickTimers()
-          for (const ms of [120, 360, 750]) {
-            routeClickTimers.push(
-              setTimeout(() => {
-                onRouteOrWake(OBSERVER_WINDOW_MS, ms === 120)
-              }, ms)
-            )
-          }
-        },
-        true
-      )
-
-      for (const evtName of ['pagehide', 'beforeunload']) {
-        window.addEventListener(
-          evtName,
-          () => {
-            cancelUploadIdle()
-            clearAllResiduals()
-            stopObserver()
-            watchComposerBox(null)
-            stopSweep()
-            panelApi?.stopThemeWatch?.()
-          },
-          true
-        )
-      }
-
-      for (const evtName of ['pageshow', 'popstate', 'hashchange']) {
-        window.addEventListener(
-          evtName,
-          () => {
-            if (!busy) clearAllResiduals()
-            startSweep()
-            panelApi?.startThemeWatch?.()
-            panelApi?.refreshTheme?.()
-            onRouteOrWake(OBSERVER_WINDOW_MS, true)
-          },
-          true
-        )
-      }
-
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-          if (!busy) clearAllResiduals()
-          startSweep()
-          panelApi?.startThemeWatch?.()
-          panelApi?.refreshTheme?.()
-          onRouteOrWake(OBSERVER_WINDOW_MS)
-        } else {
-          stopObserver()
-          watchComposerBox(null)
-          stopSweep()
-          panelApi?.stopThemeWatch?.()
-        }
-      })
-
-      startSweep()
-      onRouteOrWake(8000, true)
-      requestAnimationFrame(syncComposerDock)
-    } catch (err) {
-      console.error('[PasteAsFile] 按钮磁吸定位初始化失败:', err)
-    }
-
-    // ----------------------------------------------------------------
-    // 快捷键与原生 Paste 拦截通道
-    // ----------------------------------------------------------------
-    let armUntil = 0 // 窗口内到达的原生 paste 由「借道」分支消费
-    let swallowUntil = 0 // 已程序化处理过，迟到的原生 paste 只吞掉、不重复上传
-    let armTimer = null
-
-    function disarmNativePaste() {
-      armUntil = 0
-      if (armTimer) {
-        clearTimeout(armTimer)
-        armTimer = null
-      }
-    }
-
-    function isEventFromHost(e) {
-      if (!host) return false
-      if (e.target === host || e.target === unwrap(host)) return true
-      try {
-        if (e.composedPath) {
-          const path = e.composedPath()
-          if (path.includes(host) || path.includes(unwrap(host))) return true
-        }
-      } catch {}
-      return isNode(e.target) && host.contains(e.target)
-    }
-
-    // 仅当 BlockClip 宿主存在且明确开启了「聊天框粘贴自动转附件」时，才将 BlockClip 文本交由其自动接管
-    function isBlockClipAutoInterceptEnabled() {
-      const bcHost = document.getElementById(BLOCKCLIP_HOST_ID)
-      return Boolean(bcHost && bcHost.dataset.bcAutoIntercept === '1')
-    }
-
-    const BLOCKCLIP_FILE_HEADER_RE = /^File:\s*(.+?)(?:\s*\((lines?\s*[\d\s,-]+)\))?\s*$/i
-    const BLOCKCLIP_FENCE_START_RE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/
-    const BLOCKCLIP_SINGLE_FILE_MIN_CHARS = 4096
-
-    function matchBlockClipFenceStart(line) {
-      if (!line) return null
-      const m = line.match(BLOCKCLIP_FENCE_START_RE)
-      if (!m) return null
-      const fenceStr = m[1]
-      const infoStr = (m[2] || '').trim()
-      if (fenceStr[0] === '`' && infoStr.includes('`')) return null
-      return { fenceChar: fenceStr[0], fenceLen: fenceStr.length }
-    }
-
-    function normalizeBlockClipPath(filePath) {
-      if (!filePath) return ''
-      let normalized = String(filePath).trim()
-      if (
-        normalized.length >= 2 &&
-        normalized[0] === normalized[normalized.length - 1] &&
-        (normalized[0] === '`' || normalized[0] === '"' || normalized[0] === "'")
-      ) {
-        normalized = normalized.slice(1, -1).trim()
-      }
-      normalized = normalized.replace(/\\/g, '/').replace(/^[a-zA-Z]:\/+/, '')
-      const segments = []
-      for (const rawSeg of normalized.split('/')) {
-        const seg = rawSeg.trim()
-        if (!seg || seg === '.') continue
-        if (seg === '..') {
-          if (segments.length > 0) segments.pop()
-          continue
-        }
-        const cleaned = seg.replace(/[\p{Cc}<>:"|?*]/gu, '_')
-        if (cleaned && cleaned !== '.' && cleaned !== '..') segments.push(cleaned)
-      }
-      return segments.join('/')
-    }
-
-    // 与 BlockClip ChatGPT 版的 estimateBlockClipForChat 保持同源的 64KB 围栏感知判定，
-    // 确保双脚本粘贴分工零裂缝（不会出现双方同时放行或同时拦截）
-    function looksLikeBlockClipText(text) {
-      if (!text || text.length < 24) return false
-      const sample = text.length > 65536 ? text.slice(0, 65536) : text
-      if (!/file:/i.test(sample)) return false
-      const clean = (sample.charCodeAt(0) === 0xfeff ? sample.slice(1) : sample).replace(/\r\n?/g, '\n')
-      if (!/^ {0,3}(`{3,}|~{3,})/m.test(clean)) return false
-
-      const lines = clean.split('\n')
-      const uniquePaths = new Set()
-      let headerCount = 0
-      let fencedHeaderCount = 0
-      let hasPendingHeader = false
-      let inFence = false
-      let fenceEndRe = null
-      let firstNonEmptyLine = null
-
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i]
-        if (firstNonEmptyLine === null && line.trim() !== '') firstNonEmptyLine = line
-
-        if (inFence) {
-          if (fenceEndRe?.test(line)) {
-            inFence = false
-            fenceEndRe = null
-          }
-          continue
-        }
-
-        const fileMatch = line.match(BLOCKCLIP_FILE_HEADER_RE)
-        if (fileMatch) {
-          headerCount++
-          hasPendingHeader = true
-          const p = normalizeBlockClipPath(fileMatch[1])
-          if (p) uniquePaths.add(p)
-          continue
-        }
-
-        const fence = matchBlockClipFenceStart(line)
-        if (fence) {
-          if (hasPendingHeader) {
-            fencedHeaderCount++
-            hasPendingHeader = false
-          }
-          inFence = true
-          fenceEndRe = new RegExp(`^ {0,3}${fence.fenceChar}{${fence.fenceLen},}\\s*$`)
-          continue
-        }
-
-        if (hasPendingHeader && line.trim() === '---') {
-          let upcoming = null
-          for (let j = i + 1; j < lines.length; j++) {
-            if (lines[j].trim() !== '') {
-              upcoming = lines[j]
-              break
-            }
-          }
-          if (!matchBlockClipFenceStart(upcoming)) hasPendingHeader = false
-        }
-      }
-
-      if (headerCount >= 2 && uniquePaths.size >= 1 && fencedHeaderCount >= 1) {
-        return true
-      }
-
-      if (
-        headerCount === 1 &&
-        uniquePaths.size === 1 &&
-        fencedHeaderCount === 1 &&
-        text.length >= BLOCKCLIP_SINGLE_FILE_MIN_CHARS &&
-        firstNonEmptyLine &&
-        BLOCKCLIP_FILE_HEADER_RE.test(firstNonEmptyLine)
-      ) {
-        return true
-      }
-
-      return false
-    }
-
-    function isEditableElement(el) {
-      if (!isElement(el)) return false
-      const tag = el.tagName
-      if (tag === 'TEXTAREA') return !el.disabled && !el.readOnly
-      if (tag === 'INPUT') {
-        const type = (el.type || 'text').toLowerCase()
-        return (
-          !el.disabled && !el.readOnly && ['text', 'search', 'url', 'tel', 'email', 'password', 'number'].includes(type)
-        )
-      }
-      return Boolean(el.isContentEditable)
-    }
-
-    // 剪贴板里是否带真实文件（截图 / 本地文件），这类粘贴必须放行给原生逻辑
-    function clipboardHasFile(cd) {
-      if (!cd) return false
-      try {
-        if (cd.files && cd.files.length > 0) return true
-        if (cd.items) {
-          for (const item of Array.from(cd.items)) {
-            if (item && item.kind === 'file') return true
-          }
-        }
-      } catch {}
-      return false
-    }
-
-    window.addEventListener('blur', disarmNativePaste, true)
-
-    window.addEventListener(
-      'paste',
-      (e) => {
-        if (isDispatchingSynthetic) return
-        if (isEventFromHost(e)) return
-
-        // 情况 0：迟到事件，只吞不处理（[FIX-05] 防止 120ms 竞态把同一份文本粘进输入框）
-        if (e.isTrusted && performance.now() < swallowUntil) {
-          // [FIX-33] 带文件的粘贴（截图/本地文件）永远放行；吞掉一次后立刻关窗
-          if (clipboardHasFile(e.clipboardData)) {
-            swallowUntil = 0
-            return
-          }
-          swallowUntil = 0
-          e.preventDefault()
-          e.stopPropagation()
-          e.stopImmediatePropagation()
-          return
-        }
-
-        // 情况 1：Ctrl+Shift+V 借道原生 paste 免弹窗秒传
-        if (e.isTrusted && performance.now() < armUntil) {
-          disarmNativePaste()
-          const cd = e.clipboardData
-          const text = cd ? cd.getData('text/plain') : ''
-          if (clipboardHasFile(cd) && !text.trim()) return // 纯截图 / 本地文件放行
-
-          e.preventDefault()
-          e.stopPropagation()
-          e.stopImmediatePropagation()
-
-          attachTextAsFile(text)
-          return
-        }
-
-        // 情况 2：原生粘贴超长文本自动转附件（仅当焦点在主输入框内）
-        if (!config.autoIntercept || !e.isTrusted) return
-        const cd = e.clipboardData
-        if (!cd) return
-
-        const text = cd.getData('text/plain')
-        if (!text || text.length < config.threshold) return
-
-        // 仅当 BlockClip 已开启「聊天框粘贴自动转附件」且文本为 BlockClip 格式时放行，避免双放行导致长文糊进输入框
-        if (isBlockClipAutoInterceptEnabled() && looksLikeBlockClipText(text)) return
-
-        const editor = SITE.findEditor()
-        if (!editor) return
-
-        const active = document.activeElement
-        const target = e.target
-        let inPath = false
-        try {
-          inPath = Boolean(e.composedPath?.().includes(editor))
-        } catch {}
-        const inEditor =
-          editor === active ||
-          editor === target ||
-          inPath ||
-          (active && editor.contains(active)) ||
-          (isNode(target) && editor.contains(target))
-        if (!inEditor) return
-
-        // [FIX-07] 正忙时不拦截，否则会 preventDefault 之后又无处理，直接吞掉用户的粘贴
-        if (busy) return
-
-        e.preventDefault()
-        e.stopPropagation()
-        e.stopImmediatePropagation()
-
-        attachTextAsFile(text, {
-          editorOverride: editor,
-          silent: true,
-          onSuccess: (finalName) => {
-            notify(`⚡ 已自动将 ${text.length.toLocaleString()} 字长文转为附件：${finalName}`)
-          }
-        })
-      },
-      true
-    )
-
-    window.addEventListener(
-      'keydown',
-      (e) => {
-        if (e.repeat) return
-        // [FIX-11] 输入法组合态下所有快捷键让行，避免 Esc 取消候选词时误关面板
-        if (e.isComposing || e.keyCode === 229) return
-
-        // Alt + T：开关面板
-        if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyT') {
-          if (!panelApi) return
-          e.preventDefault()
-          e.stopPropagation()
-          if (panelApi.isPanelOpen()) panelApi.closePanel()
-          else panelApi.openPanel()
-          return
-        }
-
-        // Esc 关闭面板（下拉框展开时不抢）
-        if (e.key === 'Escape' && panelApi && panelApi.isPanelOpen()) {
-          const active = deepActiveElement()
-          if (isElement(active) && active.tagName === 'SELECT') return
-          e.preventDefault()
-          e.stopPropagation()
-          panelApi.closePanel()
-          return
-        }
-
-        // 面板内部的按键交给面板自己处理（粘贴/全选等）
-        if (isEventFromHost(e)) return
-
-        const isV = (e.key && e.key.toLowerCase() === 'v') || e.code === 'KeyV'
-        if (!isV) return
-
-        // [FIX-34][FIX-49] 先校验修饰键组合再查 DOM，避免普通输入字母 v 触发全页扫描与强制重排；
-        // 非 macOS 只认 Ctrl（Win+Shift+V 是系统快捷键，不产生原生 paste）；
-        // macOS 上 Cmd/Ctrl 都接受，因为 mac 走剪贴板 API，不依赖原生 paste
-        const isTriggerCombo = IS_MAC
-          ? (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey
-          : e.ctrlKey && !e.metaKey && e.shiftKey && !e.altKey
-        const isAltShiftV = e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey
-        if (!isTriggerCombo && !isAltShiftV) return
-
-        const editor = SITE.findEditor()
-        if (!editor) return
-
-        // 焦点在其他输入框（搜索框、重命名框等）时不劫持快捷键
-        const active = document.activeElement
-        if (
-          active &&
-          active !== document.body &&
-          active !== editor &&
-          !editor.contains(active) &&
-          isEditableElement(active)
-        ) {
-          return
-        }
-
-        if (!isTriggerCombo) {
-          // Alt+Shift+V：主动读取剪贴板
-          e.preventDefault()
-          e.stopPropagation()
-          triggerActivePasteAsFile()
-          return
-        }
-
-        // [FIX-05] macOS 上 Ctrl/Cmd+Shift+V 不会产生原生 paste 事件，
-        // 「借道」思路在 mac 上必然白等，直接走剪贴板 API
-        if (IS_MAC) {
-          e.preventDefault()
-          e.stopPropagation()
-          e.stopImmediatePropagation()
-          triggerActivePasteAsFile()
-          return
-        }
-
         if (document.activeElement !== editor) {
           try {
-            editor.focus({ preventScroll: true })
-          } catch {}
-        }
-        e.stopPropagation()
-        e.stopImmediatePropagation()
-
-        disarmNativePaste()
-        armUntil = performance.now() + 250
-        armTimer = setTimeout(() => {
-          if (armUntil > 0) {
-            disarmNativePaste()
-            // [FIX-33] 已程序化处理，把随后可能迟到的原生 paste 吞掉，窗口收到 400ms
-            swallowUntil = performance.now() + 400
-            triggerActivePasteAsFile()
+            editor.focus({ preventScroll: true });
+          } catch {
+            editor.focus?.();
           }
-        }, 120)
+          await nextFrame();
+        }
+        const { fileName, timeStem } = makeFileName(text, customName, ext, { smartName: config.smartName });
+        const scope = site.findUploadScope(editor);
+        const success = (prefix) => {
+          if (!silent) {
+            const msg = prefix ? `${prefix} ${texts.attached}：${fileName}` : `${texts.attached}：${fileName}`;
+            notify(msg);
+          }
+          if (typeof onSuccess === "function") onSuccess(fileName);
+          if (!silent) watchUploadIdle(scope, fileName);
+          return true;
+        };
+        const runStrategy = async (name, timeout) => {
+          const waiter = waitForAttachment({
+            scope,
+            fileName,
+            timeStem,
+            timeoutMs: timeout,
+            editor,
+            host,
+            dockBtn,
+            buttonId,
+            blockClipHostId,
+            blockClipBtnId,
+            previewSelector,
+            progressSelector,
+            useGlobalObserver,
+            useNameToken
+          });
+          let result = { ok: false, release: noop };
+          if (name === "input") {
+            result = dispatchFileInputText(text, fileName, scope, {
+              residuals,
+              useScoring: useFileInputScoring,
+              events: fileInputEvents
+            });
+          } else if (name === "paste") {
+            result = dispatchPasteText(editor, text, fileName, {
+              residuals,
+              onBeforeDispatch: () => {
+                isDispatchingSynthetic = true;
+              },
+              onAfterDispatch: () => {
+                isDispatchingSynthetic = false;
+              }
+            });
+          } else {
+            result = dispatchDropText(site.findDropTarget(editor), text, fileName, { residuals });
+          }
+          if (!result.ok) {
+            waiter.cancel();
+            return false;
+          }
+          residuals.scheduleRelease(result.release, releaseDelayFor(name));
+          return await waiter.promise;
+        };
+        if (config.uploadMode !== "auto") {
+          const mode = config.uploadMode;
+          const ok = await runStrategy(mode, singleModeVerifyMs);
+          if (!ok) return failure();
+          const prefix = mode === "drop" ? "🖱️" : mode === "input" ? "📎" : "⚡";
+          return success(prefix);
+        }
+        const order = [preferredStrategy, ...strategyOrder.filter((k) => k !== preferredStrategy)];
+        for (let i = 0; i < order.length; i++) {
+          const name = order[i];
+          const timeout = i === 0 ? primaryTimeoutMs : fallbackTimeoutMs;
+          if (await runStrategy(name, timeout)) {
+            preferredStrategy = name;
+            if (config.lastStrategy !== name) {
+              config.lastStrategy = name;
+              saveConfig();
+            }
+            const prefix = enableUploadIdleWatch ? name === "drop" ? "🖱️" : name === "input" ? "📎" : "⚡" : "";
+            return success(prefix);
+          }
+        }
+        return failure();
+      } catch (err) {
+        console.error("[PasteAsFile] 附件投递异常:", err);
+        return failure();
+      } finally {
+        busy = false;
+        setBtnBusy(false);
+      }
+    }
+    async function triggerActivePasteAsFile(customName = "", onSuccess = null, onFail = null) {
+      if (!acquireLock()) return;
+      const editor = site.findEditor();
+      if (!editor) {
+        busy = false;
+        notify(texts.noEditor, "error");
+        return;
+      }
+      setBtnBusy(true);
+      let text;
+      try {
+        const result = await readClipboardActive({ detectSlowPrompt: IS_FIREFOX && !ffTipShown });
+        text = result.text;
+        if (result.slowPrompt && IS_FIREFOX && !ffTipShown) {
+          ffTipShown = true;
+          notify(texts.ffTip, "info", 4200);
+        }
+      } catch {
+        busy = false;
+        setBtnBusy(false);
+        notify(texts.denied, "error", 3600);
+        return;
+      }
+      await attachTextAsFile(text, { editorOverride: editor, customName, onSuccess, onFail, lockHeld: true });
+    }
+    function detectDark() {
+      return isPageDark(themeOptions);
+    }
+    function createFloatingPanel() {
+      host = h("div", {
+        id: hostId,
+        style: { position: "fixed", zIndex: "2147483645", top: "0", left: "0" }
+      });
+      const mountParent = document.body || document.documentElement;
+      if (!mountParent) return null;
+      mountParent.appendChild(host);
+      const shadow = host.attachShadow({ mode: "open" });
+      hostShadow = shadow;
+      const cssText = [
+        '* { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }',
+        "button { transition: opacity 0.15s ease, background-color 0.15s ease; }",
+        "button:hover { opacity: 0.92; }",
+        `.txt-dock-tab { position: fixed; margin: 0; background: ${accent}; color: #ffffff; border: 1px solid rgba(255,255,255,0.24); font-size: 11px; font-weight: 700; letter-spacing: 1px; line-height: 1; cursor: grab; user-select: none; touch-action: none; opacity: 0.72; box-shadow: 0 2px 10px rgba(0,0,0,0.24); transition: transform 0.14s ease, opacity 0.14s ease, border-radius 0.14s ease; }`,
+        ".txt-dock-tab:hover, .txt-dock-tab:focus-visible { opacity: 1; outline: none; }",
+        '.txt-dock-tab[data-edge="right"] { writing-mode: vertical-rl; padding: 7px 4px; border-right: none; border-radius: 6px 0 0 6px; transform: translate(calc(100% - 7px), -50%); }',
+        '.txt-dock-tab[data-edge="right"]:hover, .txt-dock-tab[data-edge="right"]:focus-visible { transform: translate(0, -50%); }',
+        '.txt-dock-tab[data-edge="left"] { writing-mode: vertical-rl; padding: 7px 4px; border-left: none; border-radius: 0 6px 6px 0; transform: translate(calc(-100% + 7px), -50%); }',
+        '.txt-dock-tab[data-edge="left"]:hover, .txt-dock-tab[data-edge="left"]:focus-visible { transform: translate(0, -50%); }',
+        '.txt-dock-tab[data-edge="top"] { writing-mode: horizontal-tb; padding: 4px 8px; border-top: none; border-radius: 0 0 6px 6px; transform: translate(-50%, calc(-100% + 7px)); }',
+        '.txt-dock-tab[data-edge="top"]:hover, .txt-dock-tab[data-edge="top"]:focus-visible { transform: translate(-50%, 0); }',
+        '.txt-dock-tab[data-edge="bottom"] { writing-mode: horizontal-tb; padding: 4px 8px; border-bottom: none; border-radius: 6px 6px 0 0; transform: translate(-50%, calc(100% - 7px)); }',
+        '.txt-dock-tab[data-edge="bottom"]:hover, .txt-dock-tab[data-edge="bottom"]:focus-visible { transform: translate(-50%, 0); }',
+        ".txt-dock-tab.dragging { cursor: grabbing; opacity: 1; transition: none; border: 1px solid rgba(255,255,255,0.34); border-radius: 6px; transform: translate(-50%, -50%) !important; }",
+        `.txt-composer-dock-btn { position: fixed; top: 0; left: 0; margin: 0; display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px; border-radius: 999px; background: rgba(38, 38, 42, 0.86); color: #f4f4f5; border: 1px solid rgba(255, 255, 255, 0.16); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; cursor: pointer; user-select: none; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22); z-index: ${dockZIndex}; opacity: 0.92; transition: opacity 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, visibility 0.14s ease; }`,
+        ':host([data-theme="light"]) .txt-composer-dock-btn { background: rgba(255, 255, 255, 0.9); color: #18181b; border-color: rgba(15, 23, 42, 0.14); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08); }',
+        ".txt-composer-dock-btn:hover { opacity: 1; background: rgba(56, 56, 62, 0.94); border-color: rgba(255, 255, 255, 0.3); }",
+        ':host([data-theme="light"]) .txt-composer-dock-btn:hover { background: rgba(244, 244, 245, 0.98); border-color: rgba(15, 23, 42, 0.28); }',
+        ".txt-composer-dock-btn.busy { opacity: 0.5; cursor: progress; }",
+        ".txt-composer-dock-btn.hidden { opacity: 0; visibility: hidden; pointer-events: none; }"
+      ].join("\n");
+      let styleInjected = false;
+      try {
+        if (typeof CSSStyleSheet === "function" && "adoptedStyleSheets" in shadow) {
+          const sheet = new CSSStyleSheet();
+          sheet.replaceSync(cssText);
+          shadow.adoptedStyleSheets = [sheet];
+          styleInjected = true;
+        }
+      } catch {
+      }
+      if (!styleInjected) {
+        const styleEl = document.createElement("style");
+        styleEl.textContent = cssText;
+        shadow.appendChild(styleEl);
+      }
+      dockBtn = h("button", {
+        id: buttonId,
+        type: "button",
+        className: "txt-composer-dock-btn hidden",
+        text: texts.label,
+        title: texts.tooltip,
+        "aria-label": texts.tooltip
+      });
+      dockBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerActivePasteAsFile();
+      });
+      shadow.appendChild(dockBtn);
+      const toggleBtn = h("button", {
+        type: "button",
+        className: "txt-dock-tab",
+        text: "TXT",
+        title: "单击打开转文件面板 (Alt+T) | 拖动可吸附四边任意位置",
+        "aria-label": "打开转文件助手面板"
+      });
+      const panel = h("div", {
+        style: {
+          position: "fixed",
+          width: "360px",
+          maxWidth: "calc(100vw - 24px)",
+          borderRadius: "12px",
+          boxShadow: "0 8px 32px rgba(0,0,0,0.32)",
+          display: "none",
+          flexDirection: "column",
+          overflow: "hidden"
+        }
+      });
+      const titleWrap = h(
+        "span",
+        {
+          style: { fontSize: "14px", fontWeight: "600", display: "inline-flex", alignItems: "center", gap: "6px" }
+        },
+        [
+          panelTitle,
+          h("small", { text: panelVersion, style: { fontWeight: "normal", fontSize: "11px", opacity: "0.7" } })
+        ]
+      );
+      const closeBtn = h("button", {
+        type: "button",
+        text: "✕",
+        title: "关闭 (Esc)",
+        style: {
+          background: "none",
+          border: "none",
+          fontSize: "15px",
+          cursor: "pointer",
+          padding: "0 4px",
+          lineHeight: "1"
+        }
+      });
+      const header = h(
+        "div",
+        {
+          style: {
+            padding: "12px 14px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            borderBottom: "1px solid transparent"
+          }
+        },
+        [titleWrap, closeBtn]
+      );
+      const nameInput = h("input", {
+        type: "text",
+        placeholder: "自定义文件名 (留空智能提取首行)",
+        style: {
+          flex: "1",
+          minWidth: "0",
+          padding: "7px 10px",
+          fontSize: "13px",
+          borderRadius: "6px",
+          outline: "none"
+        }
+      });
+      const extSelect = h(
+        "select",
+        {
+          title: "文件扩展名",
+          style: {
+            width: "76px",
+            padding: "7px 4px",
+            fontSize: "13px",
+            borderRadius: "6px",
+            outline: "none",
+            cursor: "pointer"
+          }
+        },
+        EXTS.map((ext) => h("option", { value: ext, text: ext }))
+      );
+      extSelect.value = config.ext;
+      const nameRow = h("div", { style: { display: "flex", gap: "8px" } }, [nameInput, extSelect]);
+      const textarea = h("textarea", {
+        placeholder: "在此粘贴长文本、代码、日志… (Ctrl+Enter 快捷提交)",
+        style: {
+          width: "100%",
+          height: "148px",
+          resize: "vertical",
+          padding: "10px",
+          fontSize: "13px",
+          lineHeight: "1.45",
+          borderRadius: "6px",
+          outline: "none",
+          fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+        }
+      });
+      const statsText = h("span", { text: "0 字符 · 0 行 · 0 B" });
+      const smartCheckbox = h("input", {
+        type: "checkbox",
+        checked: config.smartName,
+        style: { cursor: "pointer", margin: "0" }
+      });
+      const smartLabel = h(
+        "label",
+        {
+          title: "未填自定义文件名时，自动提取正文首行作为文件名",
+          style: { display: "inline-flex", alignItems: "center", gap: "4px", cursor: "pointer", userSelect: "none" }
+        },
+        [smartCheckbox, h("span", { text: "首行智能命名" })]
+      );
+      const metaRow = h(
+        "div",
+        {
+          style: { display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "11.5px" }
+        },
+        [statsText, smartLabel]
+      );
+      const segContainer = h("div", {
+        style: { display: "flex", borderRadius: "6px", padding: "2px", gap: "2px" }
+      });
+      const modeButtons = modeMeta.map((m) => {
+        const btn = h("button", {
+          type: "button",
+          text: m.label,
+          title: m.tip,
+          "data-mode": m.id,
+          style: {
+            flex: "1",
+            padding: "5px 4px",
+            fontSize: "11.5px",
+            fontWeight: "500",
+            border: "none",
+            borderRadius: "4px",
+            cursor: "pointer"
+          }
+        });
+        segContainer.appendChild(btn);
+        return btn;
+      });
+      const autoCheckbox = h("input", {
+        type: "checkbox",
+        checked: config.autoIntercept,
+        style: { cursor: "pointer", margin: "0" }
+      });
+      const autoLabel = h(
+        "label",
+        {
+          style: {
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "5px",
+            cursor: "pointer",
+            userSelect: "none",
+            fontSize: "12px"
+          }
+        },
+        [autoCheckbox, h("span", { text: "网页原生粘贴超长自动转附件" })]
+      );
+      const thresholdInput = h("input", {
+        type: "number",
+        min: String(MIN_AUTO_THRESHOLD),
+        max: String(MAX_AUTO_THRESHOLD),
+        step: "500",
+        value: String(config.threshold),
+        style: {
+          width: "66px",
+          padding: "2px 5px",
+          fontSize: "11.5px",
+          borderRadius: "4px",
+          outline: "none",
+          textAlign: "center"
+        }
+      });
+      const thresholdWrap = h(
+        "span",
+        {
+          style: { display: "inline-flex", alignItems: "center", gap: "4px", fontSize: "11.5px" }
+        },
+        [">", thresholdInput, "字"]
+      );
+      const autoRow = h(
+        "div",
+        {
+          title: autoRowTooltip,
+          style: { display: "flex", alignItems: "center", justifyContent: "space-between" }
+        },
+        [autoLabel, thresholdWrap]
+      );
+      const settingsBox = h(
+        "div",
+        {
+          style: {
+            display: "flex",
+            flexDirection: "column",
+            gap: "8px",
+            padding: "8px 10px",
+            borderRadius: "8px"
+          }
+        },
+        [segContainer, autoRow]
+      );
+      const clipBtn = h("button", {
+        type: "button",
+        text: "读取剪贴板秒传",
+        title: "快捷键: Ctrl+Shift+V / Alt+Shift+V",
+        style: {
+          flex: "1",
+          padding: "8px 10px",
+          fontSize: "12.5px",
+          fontWeight: "600",
+          borderRadius: "6px",
+          cursor: "pointer"
+        }
+      });
+      const dropBtn = h("button", {
+        type: "button",
+        text: enableUploadIdleWatch ? "转为文件放入输入框" : "转为文件粘贴入框",
+        title: "快捷键: Ctrl + Enter",
+        style: {
+          flex: "1.4",
+          padding: "8px 10px",
+          fontSize: "13px",
+          fontWeight: "600",
+          color: "#ffffff",
+          backgroundColor: accent,
+          border: "none",
+          borderRadius: "6px",
+          cursor: "pointer"
+        }
+      });
+      const clearBtn = h("button", {
+        type: "button",
+        text: "清空",
+        style: {
+          padding: "8px 10px",
+          fontSize: "12.5px",
+          borderRadius: "6px",
+          cursor: "pointer"
+        }
+      });
+      const btnRow = h("div", { style: { display: "flex", gap: "8px" } }, [clipBtn, dropBtn, clearBtn]);
+      const statusDiv = h("div", {
+        style: { fontSize: "12px", minHeight: "16px", lineHeight: "1.3" }
+      });
+      const body = h(
+        "div",
+        {
+          style: { padding: "12px 14px", display: "flex", flexDirection: "column", gap: "10px" }
+        },
+        [nameRow, textarea, metaRow, settingsBox, btnRow, statusDiv]
+      );
+      panel.appendChild(header);
+      panel.appendChild(body);
+      shadow.appendChild(toggleBtn);
+      shadow.appendChild(panel);
+      let lastAppliedDark = null;
+      function applyTheme() {
+        const dark = detectDark();
+        lastAppliedDark = dark;
+        host.dataset.theme = dark ? "dark" : "light";
+        const bgPanel = dark ? darkPalette.panel : "#ffffff";
+        const bgSubtle = dark ? darkPalette.subtle : "#f4f4f5";
+        const bgInput = dark ? darkPalette.input : "#fafafa";
+        const textMain = dark ? "#f4f4f5" : "#18181b";
+        const textMuted = dark ? "#a1a1aa" : "#71717a";
+        const borderCol = dark ? "#3f3f46" : "#e4e4e7";
+        const borderIn = dark ? "#52525b" : "#d4d4d8";
+        const segBg = dark ? darkPalette.segBg : "#e4e4e7";
+        const segActive = dark ? "#3f3f46" : "#ffffff";
+        panel.style.backgroundColor = bgPanel;
+        panel.style.color = textMain;
+        panel.style.border = `1px solid ${borderCol}`;
+        panel.style.colorScheme = dark ? "dark" : "light";
+        closeBtn.style.color = textMuted;
+        header.style.borderBottomColor = borderCol;
+        [nameInput, extSelect, textarea, thresholdInput].forEach((el) => {
+          el.style.backgroundColor = bgInput;
+          el.style.color = textMain;
+          el.style.border = `1px solid ${borderIn}`;
+        });
+        metaRow.style.color = textMuted;
+        settingsBox.style.backgroundColor = bgSubtle;
+        settingsBox.style.border = `1px solid ${borderCol}`;
+        segContainer.style.backgroundColor = segBg;
+        modeButtons.forEach((b) => {
+          const active = b.dataset.mode === config.uploadMode;
+          b.style.backgroundColor = active ? segActive : "transparent";
+          b.style.color = active ? textMain : textMuted;
+          b.style.boxShadow = active ? "0 1px 3px rgba(0,0,0,0.18)" : "none";
+        });
+        [clipBtn, clearBtn].forEach((b) => {
+          b.style.backgroundColor = bgSubtle;
+          b.style.color = textMain;
+          b.style.border = `1px solid ${borderIn}`;
+        });
+      }
+      function updateModeUI() {
+        dropBtn.textContent = config.uploadMode === "drop" ? "转为文件拖入框内" : config.uploadMode === "input" ? "写入文件框上传" : enableUploadIdleWatch ? "转为文件放入输入框" : "转为文件粘贴入框";
+        applyTheme();
+      }
+      function setStatus(msg, isError = false) {
+        statusDiv.style.color = isError ? "#ef4444" : accent;
+        statusDiv.textContent = msg;
+      }
+      let statsRafId = 0;
+      function updateStats() {
+        const val = textarea.value;
+        const chars = val.length;
+        const lines = countLinesFast(val);
+        const bytes = utf8ByteLength(val);
+        statsText.textContent = `${chars.toLocaleString()} 字符 · ${lines.toLocaleString()} 行 · ${formatBytes(bytes)}`;
+      }
+      function scheduleStatsUpdate() {
+        if (statsRafId) return;
+        statsRafId = requestAnimationFrame(() => {
+          statsRafId = 0;
+          updateStats();
+        });
+      }
+      let autoCloseTimer = null;
+      const clearAutoClose = () => {
+        if (autoCloseTimer) {
+          clearTimeout(autoCloseTimer);
+          autoCloseTimer = null;
+        }
+      };
+      function syncDockTab() {
+        applyDockTabPosition(toggleBtn, config.btnEdge, config.btnPosPct, 12);
+      }
+      function syncPanelPos() {
+        positionPanelNearDock(panel, {
+          edge: config.btnEdge,
+          posPct: config.btnPosPct,
+          marginPx: 14,
+          defaultWidth: 360,
+          defaultHeight: 410
+        });
+      }
+      function isPanelOpen() {
+        return panel.style.display !== "none";
+      }
+      function openPanel() {
+        clearAutoClose();
+        applyTheme();
+        panel.style.display = "flex";
+        syncPanelPos();
+        updateStats();
+        textarea.focus();
+      }
+      function closePanel() {
+        clearAutoClose();
+        panel.style.display = "none";
+      }
+      let resizeRafId = 0;
+      window.addEventListener("resize", () => {
+        if (resizeRafId) return;
+        resizeRafId = requestAnimationFrame(() => {
+          resizeRafId = 0;
+          if (!toggleBtn.classList.contains("dragging")) syncDockTab();
+          if (isPanelOpen()) syncPanelPos();
+        });
+      });
+      ["paste", "keydown", "keyup", "input"].forEach((evtName) => {
+        panel.addEventListener(evtName, (e) => e.stopPropagation(), false);
+      });
+      modeButtons.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          config.uploadMode = btn.dataset.mode;
+          if (config.uploadMode !== "auto") {
+            preferredStrategy = config.uploadMode;
+            config.lastStrategy = config.uploadMode;
+          }
+          updateModeUI();
+          saveConfig();
+        });
+      });
+      let suppressClickUntil = 0;
+      toggleBtn.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        const pointerId = e.pointerId;
+        const rect = toggleBtn.getBoundingClientRect();
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const startCenterX = rect.left + rect.width / 2;
+        const startCenterY = rect.top + rect.height / 2;
+        let curCenterX = startCenterX;
+        let curCenterY = startCenterY;
+        let moved = false;
+        let finished = false;
+        try {
+          toggleBtn.setPointerCapture(pointerId);
+        } catch {
+        }
+        const onMove = (ev) => {
+          if (ev.pointerId !== pointerId) return;
+          const dx = ev.clientX - startX;
+          const dy = ev.clientY - startY;
+          if (!moved && Math.hypot(dx, dy) > 6) {
+            moved = true;
+            toggleBtn.classList.add("dragging");
+            toggleBtn.style.right = "auto";
+            toggleBtn.style.bottom = "auto";
+          }
+          if (moved) {
+            const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+            const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+            curCenterX = Math.min(vw - 12, Math.max(12, startCenterX + dx));
+            curCenterY = Math.min(vh - 12, Math.max(12, startCenterY + dy));
+            toggleBtn.style.left = `${Math.round(curCenterX)}px`;
+            toggleBtn.style.top = `${Math.round(curCenterY)}px`;
+          }
+        };
+        const finish = (ev) => {
+          if (finished) return;
+          if (ev && ev.pointerId !== void 0 && ev.pointerId !== pointerId) return;
+          finished = true;
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", finish);
+          window.removeEventListener("pointercancel", finish);
+          window.removeEventListener("blur", finish);
+          try {
+            if (toggleBtn.hasPointerCapture?.(pointerId)) toggleBtn.releasePointerCapture(pointerId);
+          } catch {
+          }
+          if (moved) {
+            toggleBtn.classList.remove("dragging");
+            suppressClickUntil = performance.now() + 260;
+            const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+            const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+            const dists = [
+              { edge: "left", d: curCenterX },
+              { edge: "right", d: vw - curCenterX },
+              { edge: "top", d: curCenterY },
+              { edge: "bottom", d: vh - curCenterY }
+            ];
+            dists.sort((a, b) => a.d - b.d);
+            const nearest = dists[0].edge;
+            config.btnEdge = nearest;
+            config.btnPosPct = nearest === "left" || nearest === "right" ? clampPct(curCenterY / vh * 100, defaultConfig.btnPosPct) : clampPct(curCenterX / vw * 100, defaultConfig.btnPosPct);
+            syncDockTab();
+            if (isPanelOpen()) syncPanelPos();
+            saveConfig();
+          }
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", finish);
+        window.addEventListener("pointercancel", finish);
+        window.addEventListener("blur", finish);
+      });
+      toggleBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        if (performance.now() < suppressClickUntil) {
+          suppressClickUntil = 0;
+          return;
+        }
+        isPanelOpen() ? closePanel() : openPanel();
+      });
+      closeBtn.addEventListener("click", closePanel);
+      textarea.addEventListener("input", scheduleStatsUpdate);
+      extSelect.addEventListener("change", () => {
+        config.ext = extSelect.value;
+        saveConfig();
+      });
+      smartCheckbox.addEventListener("change", () => {
+        config.smartName = smartCheckbox.checked;
+        saveConfig();
+      });
+      autoCheckbox.addEventListener("change", () => {
+        config.autoIntercept = autoCheckbox.checked;
+        saveConfig();
+      });
+      thresholdInput.addEventListener("change", () => {
+        const val = parseInt(thresholdInput.value, 10);
+        config.threshold = Number.isFinite(val) && val >= MIN_AUTO_THRESHOLD ? Math.min(MAX_AUTO_THRESHOLD, val) : defaultConfig.threshold;
+        thresholdInput.value = String(config.threshold);
+        saveConfig();
+      });
+      clearBtn.addEventListener("click", () => {
+        textarea.value = "";
+        nameInput.value = "";
+        setStatus("");
+        updateStats();
+        textarea.focus();
+      });
+      dropBtn.addEventListener("click", async () => {
+        const content = textarea.value;
+        if (!content.trim()) {
+          setStatus("请先粘贴或输入内容。", true);
+          return;
+        }
+        setStatus("正在转为文件并上传…");
+        await attachTextAsFile(content, {
+          customName: nameInput.value,
+          ext: extSelect.value,
+          onSuccess: (fn) => {
+            setStatus(`✅ 已作为附件放入：${fn}`);
+            clearAutoClose();
+            autoCloseTimer = setTimeout(() => {
+              autoCloseTimer = null;
+              textarea.value = "";
+              nameInput.value = "";
+              setStatus("");
+              updateStats();
+              closePanel();
+            }, 550);
+          },
+          onFail: () => setStatus("投递失败，请尝试切换上方的投递模式。", true)
+        });
+      });
+      clipBtn.addEventListener("click", () => {
+        setStatus("正在读取剪贴板…");
+        triggerActivePasteAsFile(
+          nameInput.value,
+          (fn) => setStatus(`✅ 剪贴板已秒传：${fn}`),
+          () => setStatus("投递失败，请切换投递模式重试。", true)
+        );
+      });
+      panel.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          dropBtn.click();
+        }
+      });
+      let themeObserver = null;
+      let themeWatching = false;
+      const refreshTheme = () => {
+        if (lastAppliedDark !== null && detectDark() === lastAppliedDark) return;
+        applyTheme();
+      };
+      const startThemeWatch = () => {
+        if (themeWatching) return;
+        if (!themeObserver) themeObserver = new MutationObserver(refreshTheme);
+        themeWatching = true;
+        try {
+          themeObserver.observe(document.documentElement, {
+            attributes: true,
+            attributeFilter: themeAttributeFilter
+          });
+          if (document.body) {
+            themeObserver.observe(document.body, {
+              attributes: true,
+              attributeFilter: themeAttributeFilter
+            });
+          }
+        } catch {
+        }
+      };
+      const stopThemeWatch = () => {
+        if (!themeWatching) return;
+        themeWatching = false;
+        try {
+          themeObserver?.disconnect();
+        } catch {
+        }
+      };
+      try {
+        const mq = window.matchMedia("(prefers-color-scheme: dark)");
+        if (mq.addEventListener) mq.addEventListener("change", refreshTheme);
+        else if (mq.addListener) mq.addListener(refreshTheme);
+      } catch {
+      }
+      startThemeWatch();
+      updateModeUI();
+      syncDockTab();
+      return {
+        openPanel,
+        closePanel,
+        isPanelOpen,
+        refreshTheme,
+        startThemeWatch,
+        stopThemeWatch
+      };
+    }
+    const dockController = createComposerDockController({
+      getHost: () => host,
+      getDockBtn: () => dockBtn,
+      findEditor: () => site.findEditor(),
+      findComposerBox: (editor) => site.findComposerBox(editor),
+      computeDockPosition: (args) => {
+        const bcHost = document.getElementById(blockClipHostId);
+        const bcWidth = bcHost ? Number(bcHost.dataset.bcDockWidth) || 0 : 0;
+        return computeDockPosition({ ...args, bcWidth });
       },
-      true
-    )
+      shellSelectors,
+      parentDepth,
+      missingEditorGraceMs
+    });
+    function init() {
+      try {
+        panelApi = createFloatingPanel();
+      } catch (err) {
+        console.error("[PasteAsFile] 面板初始化失败:", err);
+      }
+      const lifecycle = createRouteLifecycle({
+        dock: dockController,
+        isEventFromHost: (e) => isEventFromHost(e, host),
+        sweepMs,
+        observerThrottleMs,
+        observerWindowMs,
+        onHrefChange: () => cancelUploadIdle(),
+        onPageHide: () => {
+          cancelUploadIdle();
+          residuals.clearAllResiduals();
+          panelApi?.stopThemeWatch?.();
+        },
+        onBeforeUnload: () => {
+          cancelUploadIdle();
+          residuals.clearAllResiduals();
+          panelApi?.stopThemeWatch?.();
+        },
+        onWake: () => {
+          if (!busy) residuals.clearAllResiduals();
+          panelApi?.startThemeWatch?.();
+          panelApi?.refreshTheme?.();
+        },
+        onSleep: () => {
+          panelApi?.stopThemeWatch?.();
+        }
+      });
+      window.addEventListener(dockSyncEvent, () => dockController.scheduleDockSync());
+      lifecycle.bindLifecycleEvents();
+      lifecycle.startSweep();
+      lifecycle.onRouteOrWake(observerWindowMs, true);
+      let nativePasteArmedUntil = 0;
+      let swallowUntil = 0;
+      let nativePasteFallbackTimer = null;
+      function disarmNativePaste() {
+        nativePasteArmedUntil = 0;
+        if (nativePasteFallbackTimer) {
+          clearTimeout(nativePasteFallbackTimer);
+          nativePasteFallbackTimer = null;
+        }
+      }
+      function isBlockClipAutoInterceptActive() {
+        const bcHost = document.getElementById(blockClipHostId);
+        return Boolean(bcHost && bcHost.dataset.bcAutoIntercept === "1");
+      }
+      window.addEventListener(
+        "paste",
+        (e) => {
+          if (isDispatchingSynthetic) return;
+          if (isEventFromHost(e, host)) return;
+          if (e.isTrusted && performance.now() < swallowUntil) {
+            if (clipboardHasFile(e.clipboardData)) {
+              swallowUntil = 0;
+              return;
+            }
+            swallowUntil = 0;
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+            return;
+          }
+          if (e.isTrusted && performance.now() < nativePasteArmedUntil) {
+            disarmNativePaste();
+            const cd2 = e.clipboardData;
+            const text2 = cd2 ? cd2.getData("text/plain") : "";
+            if (clipboardHasFile(cd2) && !text2.trim()) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+            attachTextAsFile(text2);
+            return;
+          }
+          if (!config.autoIntercept || !e.isTrusted) return;
+          const cd = e.clipboardData;
+          if (!cd) return;
+          const text = cd.getData("text/plain");
+          if (!text || text.length < config.threshold) return;
+          if (isBlockClipAutoInterceptActive() && looksLikeBlockClipText(text)) return;
+          const editor = site.findEditor();
+          if (!editor) return;
+          const target = e.target;
+          const active = document.activeElement;
+          const inEditor = target === editor || active === editor || isNode(active) && editor.contains(active) || isNode(target) && editor.contains(target);
+          if (!inEditor) return;
+          if (busy) return;
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          attachTextAsFile(text, { editorOverride: editor });
+        },
+        true
+      );
+      window.addEventListener(
+        "keydown",
+        (e) => {
+          if (e.repeat) return;
+          if (e.isComposing || e.keyCode === 229) return;
+          if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === "KeyT") {
+            if (!panelApi) return;
+            e.preventDefault();
+            e.stopPropagation();
+            panelApi.isPanelOpen() ? panelApi.closePanel() : panelApi.openPanel();
+            return;
+          }
+          if (e.key === "Escape" && panelApi && panelApi.isPanelOpen()) {
+            const active2 = deepActiveElement();
+            if (isElement(active2) && active2.tagName === "SELECT") return;
+            e.preventDefault();
+            panelApi.closePanel();
+            return;
+          }
+          if (isEventFromHost(e, host)) return;
+          const isV = e.key && e.key.toLowerCase() === "v" || e.code === "KeyV";
+          if (!isV) return;
+          const isTriggerCombo = IS_MAC ? (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey : e.ctrlKey && !e.metaKey && e.shiftKey && !e.altKey;
+          const isAltTrigger = e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey;
+          if (!isTriggerCombo && !isAltTrigger) return;
+          const editor = site.findEditor();
+          const active = document.activeElement;
+          const target = e.target;
+          if (isTriggerCombo) {
+            const activeOutsideEditor = active && isEditableElement(active) && editor && active !== editor && !editor.contains(active) && active !== document.body;
+            if (activeOutsideEditor) return;
+            if (IS_MAC) {
+              e.preventDefault();
+              e.stopPropagation();
+              triggerActivePasteAsFile();
+              return;
+            }
+            if (editor && (target === editor || active === editor || isNode(active) && editor.contains(active))) {
+              disarmNativePaste();
+              nativePasteArmedUntil = performance.now() + 450;
+              nativePasteFallbackTimer = setTimeout(() => {
+                if (performance.now() < nativePasteArmedUntil) {
+                  disarmNativePaste();
+                  swallowUntil = performance.now() + 500;
+                  triggerActivePasteAsFile();
+                }
+              }, 120);
+              return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+            triggerActivePasteAsFile();
+            return;
+          }
+          if (isAltTrigger) {
+            e.preventDefault();
+            e.stopPropagation();
+            triggerActivePasteAsFile();
+          }
+        },
+        true
+      );
+    }
+    boot(init);
   }
 
-  if (document.body) {
-    boot()
-  } else {
-    document.addEventListener('DOMContentLoaded', boot, { once: true })
-  }
-})()
+  // userscript/src/entries/paste-as-file-chatgpt.js
+  var adapter = createChatGptAdapter();
+  runPasteAsFileApp({
+    hostId: adapter.ids.pasteHostId,
+    buttonId: adapter.ids.pasteInlineBtnId,
+    blockClipHostId: adapter.ids.zipHostId,
+    blockClipBtnId: adapter.ids.zipInlineBtnId,
+    dockSyncEvent: adapter.ids.dockSyncEvent,
+    storageKey: "chatgpt_txt_helper_config_v1",
+    accent: "#10a37f",
+    dockZIndex: 2147483644,
+    panelTitle: "ChatGPT 转文件助手",
+    panelVersion: "v1.2.5",
+    defaultConfig: {
+      uploadMode: "auto",
+      lastStrategy: "input",
+      autoIntercept: true,
+      threshold: 4e3,
+      smartName: true,
+      ext: ".txt",
+      btnEdge: "right",
+      btnPosPct: 42
+    },
+    validModes: ["paste", "drop", "input", "auto"],
+    modeMeta: [
+      { id: "paste", label: "⚡ 粘贴", tip: "向 ProseMirror 编辑器派发带 File 的 paste 事件，零遮罩闪烁" },
+      { id: "drop", label: "🖱️ 拖拽", tip: "向 composer 派发 dragenter/dragover/drop 事件" },
+      { id: "input", label: "📎 文件框", tip: "直接给 ChatGPT 隐藏的 input[type=file] 赋值并触发 change（最稳）" },
+      { id: "auto", label: "🔄 自动", tip: "自动检测挂载状态并依次尝试 文件框 → 粘贴 → 拖拽" }
+    ],
+    strategyOrder: ["input", "paste", "drop"],
+    primaryTimeoutMs: 1400,
+    fallbackTimeoutMs: 700,
+    singleModeVerifyMs: 1200,
+    inputReleaseDelayMs: 1500,
+    otherReleaseDelayMs: 350,
+    site: adapter.site,
+    previewSelector: adapter.pastePreviewSelector,
+    progressSelector: adapter.pasteProgressSelector,
+    useGlobalObserver: true,
+    useNameToken: true,
+    useFileInputScoring: true,
+    fileInputEvents: ["change"],
+    enableUploadIdleWatch: true,
+    stripHashInTitle: false,
+    autoRowTooltip: "开启后，直接在 ChatGPT 输入框 Ctrl+V 粘贴超过指定字数时，将自动拦截并转为文件附件",
+    darkPalette: { panel: "#212121", subtle: "#2f2f2f", input: "#2f2f2f", segBg: "#171717" },
+    themeOptions: adapter.themeOptions,
+    themeAttributeFilter: adapter.themeAttributeFilter,
+    shellSelectors: adapter.shellSelectors,
+    parentDepth: adapter.parentDepth,
+    computeDockPosition: adapter.computePasteDockPosition,
+    texts: {
+      label: "📄 粘贴为文件",
+      tooltip: "把剪贴板文本作为文件上传 (Ctrl+Shift+V / Alt+Shift+V | 打开面板: Alt+T)",
+      noEditor: "未找到 ChatGPT 输入框，请先打开一个对话或新对话页面。",
+      denied: IS_FIREFOX ? "剪贴板读取受阻：请按 Ctrl+Shift+V 免弹窗秒传，或在 about:config 开启 dom.events.testing.asyncClipboard" : "剪贴板访问被拒绝，请点击地址栏左侧图标允许本站访问剪贴板。",
+      empty: "剪贴板为空，未检测到文本。",
+      attached: "已转为文件附件",
+      failed: "未检测到附件挂载，请在右侧【TXT 助手】面板切换投递模式后重试。",
+      busy: "正在处理上一个附件，请稍候…",
+      ffTip: "Firefox 提示：直接按 Ctrl+Shift+V 可免弹窗秒传；若想点按钮也免弹窗，请在 about:config 将 dom.events.testing.asyncClipboard 设为 true"
+    }
+  });
+})();
