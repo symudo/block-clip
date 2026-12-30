@@ -3,6 +3,7 @@ import * as path from 'node:path'
 import ignore from 'ignore'
 import * as vscode from 'vscode'
 import { ClipStackManager } from './clipStack'
+import { parseCopiedFilePaths } from './explorerSelection'
 import {
   BLOCK_SEPARATOR,
   DEFAULT_MAX_CONTENT_SIZE_MB,
@@ -462,6 +463,28 @@ function resolveTargetUris(clickedUri?: vscode.Uri, allSelectedUris?: vscode.Uri
   return []
 }
 
+async function resolveExplorerSelectedUris(): Promise<vscode.Uri[]> {
+  let previousClipboard: string | undefined
+  try {
+    previousClipboard = await vscode.env.clipboard.readText()
+  } catch {
+    previousClipboard = undefined
+  }
+
+  try {
+    await vscode.env.clipboard.writeText('')
+    await vscode.commands.executeCommand('copyFilePath')
+    const copiedPaths = await vscode.env.clipboard.readText()
+    return parseCopiedFilePaths(copiedPaths).map((fsPath) => vscode.Uri.file(fsPath))
+  } catch {
+    return []
+  } finally {
+    if (previousClipboard !== undefined) {
+      await vscode.env.clipboard.writeText(previousClipboard).then(undefined, () => {})
+    }
+  }
+}
+
 async function classifyTargetUris(targetUris: vscode.Uri[]): Promise<ResolvedTarget<vscode.Uri>[]> {
   const statResults = await Promise.allSettled(
     targetUris.map((uri) =>
@@ -821,116 +844,159 @@ export function activate(context: vscode.ExtensionContext) {
   )
 
   // 3B. 添加文件或文件夹到暂存栈（无参数快捷键触发且有选区时，智能转调片段入栈；右键菜单明确入栈文件/文件夹）
-  const addToStackCommand = vscode.commands.registerCommand(
-    'copy-code-with-path.addToStack',
-    async (clickedUri?: vscode.Uri, allSelectedUris?: vscode.Uri[]) => {
-      const editor = vscode.window.activeTextEditor
-      if (!clickedUri && (!allSelectedUris || allSelectedUris.length === 0) && editor && !editor.selection.isEmpty) {
-        await vscode.commands.executeCommand('copy-code-with-path.addSelectionToStack')
+  const handleAddToStack = async (clickedUri?: vscode.Uri, allSelectedUris?: vscode.Uri[]) => {
+    const editor = vscode.window.activeTextEditor
+    if (!clickedUri && (!allSelectedUris || allSelectedUris.length === 0) && editor && !editor.selection.isEmpty) {
+      await vscode.commands.executeCommand('copy-code-with-path.addSelectionToStack')
+      return
+    }
+
+    const targetUris = resolveTargetUris(clickedUri, allSelectedUris)
+    if (targetUris.length === 0 || !targetUris[0]) {
+      vscode.window.showErrorMessage(
+        vscode.l10n.t('Cannot get file path. Please use from the explorer or an editor tab.')
+      )
+      return
+    }
+
+    try {
+      const resolvedTargets = await classifyTargetUris(targetUris)
+      const hasDirectory = resolvedTargets.some((t) => t.kind === 'directory')
+
+      const { files: fileUris, cancelled } = hasDirectory
+        ? await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Notification,
+              title: vscode.l10n.t('Scanning folder files for Clip Stack...'),
+              cancellable: true
+            },
+            (progress, token) => collectTargetFileUris(resolvedTargets, progress, token)
+          )
+        : await collectTargetFileUris(resolvedTargets)
+
+      if (cancelled) {
         return
       }
 
-      const targetUris = resolveTargetUris(clickedUri, allSelectedUris)
-      if (targetUris.length === 0 || !targetUris[0]) {
+      if (fileUris.length === 0) {
+        vscode.window.showWarningMessage(vscode.l10n.t('No valid files found in the selection.'))
+        return
+      }
+
+      const now = Date.now()
+      const wholeFilePreview = vscode.l10n.t('Whole file content')
+      const itemsToAdd = fileUris.map((uri) => {
+        const relPath = getRelativePath(uri)
+        const openDoc = findOpenDocument(uri)
+        const lang = getLanguage(uri.fsPath, openDoc?.languageId)
+        return {
+          id: normalizePathKey(uri.fsPath),
+          uri,
+          fsPath: uri.fsPath,
+          relativePath: relPath,
+          language: lang,
+          isSnippet: false,
+          previewText: wholeFilePreview,
+          addedAt: now
+        }
+      })
+      const addedUniqueCount = stackManager.addItems(itemsToAdd)
+
+      vscode.window.showInformationMessage(
+        vscode.l10n.t('Added {0} file(s) to clip stack. Total: {1} item(s).', addedUniqueCount, stackManager.count())
+      )
+    } catch (error) {
+      console.error(error)
+      const message = getErrorMessage(error)
+      vscode.window.showErrorMessage(vscode.l10n.t('Failed to add to clip stack: {0}', message))
+    }
+  }
+
+  const addToStackCommand = vscode.commands.registerCommand('copy-code-with-path.addToStack', handleAddToStack)
+  const addFolderToStackCommand = vscode.commands.registerCommand(
+    'copy-code-with-path.addFolderToStack',
+    handleAddToStack
+  )
+
+  // 4. 从暂存栈移除当前文件或文件夹相关的所有条目
+  const handleRemoveFromStack = async (clickedUri?: vscode.Uri, allSelectedUris?: vscode.Uri[]) => {
+    const targetUris = resolveTargetUris(clickedUri, allSelectedUris)
+    if (targetUris.length === 0 || !targetUris[0]) {
+      vscode.window.showErrorMessage(vscode.l10n.t('Cannot get file path.'))
+      return
+    }
+
+    let removedCount = 0
+    const statResults = await Promise.allSettled(
+      targetUris.map((uri) =>
+        uri.scheme === 'untitled'
+          ? Promise.resolve({ type: vscode.FileType.File } as vscode.FileStat)
+          : vscode.workspace.fs.stat(uri)
+      )
+    )
+    for (let i = 0; i < targetUris.length; i++) {
+      const uri = targetUris[i]
+      const statRes = statResults[i]
+      if (statRes.status === 'fulfilled' && (statRes.value.type & vscode.FileType.Directory) !== 0) {
+        removedCount += stackManager.removeByDirectory(uri)
+      } else {
+        removedCount += stackManager.removeByUri(uri)
+      }
+    }
+
+    if (removedCount > 0) {
+      vscode.window.showInformationMessage(
+        vscode.l10n.t(
+          'Removed {0} item(s) from clip stack. Remaining: {1} item(s).',
+          removedCount,
+          stackManager.count()
+        )
+      )
+    } else {
+      vscode.window.showWarningMessage(vscode.l10n.t('No matching items found in clip stack for this file.'))
+    }
+  }
+
+  const removeFromStackCommand = vscode.commands.registerCommand(
+    'copy-code-with-path.removeFromStack',
+    handleRemoveFromStack
+  )
+  const removeFolderFromStackCommand = vscode.commands.registerCommand(
+    'copy-code-with-path.removeFolderFromStack',
+    handleRemoveFromStack
+  )
+
+  // 4B. 资源管理器快捷键辅助命令（Alt+Shift+B / Alt+Shift+S）
+  const copyFromExplorerCommand = vscode.commands.registerCommand('copy-code-with-path.copyFromExplorer', async () => {
+    const targetUris = await resolveExplorerSelectedUris()
+    if (targetUris.length === 0) {
+      vscode.window.showErrorMessage(
+        vscode.l10n.t('Cannot get file path. Please use from the explorer or an editor tab.')
+      )
+      return
+    }
+
+    try {
+      await copyMixedTargetUris(targetUris)
+    } catch (error) {
+      console.error(error)
+      const message = getErrorMessage(error)
+      vscode.window.showErrorMessage(vscode.l10n.t('Failed to copy file content: {0}', message))
+    }
+  })
+
+  const addToStackFromExplorerCommand = vscode.commands.registerCommand(
+    'copy-code-with-path.addToStackFromExplorer',
+    async () => {
+      const targetUris = await resolveExplorerSelectedUris()
+      if (targetUris.length === 0) {
         vscode.window.showErrorMessage(
           vscode.l10n.t('Cannot get file path. Please use from the explorer or an editor tab.')
         )
         return
       }
 
-      try {
-        const resolvedTargets = await classifyTargetUris(targetUris)
-        const hasDirectory = resolvedTargets.some((t) => t.kind === 'directory')
-
-        const { files: fileUris, cancelled } = hasDirectory
-          ? await vscode.window.withProgress(
-              {
-                location: vscode.ProgressLocation.Notification,
-                title: vscode.l10n.t('Scanning folder files for Clip Stack...'),
-                cancellable: true
-              },
-              (progress, token) => collectTargetFileUris(resolvedTargets, progress, token)
-            )
-          : await collectTargetFileUris(resolvedTargets)
-
-        if (cancelled) {
-          return
-        }
-
-        if (fileUris.length === 0) {
-          vscode.window.showWarningMessage(vscode.l10n.t('No valid files found in the selection.'))
-          return
-        }
-
-        const now = Date.now()
-        const wholeFilePreview = vscode.l10n.t('Whole file content')
-        const itemsToAdd = fileUris.map((uri) => {
-          const relPath = getRelativePath(uri)
-          const openDoc = findOpenDocument(uri)
-          const lang = getLanguage(uri.fsPath, openDoc?.languageId)
-          return {
-            id: normalizePathKey(uri.fsPath),
-            uri,
-            fsPath: uri.fsPath,
-            relativePath: relPath,
-            language: lang,
-            isSnippet: false,
-            previewText: wholeFilePreview,
-            addedAt: now
-          }
-        })
-        const addedUniqueCount = stackManager.addItems(itemsToAdd)
-
-        vscode.window.showInformationMessage(
-          vscode.l10n.t('Added {0} file(s) to clip stack. Total: {1} item(s).', addedUniqueCount, stackManager.count())
-        )
-      } catch (error) {
-        console.error(error)
-        const message = getErrorMessage(error)
-        vscode.window.showErrorMessage(vscode.l10n.t('Failed to add to clip stack: {0}', message))
-      }
-    }
-  )
-
-  // 4. 从暂存栈移除当前文件相关的所有条目
-  const removeFromStackCommand = vscode.commands.registerCommand(
-    'copy-code-with-path.removeFromStack',
-    async (clickedUri?: vscode.Uri, allSelectedUris?: vscode.Uri[]) => {
-      const targetUris = resolveTargetUris(clickedUri, allSelectedUris)
-      if (targetUris.length === 0 || !targetUris[0]) {
-        vscode.window.showErrorMessage(vscode.l10n.t('Cannot get file path.'))
-        return
-      }
-
-      let removedCount = 0
-      const statResults = await Promise.allSettled(
-        targetUris.map((uri) =>
-          uri.scheme === 'untitled'
-            ? Promise.resolve({ type: vscode.FileType.File } as vscode.FileStat)
-            : vscode.workspace.fs.stat(uri)
-        )
-      )
-      for (let i = 0; i < targetUris.length; i++) {
-        const uri = targetUris[i]
-        const statRes = statResults[i]
-        if (statRes.status === 'fulfilled' && (statRes.value.type & vscode.FileType.Directory) !== 0) {
-          removedCount += stackManager.removeByDirectory(uri)
-        } else {
-          removedCount += stackManager.removeByUri(uri)
-        }
-      }
-
-      if (removedCount > 0) {
-        vscode.window.showInformationMessage(
-          vscode.l10n.t(
-            'Removed {0} item(s) from clip stack. Remaining: {1} item(s).',
-            removedCount,
-            stackManager.count()
-          )
-        )
-      } else {
-        vscode.window.showWarningMessage(vscode.l10n.t('No matching items found in clip stack for this file.'))
-      }
+      await handleAddToStack(targetUris[0], targetUris)
     }
   )
 
@@ -1136,7 +1202,11 @@ export function activate(context: vscode.ExtensionContext) {
     copyFolderCodeCommand,
     addSelectionToStackCommand,
     addToStackCommand,
+    addFolderToStackCommand,
     removeFromStackCommand,
+    removeFolderFromStackCommand,
+    copyFromExplorerCommand,
+    addToStackFromExplorerCommand,
     popFromStackCommand,
     copyStackCommand,
     clearStackCommand,
