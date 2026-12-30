@@ -20,23 +20,28 @@ class CopyStackAction : AnAction(), DumbAware {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
 
     override fun update(e: AnActionEvent) {
-        val project = e.project
-        val count = if (project != null && !project.isDisposed) ClipStackService.getInstance(project).count() else 0
+        val count = ActionHelpers.getStackCount(e.project)
         e.presentation.text = if (count > 0) {
             BlockClipBundle.message("action.CopyStack.count.text", count)
         } else {
             BlockClipBundle.message("action.CopyStack.text")
         }
-        e.presentation.isEnabledAndVisible = true
+        e.presentation.isEnabledAndVisible = shouldEnableAndShow(count, e.place)
     }
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
+        if (project.isDisposed) return
         executeCopyStack(project)
     }
 
     companion object {
+        internal fun shouldEnableAndShow(stackCount: Int, place: String): Boolean {
+            return if (ActionHelpers.isPopupPlace(place)) stackCount > 0 else true
+        }
+
         fun executeCopyStack(project: Project) {
+            if (project.isDisposed) return
             val stackService = ClipStackService.getInstance(project)
 
             if (stackService.count() == 0) {

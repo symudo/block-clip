@@ -4,6 +4,7 @@ import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.DumbAware
@@ -17,19 +18,43 @@ class ManageStackAction : AnAction(), DumbAware {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
 
     override fun update(e: AnActionEvent) {
-        val project = e.project
-        val count = if (project != null && !project.isDisposed) ClipStackService.getInstance(project).count() else 0
-        e.presentation.isEnabled = count > 0
+        val count = ActionHelpers.getStackCount(e.project)
+        e.presentation.isEnabledAndVisible = count > 0
         e.presentation.text = BlockClipBundle.message("action.ManageStack.text")
     }
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
+        if (project.isDisposed) return
         showManagePopup(project)
     }
 
     companion object {
+        internal fun shouldReopenAfterRemoval(remainingCount: Int, isProjectDisposed: Boolean): Boolean {
+            return !isProjectDisposed && remainingCount > 0
+        }
+
+        internal fun removeItemAndMaybeReopen(
+            stackService: ClipStackService,
+            itemId: String,
+            isProjectDisposed: () -> Boolean,
+            notifyRemoved: () -> Unit,
+            scheduleReopen: (Runnable) -> Unit,
+            reopenPopup: () -> Unit
+        ) {
+            stackService.removeById(itemId)
+            notifyRemoved()
+            if (shouldReopenAfterRemoval(stackService.count(), isProjectDisposed())) {
+                scheduleReopen(Runnable {
+                    if (shouldReopenAfterRemoval(stackService.count(), isProjectDisposed())) {
+                        reopenPopup()
+                    }
+                })
+            }
+        }
+
         fun showManagePopup(project: Project) {
+            if (project.isDisposed) return
             val stackService = ClipStackService.getInstance(project)
             val items = stackService.getItems()
 
@@ -83,11 +108,21 @@ class ManageStackAction : AnAction(), DumbAware {
                             return doFinalStep {
                                 if (project.isDisposed) return@doFinalStep
                                 if (actionTitle == removeLabel) {
-                                    stackService.removeById(item.id)
-                                    ActionHelpers.notify(
-                                        project,
-                                        BlockClipBundle.message("notification.stack.item.removed"),
-                                        NotificationType.INFORMATION
+                                    removeItemAndMaybeReopen(
+                                        stackService = stackService,
+                                        itemId = item.id,
+                                        isProjectDisposed = { project.isDisposed },
+                                        notifyRemoved = {
+                                            ActionHelpers.notify(
+                                                project,
+                                                BlockClipBundle.message("notification.stack.item.removed"),
+                                                NotificationType.INFORMATION
+                                            )
+                                        },
+                                        scheduleReopen = { runnable ->
+                                            ApplicationManager.getApplication()?.invokeLater(runnable)
+                                        },
+                                        reopenPopup = { showManagePopup(project) }
                                     )
                                 } else if (actionTitle == jumpLabel) {
                                     if (!item.file.isValid) {

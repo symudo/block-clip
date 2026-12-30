@@ -13,6 +13,14 @@ import com.intellij.openapi.vfs.VirtualFile
 internal object ActionHelpers {
     const val NOTIFICATION_GROUP_ID = "BlockClip Notification"
 
+    fun getStackCount(project: Project?): Int {
+        return if (project != null && !project.isDisposed) {
+            ClipStackService.getInstance(project).count()
+        } else {
+            0
+        }
+    }
+
     fun isPopupPlace(place: String): Boolean {
         return place == ActionPlaces.PROJECT_VIEW_POPUP ||
             place == ActionPlaces.EDITOR_TAB_POPUP ||
