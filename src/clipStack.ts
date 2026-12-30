@@ -28,6 +28,7 @@ export class ClipStackManager {
   public static resetInstance(): void {
     ClipStackManager.instance?.statusBarItem.dispose()
     ClipStackManager.instance = undefined
+    void vscode.commands.executeCommand('setContext', 'blockClip.hasStackItems', false)
   }
 
   public getStatusBarItem(): vscode.StatusBarItem {
@@ -92,6 +93,7 @@ export class ClipStackManager {
 
   public updateStatusBar(): void {
     const count = this.store.count()
+    void vscode.commands.executeCommand('setContext', 'blockClip.hasStackItems', count > 0)
     if (count > 0) {
       this.statusBarItem.text = `$(layers) ${vscode.l10n.t('Clip Stack: {0}', count)}`
       this.statusBarItem.tooltip = vscode.l10n.t('Clip Stack contains {0} item(s). Click to manage or copy.', count)

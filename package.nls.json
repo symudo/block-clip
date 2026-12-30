@@ -6,10 +6,14 @@
   "command.copyFolderCode": "Copy Folder Code",
   "submenu.clipStack": "Clip Stack",
   "command.addSelectionToStack": "Add Selected Code to Clip Stack",
-  "command.addToStack": "Add File/Folder to Clip Stack",
+  "command.addToStack": "Add File to Clip Stack",
+  "command.addFolderToStack": "Add Folder to Clip Stack",
   "command.copyStack": "Copy All in Clip Stack",
   "command.manageStack": "Manage Clip Stack...",
   "command.popFromStack": "Pop Last Item from Clip Stack",
-  "command.removeFromStack": "Remove File/Folder from Clip Stack",
-  "command.clearStack": "Clear Entire Clip Stack"
+  "command.removeFromStack": "Remove File from Clip Stack",
+  "command.removeFolderFromStack": "Remove Folder from Clip Stack",
+  "command.clearStack": "Clear Entire Clip Stack",
+  "command.copyFromExplorer": "Copy Selected Explorer Code",
+  "command.addToStackFromExplorer": "Add Selected Explorer Items to Clip Stack"
 }

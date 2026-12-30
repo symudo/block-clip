@@ -42,6 +42,10 @@
         "title": "%command.addToStack%"
       },
       {
+        "command": "copy-code-with-path.addFolderToStack",
+        "title": "%command.addFolderToStack%"
+      },
+      {
         "command": "copy-code-with-path.copyStack",
         "title": "%command.copyStack%"
       },
@@ -58,8 +62,20 @@
         "title": "%command.removeFromStack%"
       },
       {
+        "command": "copy-code-with-path.removeFolderFromStack",
+        "title": "%command.removeFolderFromStack%"
+      },
+      {
         "command": "copy-code-with-path.clearStack",
         "title": "%command.clearStack%"
+      },
+      {
+        "command": "copy-code-with-path.copyFromExplorer",
+        "title": "%command.copyFromExplorer%"
+      },
+      {
+        "command": "copy-code-with-path.addToStackFromExplorer",
+        "title": "%command.addToStackFromExplorer%"
       }
     ],
     "keybindings": [
@@ -69,9 +85,19 @@
         "when": "editorTextFocus"
       },
       {
+        "command": "copy-code-with-path.copyFromExplorer",
+        "key": "alt+shift+b",
+        "when": "filesExplorerFocus && !inputFocus"
+      },
+      {
         "command": "copy-code-with-path.addToStack",
         "key": "alt+shift+s",
         "when": "editorTextFocus"
+      },
+      {
+        "command": "copy-code-with-path.addToStackFromExplorer",
+        "key": "alt+shift+s",
+        "when": "filesExplorerFocus && !inputFocus"
       },
       {
         "command": "copy-code-with-path.copyStack",
@@ -85,6 +111,24 @@
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "copy-code-with-path.addFolderToStack",
+          "when": "false"
+        },
+        {
+          "command": "copy-code-with-path.removeFolderFromStack",
+          "when": "false"
+        },
+        {
+          "command": "copy-code-with-path.copyFromExplorer",
+          "when": "false"
+        },
+        {
+          "command": "copy-code-with-path.addToStackFromExplorer",
+          "when": "false"
+        }
+      ],
       "copy-code-with-path.stackSubmenu": [
         {
           "command": "copy-code-with-path.addSelectionToStack",
@@ -93,26 +137,42 @@
         },
         {
           "command": "copy-code-with-path.addToStack",
+          "when": "!explorerResourceIsFolder",
+          "group": "1_action@1"
+        },
+        {
+          "command": "copy-code-with-path.addFolderToStack",
+          "when": "explorerResourceIsFolder",
           "group": "1_action@1"
         },
         {
           "command": "copy-code-with-path.copyStack",
+          "when": "blockClip.hasStackItems",
           "group": "1_action@2"
         },
         {
           "command": "copy-code-with-path.manageStack",
+          "when": "blockClip.hasStackItems",
           "group": "2_manage@1"
         },
         {
           "command": "copy-code-with-path.popFromStack",
+          "when": "blockClip.hasStackItems",
           "group": "2_manage@2"
         },
         {
           "command": "copy-code-with-path.removeFromStack",
+          "when": "blockClip.hasStackItems && !explorerResourceIsFolder",
+          "group": "2_manage@3"
+        },
+        {
+          "command": "copy-code-with-path.removeFolderFromStack",
+          "when": "blockClip.hasStackItems && explorerResourceIsFolder",
           "group": "2_manage@3"
         },
         {
           "command": "copy-code-with-path.clearStack",
+          "when": "blockClip.hasStackItems",
           "group": "3_clear@1"
         }
       ],
