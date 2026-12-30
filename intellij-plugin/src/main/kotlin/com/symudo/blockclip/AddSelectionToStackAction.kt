@@ -55,6 +55,9 @@ class AddSelectionToStackAction : AnAction(), DumbAware {
             val relPath = MarkdownFormatter.getRelativePath(file, project)
             val lang = MarkdownFormatter.getLanguage(file)
             val preview = selectedText.trim().replace(Regex("\\s+"), " ").take(60)
+            val formattedBlock = MarkdownFormatter.formatSelection(file, project, selectedText, lineRange)
+            val estimatedBytes = MarkdownFormatter.utf8ByteLength(formattedBlock)
+            val estimatedTokens = MarkdownFormatter.estimateTokens(formattedBlock)
 
             val stackService = ClipStackService.getInstance(project)
             stackService.addItem(
@@ -65,7 +68,9 @@ class AddSelectionToStackAction : AnAction(), DumbAware {
                     isSnippet = true,
                     lineRange = lineRange,
                     snippetContent = selectedText,
-                    previewText = preview
+                    previewText = preview,
+                    estimatedBytes = estimatedBytes,
+                    estimatedTokens = estimatedTokens
                 )
             )
             NotificationGroupManager.getInstance()

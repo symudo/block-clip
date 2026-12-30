@@ -101,12 +101,17 @@ class AddToStackAction : AnAction(), DumbAware {
 
         val wholeFileLabel = BlockClipBundle.message("label.whole.file")
         val itemsToAdd = files.map { file ->
+            val relPath = MarkdownFormatter.getRelativePath(file, project)
+            val language = MarkdownFormatter.getLanguage(file)
+            val estimate = MarkdownFormatter.estimateFileStats(file, relPath, language)
             ClipItem(
                 file = file,
-                relativePath = MarkdownFormatter.getRelativePath(file, project),
-                language = MarkdownFormatter.getLanguage(file),
+                relativePath = relPath,
+                language = language,
                 isSnippet = false,
-                previewText = wholeFileLabel
+                previewText = wholeFileLabel,
+                estimatedBytes = estimate.bytes,
+                estimatedTokens = estimate.tokens
             )
         }
         val addedUniqueCount = stackService.addItems(itemsToAdd)

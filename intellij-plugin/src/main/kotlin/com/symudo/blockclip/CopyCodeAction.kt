@@ -96,7 +96,11 @@ class CopyCodeAction : AnAction(), DumbAware {
 
                     if (result.processedCount == 0) {
                         val warnMsg = if (result.stoppedEarly) {
-                            BlockClipBundle.message("notification.error.too.large", maxSizeMB)
+                            if (result.truncatedAtPath != null) {
+                                BlockClipBundle.message("notification.error.too.large.file", result.truncatedAtPath, maxSizeMB)
+                            } else {
+                                BlockClipBundle.message("notification.error.too.large", maxSizeMB)
+                            }
                         } else {
                             BlockClipBundle.message("notification.no.files")
                         }
@@ -110,11 +114,20 @@ class CopyCodeAction : AnAction(), DumbAware {
                     val stats = MarkdownFormatter.formatStats(result.content)
 
                     val message = when {
-                        result.stoppedEarly -> BlockClipBundle.message(
-                            "notification.copied.truncated.files",
-                            result.processedCount,
-                            stats
-                        )
+                        result.stoppedEarly -> if (result.truncatedAtPath != null) {
+                            BlockClipBundle.message(
+                                "notification.copied.truncated.files.at",
+                                result.processedCount,
+                                stats,
+                                result.truncatedAtPath
+                            )
+                        } else {
+                            BlockClipBundle.message(
+                                "notification.copied.truncated.files",
+                                result.processedCount,
+                                stats
+                            )
+                        }
                         result.processedCount > 1 -> BlockClipBundle.message(
                             "notification.copied.multiple",
                             result.processedCount,

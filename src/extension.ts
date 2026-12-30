@@ -6,6 +6,9 @@ import { ClipStackManager } from './clipStack'
 import {
   BLOCK_SEPARATOR,
   DEFAULT_MAX_CONTENT_SIZE_MB,
+  estimateTokens,
+  estimateTokensFromBytes,
+  formatByteAndTokenStats,
   formatFileBlock,
   formatLineRange,
   formatStats,
@@ -26,6 +29,7 @@ interface ProcessUrisResult {
   stoppedEarly: boolean
   skippedMissingCount: number
   firstProcessedPath?: string
+  truncatedAtPath?: string
   cancelled?: boolean
 }
 
@@ -385,6 +389,7 @@ async function processUris(
   let stoppedEarly = false
   let skippedMissingCount = 0
   let firstProcessedPath: string | undefined
+  let truncatedAtPath: string | undefined
   const total = uris.length
   const reportItem = progress ? createItemProgressCallback(progress) : undefined
 
@@ -400,13 +405,15 @@ async function processUris(
     }
 
     const uri = uris[i]
-    const displayName = uri.scheme === 'untitled' ? getRelativePath(uri) : path.basename(uri.fsPath)
+    const relativePath = getRelativePath(uri)
+    const displayName = uri.scheme === 'untitled' ? relativePath : path.basename(uri.fsPath)
     reportItem?.(i + 1, total, displayName)
 
     const separatorLength = allFormattedContents.length > 0 ? BLOCK_SEPARATOR.length : 0
     const remaining = maxLength - currentLength - separatorLength
     if (remaining <= 0) {
       stoppedEarly = true
+      truncatedAtPath = relativePath
       break
     }
 
@@ -428,11 +435,12 @@ async function processUris(
     }
     if (result.status === 'too_large') {
       stoppedEarly = true
+      truncatedAtPath = relativePath
       break
     }
 
     if (!firstProcessedPath) {
-      firstProcessedPath = uri.scheme === 'untitled' ? getRelativePath(uri) : uri.fsPath
+      firstProcessedPath = uri.scheme === 'untitled' ? relativePath : uri.fsPath
     }
     allFormattedContents.push(result.block)
     currentLength += separatorLength + result.block.length
@@ -445,6 +453,7 @@ async function processUris(
     stoppedEarly,
     skippedMissingCount,
     firstProcessedPath,
+    truncatedAtPath,
     cancelled: false
   }
 }
@@ -571,12 +580,14 @@ async function copyMixedTargetUris(targetUris: vscode.Uri[]): Promise<void> {
     return
   }
 
-  const { content: finalContent, processedCount, stoppedEarly, firstProcessedPath } = runResult.result
+  const { content: finalContent, processedCount, stoppedEarly, firstProcessedPath, truncatedAtPath } = runResult.result
 
   if (processedCount === 0) {
     vscode.window.showWarningMessage(
       stoppedEarly
-        ? vscode.l10n.t('No files copied. File size exceeds the {0}MB limit.', sizeMB)
+        ? truncatedAtPath
+          ? vscode.l10n.t("No files copied. '{0}' exceeds the {1}MB limit.", truncatedAtPath, sizeMB)
+          : vscode.l10n.t('No files copied. File size exceeds the {0}MB limit.', sizeMB)
         : vscode.l10n.t('No valid files found in the selection.')
     )
     return
@@ -587,11 +598,18 @@ async function copyMixedTargetUris(targetUris: vscode.Uri[]): Promise<void> {
 
   if (stoppedEarly) {
     vscode.window.showWarningMessage(
-      vscode.l10n.t(
-        'Copied {0} file(s) [{1}]. Some files were skipped due to size limits.',
-        processedCount,
-        contentStats
-      )
+      truncatedAtPath
+        ? vscode.l10n.t(
+            "Copied {0} file(s) [{1}]. Stopped at '{2}' due to size limits.",
+            processedCount,
+            contentStats,
+            truncatedAtPath
+          )
+        : vscode.l10n.t(
+            'Copied {0} file(s) [{1}]. Some files were skipped due to size limits.',
+            processedCount,
+            contentStats
+          )
     )
   } else if (processedCount > 1) {
     vscode.window.showInformationMessage(
@@ -747,12 +765,14 @@ export function activate(context: vscode.ExtensionContext) {
           return
         }
 
-        const { content: finalContent, processedCount, stoppedEarly } = runResult.result
+        const { content: finalContent, processedCount, stoppedEarly, truncatedAtPath } = runResult.result
 
         if (processedCount === 0) {
           vscode.window.showWarningMessage(
             stoppedEarly
-              ? vscode.l10n.t('No files copied. File size exceeds the {0}MB limit.', sizeMB)
+              ? truncatedAtPath
+                ? vscode.l10n.t("No files copied. '{0}' exceeds the {1}MB limit.", truncatedAtPath, sizeMB)
+                : vscode.l10n.t('No files copied. File size exceeds the {0}MB limit.', sizeMB)
               : vscode.l10n.t('The selected folder is empty or contains no copyable files.')
           )
           return
@@ -763,12 +783,20 @@ export function activate(context: vscode.ExtensionContext) {
 
         if (stoppedEarly) {
           vscode.window.showWarningMessage(
-            vscode.l10n.t(
-              "Copied {1} item(s) from folder '{0}' [{2}]. Some files were skipped due to size limits.",
-              folderName,
-              processedCount,
-              contentStats
-            )
+            truncatedAtPath
+              ? vscode.l10n.t(
+                  "Copied {1} item(s) from folder '{0}' [{2}]. Stopped at '{3}' due to size limits.",
+                  folderName,
+                  processedCount,
+                  contentStats,
+                  truncatedAtPath
+                )
+              : vscode.l10n.t(
+                  "Copied {1} item(s) from folder '{0}' [{2}]. Some files were skipped due to size limits.",
+                  folderName,
+                  processedCount,
+                  contentStats
+                )
           )
         } else {
           vscode.window.showInformationMessage(
@@ -800,6 +828,9 @@ export function activate(context: vscode.ExtensionContext) {
       const relPath = getRelativePath(doc.uri)
       const lang = getLanguage(doc.uri.fsPath, doc.languageId)
       const preview = snippetText.trim().replace(/\s+/g, ' ').substring(0, 60)
+      const formattedBlock = formatFileBlock(relPath, lang, snippetText, lineRange)
+      const estimatedBytes = Buffer.byteLength(formattedBlock, 'utf8')
+      const estimatedTokens = estimateTokens(formattedBlock)
 
       stackManager.addItem({
         id: `${doc.uri.fsPath}#${Date.now()}#${Math.random().toString(36).substring(2, 7)}`,
@@ -811,7 +842,9 @@ export function activate(context: vscode.ExtensionContext) {
         lineRange,
         snippetContent: snippetText,
         previewText: preview,
-        addedAt: Date.now()
+        addedAt: Date.now(),
+        estimatedBytes,
+        estimatedTokens
       })
 
       vscode.window.showInformationMessage(
@@ -864,21 +897,46 @@ export function activate(context: vscode.ExtensionContext) {
 
         const now = Date.now()
         const wholeFilePreview = vscode.l10n.t('Whole file content')
-        const itemsToAdd = fileUris.map((uri) => {
-          const relPath = getRelativePath(uri)
-          const openDoc = findOpenDocument(uri)
-          const lang = getLanguage(uri.fsPath, openDoc?.languageId)
-          return {
-            id: normalizePathKey(uri.fsPath),
-            uri,
-            fsPath: uri.fsPath,
-            relativePath: relPath,
-            language: lang,
-            isSnippet: false,
-            previewText: wholeFilePreview,
-            addedAt: now
-          }
-        })
+        const itemsToAdd = await Promise.all(
+          fileUris.map(async (uri) => {
+            const relPath = getRelativePath(uri)
+            const openDoc = findOpenDocument(uri)
+            const lang = getLanguage(uri.fsPath, openDoc?.languageId)
+            let estimatedBytes = 0
+            let estimatedTokens = 0
+
+            if (uri.scheme !== 'untitled' && isBinaryFile(uri.fsPath)) {
+              estimatedBytes = Buffer.byteLength(`File: ${relPath}\n`, 'utf8')
+              estimatedTokens = 0
+            } else if (openDoc) {
+              const formattedBlock = formatFileBlock(relPath, lang, openDoc.getText())
+              estimatedBytes = Buffer.byteLength(formattedBlock, 'utf8')
+              estimatedTokens = estimateTokens(formattedBlock)
+            } else if (uri.scheme !== 'untitled') {
+              try {
+                const stat = await vscode.workspace.fs.stat(uri)
+                estimatedBytes = Math.max(0, stat.size)
+                estimatedTokens = estimateTokensFromBytes(estimatedBytes)
+              } catch {
+                estimatedBytes = 0
+                estimatedTokens = 0
+              }
+            }
+
+            return {
+              id: normalizePathKey(uri.fsPath),
+              uri,
+              fsPath: uri.fsPath,
+              relativePath: relPath,
+              language: lang,
+              isSnippet: false,
+              previewText: wholeFilePreview,
+              addedAt: now,
+              estimatedBytes,
+              estimatedTokens
+            }
+          })
+        )
         const addedUniqueCount = stackManager.addItems(itemsToAdd)
 
         vscode.window.showInformationMessage(
@@ -960,6 +1018,7 @@ export function activate(context: vscode.ExtensionContext) {
         content: finalContent,
         processedCount,
         stoppedEarly,
+        truncatedAtPath,
         cancelled
       } = stackManager.count() > 1
         ? await vscode.window.withProgress(
@@ -985,7 +1044,13 @@ export function activate(context: vscode.ExtensionContext) {
       if (processedCount === 0) {
         vscode.window.showWarningMessage(
           stoppedEarly
-            ? vscode.l10n.t('No items copied from clip stack. Content exceeds the {0}MB limit.', sizeMB)
+            ? truncatedAtPath
+              ? vscode.l10n.t(
+                  "No items copied from clip stack. '{0}' exceeds the {1}MB limit.",
+                  truncatedAtPath,
+                  sizeMB
+                )
+              : vscode.l10n.t('No items copied from clip stack. Content exceeds the {0}MB limit.', sizeMB)
             : vscode.l10n.t('No readable files remain in the clip stack.')
         )
         return
@@ -997,11 +1062,18 @@ export function activate(context: vscode.ExtensionContext) {
 
       const promptPromise = stoppedEarly
         ? vscode.window.showWarningMessage(
-            vscode.l10n.t(
-              'Copied {0} item(s) from clip stack [{1}]. Some were skipped due to size limits.',
-              processedCount,
-              contentStats
-            ),
+            truncatedAtPath
+              ? vscode.l10n.t(
+                  "Copied {0} item(s) from clip stack [{1}]. Stopped at '{2}' due to size limits.",
+                  processedCount,
+                  contentStats,
+                  truncatedAtPath
+                )
+              : vscode.l10n.t(
+                  'Copied {0} item(s) from clip stack [{1}]. Some were skipped due to size limits.',
+                  processedCount,
+                  contentStats
+                ),
             clearBtn
           )
         : vscode.window.showInformationMessage(
@@ -1045,10 +1117,13 @@ export function activate(context: vscode.ExtensionContext) {
       action?: 'copy' | 'clear'
     }
 
+    const totalStats = stackManager.getTotalStats()
+    const totalStatsStr = formatByteAndTokenStats(totalStats.totalBytes, totalStats.totalTokens)
+
     const qpItems: StackQuickPickItem[] = [
       {
         label: `$(copy) ${vscode.l10n.t('Copy All Stack Content to Clipboard')}`,
-        description: vscode.l10n.t('{0} item(s) in stack', items.length),
+        description: vscode.l10n.t('{0} item(s) in stack [{1}]', items.length, totalStatsStr),
         action: 'copy'
       },
       {
@@ -1063,9 +1138,18 @@ export function activate(context: vscode.ExtensionContext) {
 
     items.forEach((item, index) => {
       const tag = item.isSnippet ? `(${item.lineRange})` : `(${vscode.l10n.t('Whole file')})`
+      const itemStats =
+        item.estimatedBytes !== undefined && item.estimatedTokens !== undefined
+          ? `[${formatByteAndTokenStats(item.estimatedBytes, item.estimatedTokens)}]`
+          : ''
+      const description = itemStats
+        ? item.previewText
+          ? `${itemStats} · ${item.previewText}`
+          : itemStats
+        : item.previewText
       qpItems.push({
         label: `${index + 1}. $(file-code) ${item.relativePath} ${tag}`,
-        description: item.previewText,
+        description,
         clipId: item.id,
         buttons: [
           {
@@ -1077,7 +1161,7 @@ export function activate(context: vscode.ExtensionContext) {
     })
 
     const qp = vscode.window.createQuickPick<StackQuickPickItem>()
-    qp.title = vscode.l10n.t('Clip Stack Manager ({0} items)', items.length)
+    qp.title = vscode.l10n.t('Clip Stack Manager ({0} items, {1})', items.length, totalStatsStr)
     qp.placeholder = vscode.l10n.t('Select an item to view, or click the trash button to delete it')
     qp.items = qpItems
 

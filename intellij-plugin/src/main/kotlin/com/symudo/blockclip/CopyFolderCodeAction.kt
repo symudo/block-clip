@@ -72,7 +72,11 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
 
                     if (result.processedCount == 0) {
                         val warnMsg = if (result.stoppedEarly) {
-                            BlockClipBundle.message("notification.error.too.large", maxSizeMB)
+                            if (result.truncatedAtPath != null) {
+                                BlockClipBundle.message("notification.error.too.large.file", result.truncatedAtPath, maxSizeMB)
+                            } else {
+                                BlockClipBundle.message("notification.error.too.large", maxSizeMB)
+                            }
                         } else {
                             BlockClipBundle.message("notification.empty.folder")
                         }
@@ -86,12 +90,22 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
                     val stats = MarkdownFormatter.formatStats(result.content)
 
                     val message = if (result.stoppedEarly) {
-                        BlockClipBundle.message(
-                            "notification.copied.truncated.folder",
-                            folderName,
-                            result.processedCount,
-                            stats
-                        )
+                        if (result.truncatedAtPath != null) {
+                            BlockClipBundle.message(
+                                "notification.copied.truncated.folder.at",
+                                folderName,
+                                result.processedCount,
+                                stats,
+                                result.truncatedAtPath
+                            )
+                        } else {
+                            BlockClipBundle.message(
+                                "notification.copied.truncated.folder",
+                                folderName,
+                                result.processedCount,
+                                stats
+                            )
+                        }
                     } else {
                         BlockClipBundle.message(
                             "notification.copied.folder",

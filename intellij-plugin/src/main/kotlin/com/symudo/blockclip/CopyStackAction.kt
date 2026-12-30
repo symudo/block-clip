@@ -59,7 +59,11 @@ class CopyStackAction : AnAction(), DumbAware {
 
                         if (result.processedCount == 0) {
                             val warnMsg = if (result.stoppedEarly) {
-                                BlockClipBundle.message("notification.error.too.large", maxSizeMB)
+                                if (result.truncatedAtPath != null) {
+                                    BlockClipBundle.message("notification.error.too.large.file", result.truncatedAtPath, maxSizeMB)
+                                } else {
+                                    BlockClipBundle.message("notification.error.too.large", maxSizeMB)
+                                }
                             } else {
                                 BlockClipBundle.message("notification.stack.no.readable")
                             }
@@ -73,7 +77,16 @@ class CopyStackAction : AnAction(), DumbAware {
                         val stats = MarkdownFormatter.formatStats(result.content)
 
                         val message = if (result.stoppedEarly) {
-                            BlockClipBundle.message("notification.stack.copied.truncated", result.processedCount, stats)
+                            if (result.truncatedAtPath != null) {
+                                BlockClipBundle.message(
+                                    "notification.stack.copied.truncated.at",
+                                    result.processedCount,
+                                    stats,
+                                    result.truncatedAtPath
+                                )
+                            } else {
+                                BlockClipBundle.message("notification.stack.copied.truncated", result.processedCount, stats)
+                            }
                         } else {
                             BlockClipBundle.message("notification.stack.copied.all", result.processedCount, stats)
                         }

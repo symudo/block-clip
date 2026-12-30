@@ -278,6 +278,13 @@ export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(asciiCount / 4 + nonAsciiCount / 1.5))
 }
 
+export function estimateTokensFromBytes(bytes: number): number {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return 0
+  }
+  return Math.max(1, Math.ceil(bytes / 4))
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) {
     return `${bytes} B`
@@ -295,10 +302,14 @@ export function formatTokenCount(tokens: number): string {
   return `~${tokens} tokens`
 }
 
+export function formatByteAndTokenStats(bytes: number, tokens: number): string {
+  return `${formatBytes(bytes)}, ${formatTokenCount(tokens)}`
+}
+
 export function formatStats(text: string): string {
   const byteSize = Buffer.byteLength(text, 'utf8')
   const tokens = estimateTokens(text)
-  return `${formatBytes(byteSize)}, ${formatTokenCount(tokens)}`
+  return formatByteAndTokenStats(byteSize, tokens)
 }
 
 export function formatFileBlock(relativePath: string, language: string, content: string, lineRange?: string): string {

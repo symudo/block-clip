@@ -135,9 +135,20 @@ class ClipStackService(private val project: Project) {
         return items.toList()
     }
 
+    data class StackStats(
+        val count: Int,
+        val totalBytes: Long,
+        val totalTokens: Int
+    )
+
     @Synchronized
     fun count(): Int {
         return items.size
+    }
+
+    @Synchronized
+    fun getTotalStats(): StackStats {
+        return computeTotalStats(items)
     }
 
     fun formatAll(
@@ -151,6 +162,20 @@ class ClipStackService(private val project: Project) {
     companion object {
         fun getInstance(project: Project): ClipStackService {
             return project.getService(ClipStackService::class.java)
+        }
+
+        fun computeTotalStats(items: List<ClipItem>): StackStats {
+            var totalBytes = 0L
+            var totalTokens = 0L
+            for (item in items) {
+                totalBytes += item.estimatedBytes ?: 0L
+                totalTokens += (item.estimatedTokens ?: 0).toLong()
+            }
+            return StackStats(
+                count = items.size,
+                totalBytes = totalBytes,
+                totalTokens = totalTokens.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            )
         }
     }
 }

@@ -430,6 +430,153 @@ describe('ClipStackStore', () => {
     const exactTwoWithSep = await store.formatAll(async () => ({ status: 'missing' }), 55)
     assert.strictEqual(exactTwoWithSep.processedCount, 2)
     assert.strictEqual(exactTwoWithSep.stoppedEarly, false)
+    assert.strictEqual(exactTwoWithSep.truncatedAtPath, undefined)
     assert.strictEqual(exactTwoWithSep.content.length, 55)
+  })
+
+  it('aggregates total bytes and tokens accurately across additions, deduplication, binary files, and removals', () => {
+    const store = new ClipStackStore()
+    assert.deepStrictEqual(store.getTotalStats(), { count: 0, totalBytes: 0, totalTokens: 0 })
+
+    // Whole text file
+    store.addItem({
+      id: '/proj/src/app.ts',
+      fsPath: '/proj/src/app.ts',
+      relativePath: 'src/app.ts',
+      language: 'typescript',
+      isSnippet: false,
+      previewText: 'Whole file content',
+      addedAt: 1,
+      estimatedBytes: 400,
+      estimatedTokens: 100
+    })
+
+    // Snippet from the same file
+    store.addItem({
+      id: '/proj/src/app.ts#s1',
+      fsPath: '/proj/src/app.ts',
+      relativePath: 'src/app.ts',
+      language: 'typescript',
+      isSnippet: true,
+      lineRange: 'lines 1-5',
+      snippetContent: 'const x = 1;',
+      previewText: 'const x = 1;',
+      addedAt: 2,
+      estimatedBytes: 60,
+      estimatedTokens: 15
+    })
+
+    // Binary file contributes header length only and zero tokens
+    const binaryHeader = 'File: assets/logo.png\n'
+    store.addItem({
+      id: '/proj/assets/logo.png',
+      fsPath: '/proj/assets/logo.png',
+      relativePath: 'assets/logo.png',
+      language: 'plaintext',
+      isSnippet: false,
+      previewText: 'Whole file content',
+      addedAt: 3,
+      estimatedBytes: Buffer.byteLength(binaryHeader, 'utf8'),
+      estimatedTokens: 0
+    })
+
+    // Legacy entry with omitted estimates defaults to 0
+    store.addItem({
+      id: '/proj/legacy.txt',
+      fsPath: '/proj/legacy.txt',
+      relativePath: 'legacy.txt',
+      language: 'plaintext',
+      isSnippet: false,
+      previewText: 'Whole file content',
+      addedAt: 4
+    })
+
+    assert.deepStrictEqual(store.getTotalStats(), {
+      count: 4,
+      totalBytes: 400 + 60 + Buffer.byteLength(binaryHeader, 'utf8'),
+      totalTokens: 115
+    })
+
+    // Re-adding the same whole file replaces its stats instead of double counting
+    store.addItem({
+      id: '/proj/src/app.ts',
+      fsPath: '/proj/src/app.ts',
+      relativePath: 'src/app.ts',
+      language: 'typescript',
+      isSnippet: false,
+      previewText: 'Whole file content',
+      addedAt: 5,
+      estimatedBytes: 800,
+      estimatedTokens: 200
+    })
+    assert.deepStrictEqual(store.getTotalStats(), {
+      count: 4,
+      totalBytes: 800 + 60 + Buffer.byteLength(binaryHeader, 'utf8'),
+      totalTokens: 215
+    })
+
+    store.removeById('/proj/src/app.ts#s1')
+    assert.deepStrictEqual(store.getTotalStats(), {
+      count: 3,
+      totalBytes: 800 + Buffer.byteLength(binaryHeader, 'utf8'),
+      totalTokens: 200
+    })
+
+    store.clear()
+    assert.deepStrictEqual(store.getTotalStats(), { count: 0, totalBytes: 0, totalTokens: 0 })
+  })
+
+  it('reports truncatedAtPath for too_large pre-check, block overflow, and zero remaining budget', async () => {
+    // 1. Pre-check too_large on first item
+    const store1 = new ClipStackStore()
+    store1.addItem({
+      id: 'huge',
+      fsPath: '/proj/db/huge.sql',
+      relativePath: 'db/huge.sql',
+      language: 'sql',
+      isSnippet: false,
+      previewText: 'Whole file',
+      addedAt: 1
+    })
+    const tooLargeRes = await store1.formatAll(async () => ({ status: 'too_large' }), 100)
+    assert.strictEqual(tooLargeRes.stoppedEarly, true)
+    assert.strictEqual(tooLargeRes.processedCount, 0)
+    assert.strictEqual(tooLargeRes.truncatedAtPath, 'db/huge.sql')
+
+    // 2. Block length exceeds remaining budget on second item
+    const store2 = new ClipStackStore()
+    store2.addItems([
+      {
+        id: '1',
+        fsPath: '/proj/src/first.ts',
+        relativePath: 'src/first.ts',
+        language: 'ts',
+        isSnippet: true,
+        snippetContent: 'const a = 1;',
+        previewText: 'const a = 1;',
+        addedAt: 1
+      },
+      {
+        id: '2',
+        fsPath: '/proj/src/second.ts',
+        relativePath: 'src/second.ts',
+        language: 'ts',
+        isSnippet: true,
+        snippetContent: 'const b = 2222222222;',
+        previewText: 'const b = 2222222222;',
+        addedAt: 2
+      }
+    ])
+    const overflowRes = await store2.formatAll(async () => ({ status: 'missing' }), 50)
+    assert.strictEqual(overflowRes.stoppedEarly, true)
+    assert.strictEqual(overflowRes.processedCount, 1)
+    assert.strictEqual(overflowRes.truncatedAtPath, 'src/second.ts')
+
+    // 3. Remaining budget hits <= 0 before reading next item
+    const firstBlockLen = 'File: src/first.ts\n\n```ts\nconst a = 1;\n```\n'.length
+    const zeroRemainingRes = await store2.formatAll(async () => ({ status: 'missing' }), firstBlockLen)
+    assert.strictEqual(zeroRemainingRes.stoppedEarly, true)
+    assert.strictEqual(zeroRemainingRes.processedCount, 1)
+    assert.strictEqual(zeroRemainingRes.truncatedAtPath, 'src/second.ts')
   })
 })

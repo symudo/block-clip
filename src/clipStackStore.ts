@@ -17,6 +17,14 @@ export interface StackEntry {
   snippetContent?: string
   previewText: string
   addedAt: number
+  estimatedBytes?: number
+  estimatedTokens?: number
+}
+
+export interface StackStats {
+  count: number
+  totalBytes: number
+  totalTokens: number
 }
 
 export type FileReadResult =
@@ -31,6 +39,7 @@ export interface FormatAllResult {
   stoppedEarly: boolean
   skippedMissingCount: number
   firstProcessedPath?: string
+  truncatedAtPath?: string
   cancelled?: boolean
 }
 
@@ -129,6 +138,20 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
     return this.items.length
   }
 
+  public getTotalStats(): StackStats {
+    let totalBytes = 0
+    let totalTokens = 0
+    for (const item of this.items) {
+      totalBytes += item.estimatedBytes ?? 0
+      totalTokens += item.estimatedTokens ?? 0
+    }
+    return {
+      count: this.items.length,
+      totalBytes,
+      totalTokens
+    }
+  }
+
   public async formatAll(
     readFileContent: (item: T, remainingBudget: number) => Promise<FileReadResult>,
     maxLength: number = MAX_CONTENT_LENGTH,
@@ -141,6 +164,7 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
     let stoppedEarly = false
     let skippedMissingCount = 0
     let firstProcessedPath: string | undefined
+    let truncatedAtPath: string | undefined
     const total = itemsSnapshot.length
 
     for (let i = 0; i < total; i++) {
@@ -161,6 +185,7 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
       const remaining = maxLength - currentLength - separatorLength
       if (remaining <= 0) {
         stoppedEarly = true
+        truncatedAtPath = item.relativePath
         break
       }
 
@@ -186,6 +211,7 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
         }
         if (readResult.status === 'too_large') {
           stoppedEarly = true
+          truncatedAtPath = item.relativePath
           break
         }
         block =
@@ -196,6 +222,7 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
 
       if (block.length > remaining) {
         stoppedEarly = true
+        truncatedAtPath = item.relativePath
         break
       }
 
@@ -213,6 +240,7 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
       stoppedEarly,
       skippedMissingCount,
       firstProcessedPath,
+      truncatedAtPath,
       cancelled: false
     }
   }

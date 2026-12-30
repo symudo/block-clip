@@ -242,4 +242,101 @@ class ClipStackTest {
             MarkdownFormatter.processFiles(listOf(pceOnHeaderFile), null, maxLength = 1024)
         }
     }
+
+    @Test
+    fun testComputeTotalStatsAndBinaryFileEstimation() {
+        val binaryFile = DummyVirtualFile("logo.png", fakeLength = 5L * 1024 * 1024, failOnRead = true)
+        val binaryEstimate = MarkdownFormatter.estimateFileStats(binaryFile, "assets/logo.png", "plaintext")
+        assertEquals(MarkdownFormatter.utf8ByteLength("File: assets/logo.png\n"), binaryEstimate.bytes)
+        assertEquals(0, binaryEstimate.tokens)
+
+        val closedTextFile = DummyVirtualFile("App.kt", fakeLength = 400L, failOnRead = true)
+        val textEstimate = MarkdownFormatter.estimateFileStats(closedTextFile, "src/App.kt", "kotlin")
+        assertEquals(400L, textEstimate.bytes)
+        assertEquals(100, textEstimate.tokens)
+
+        val items = listOf(
+            ClipItem(
+                file = closedTextFile,
+                relativePath = "src/App.kt",
+                language = "kotlin",
+                isSnippet = false,
+                estimatedBytes = textEstimate.bytes,
+                estimatedTokens = textEstimate.tokens
+            ),
+            ClipItem(
+                file = binaryFile,
+                relativePath = "assets/logo.png",
+                language = "plaintext",
+                isSnippet = false,
+                estimatedBytes = binaryEstimate.bytes,
+                estimatedTokens = binaryEstimate.tokens
+            ),
+            ClipItem(
+                file = closedTextFile,
+                relativePath = "src/App.kt",
+                language = "kotlin",
+                isSnippet = true,
+                lineRange = "lines 1-3",
+                snippetContent = "val x = 1",
+                estimatedBytes = 48L,
+                estimatedTokens = 12
+            ),
+            ClipItem(
+                file = closedTextFile,
+                relativePath = "src/Legacy.kt",
+                language = "kotlin",
+                isSnippet = false
+            )
+        )
+
+        val total = ClipStackService.computeTotalStats(items)
+        assertEquals(4, total.count)
+        assertEquals(400L + binaryEstimate.bytes + 48L, total.totalBytes)
+        assertEquals(112, total.totalTokens)
+    }
+
+    @Test
+    fun testTruncatedAtPathReportedForFilesAndClipItems() {
+        val hugeFile = DummyVirtualFile("huge.sql", fakeLength = 60L * 1024 * 1024, failOnRead = true)
+        val hugeRes = MarkdownFormatter.processFiles(listOf(hugeFile), null)
+        assertEquals(0, hugeRes.processedCount)
+        assertTrue(hugeRes.stoppedEarly)
+        assertEquals("huge.sql", hugeRes.truncatedAtPath)
+
+        val fileA = DummyVirtualFile("A.ts", "export const a = 1;")
+        val fileB = DummyVirtualFile("B.ts", "export const b = 222222222;")
+        val okRes = MarkdownFormatter.processFiles(listOf(fileA, fileB), null)
+        assertFalse(okRes.stoppedEarly)
+        assertEquals(null, okRes.truncatedAtPath)
+
+        val truncatedFilesRes = MarkdownFormatter.processFiles(listOf(fileA, fileB), null, maxLength = 60)
+        assertEquals(1, truncatedFilesRes.processedCount)
+        assertTrue(truncatedFilesRes.stoppedEarly)
+        assertEquals("B.ts", truncatedFilesRes.truncatedAtPath)
+
+        val item1 = ClipItem(
+            file = fileA,
+            relativePath = "src/A.ts",
+            language = "typescript",
+            isSnippet = false
+        )
+        val item2 = ClipItem(
+            file = fileB,
+            relativePath = "src/B.ts",
+            language = "typescript",
+            isSnippet = false
+        )
+        val truncatedStackRes = MarkdownFormatter.processClipItems(listOf(item1, item2), null, maxLength = 60)
+        assertEquals(1, truncatedStackRes.processedCount)
+        assertTrue(truncatedStackRes.stoppedEarly)
+        assertEquals("src/B.ts", truncatedStackRes.truncatedAtPath)
+
+        // Remaining budget hits <= 0 before reading second item
+        val item1Len = MarkdownFormatter.formatClipItem(item1, null).length.toLong()
+        val zeroRemainingRes = MarkdownFormatter.processClipItems(listOf(item1, item2), null, maxLength = item1Len)
+        assertEquals(1, zeroRemainingRes.processedCount)
+        assertTrue(zeroRemainingRes.stoppedEarly)
+        assertEquals("src/B.ts", zeroRemainingRes.truncatedAtPath)
+    }
 }

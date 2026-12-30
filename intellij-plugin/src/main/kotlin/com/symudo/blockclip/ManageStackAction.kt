@@ -41,17 +41,26 @@ class ManageStackAction : AnAction(), DumbAware {
 
             data class PopupEntry(val title: String, val item: ClipItem?, val actionId: String? = null)
 
+            val totalStats = stackService.getTotalStats()
+            val totalStatsStr = MarkdownFormatter.formatStats(totalStats.totalBytes, totalStats.totalTokens)
+
             val entries = mutableListOf<PopupEntry>()
-            entries.add(PopupEntry(BlockClipBundle.message("action.CopyStack.text"), null, "copy"))
+            entries.add(PopupEntry("${BlockClipBundle.message("action.CopyStack.text")} [$totalStatsStr]", null, "copy"))
             entries.add(PopupEntry(BlockClipBundle.message("action.ClearStack.text"), null, "clear"))
 
             items.forEachIndexed { index, item ->
                 val tag = if (item.isSnippet) "(${item.lineRange})" else "(${BlockClipBundle.message("label.whole.file")})"
-                entries.add(PopupEntry("${index + 1}. ${item.relativePath} $tag - ${item.previewText}", item))
+                val itemStats = if (item.estimatedBytes != null && item.estimatedTokens != null) {
+                    " [${MarkdownFormatter.formatStats(item.estimatedBytes, item.estimatedTokens)}]"
+                } else {
+                    ""
+                }
+                val previewSuffix = if (item.previewText.isNotEmpty()) " - ${item.previewText}" else ""
+                entries.add(PopupEntry("${index + 1}. ${item.relativePath} $tag$itemStats$previewSuffix", item))
             }
 
             val step = object : BaseListPopupStep<PopupEntry>(
-                BlockClipBundle.message("title.manage.stack", items.size),
+                BlockClipBundle.message("title.manage.stack", items.size, totalStatsStr),
                 entries
             ) {
                 override fun getTextFor(value: PopupEntry): String = value.title

@@ -39,14 +39,24 @@ private class ClipStackStatusBarWidget(private val project: Project) :
 
     override fun getText(): String {
         if (project.isDisposed) return ""
-        val count = ClipStackService.getInstance(project).count()
-        return if (count > 0) BlockClipBundle.message("statusbar.clipStack.text", count) else ""
+        val stats = ClipStackService.getInstance(project).getTotalStats()
+        return if (stats.count > 0) {
+            val statsStr = MarkdownFormatter.formatStats(stats.totalBytes, stats.totalTokens)
+            BlockClipBundle.message("statusbar.clipStack.text", stats.count, statsStr)
+        } else {
+            ""
+        }
     }
 
     override fun getTooltipText(): String? {
         if (project.isDisposed) return null
-        val count = ClipStackService.getInstance(project).count()
-        return if (count > 0) BlockClipBundle.message("statusbar.clipStack.tooltip", count) else null
+        val stats = ClipStackService.getInstance(project).getTotalStats()
+        return if (stats.count > 0) {
+            val statsStr = MarkdownFormatter.formatStats(stats.totalBytes, stats.totalTokens)
+            BlockClipBundle.message("statusbar.clipStack.tooltip", stats.count, statsStr)
+        } else {
+            null
+        }
     }
 
     override fun getAlignment(): Float = Component.CENTER_ALIGNMENT

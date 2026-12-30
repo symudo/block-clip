@@ -12,5 +12,7 @@ data class ClipItem(
     val lineRange: String? = null,
     val snippetContent: String? = null,
     val previewText: String = "",
-    val addedAt: Long = System.currentTimeMillis()
+    val addedAt: Long = System.currentTimeMillis(),
+    val estimatedBytes: Long? = null,
+    val estimatedTokens: Int? = null
 )

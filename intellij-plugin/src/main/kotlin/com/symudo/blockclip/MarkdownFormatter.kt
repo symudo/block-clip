@@ -255,6 +255,11 @@ object MarkdownFormatter {
         return max(1, ceil(asciiCount / 4.0 + nonAsciiCount / 1.5).toInt())
     }
 
+    fun estimateTokensFromBytes(bytes: Long): Int {
+        if (bytes <= 0L) return 0
+        return max(1L, ceil(bytes / 4.0).toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
     fun formatBytes(bytes: Long): String {
         return when {
             bytes < 1024L -> "$bytes B"
@@ -297,10 +302,43 @@ object MarkdownFormatter {
         return bytes
     }
 
+    fun formatStats(bytes: Long, tokens: Int): String {
+        return "${formatBytes(bytes)}, ${formatTokenCount(tokens)}"
+    }
+
     fun formatStats(text: String): String {
         val byteSize = utf8ByteLength(text)
         val tokens = estimateTokens(text)
-        return "${formatBytes(byteSize)}, ${formatTokenCount(tokens)}"
+        return formatStats(byteSize, tokens)
+    }
+
+    data class StatsEstimate(
+        val bytes: Long,
+        val tokens: Int
+    )
+
+    fun estimateFileStats(file: VirtualFile, relativePath: String, language: String): StatsEstimate {
+        if (isBinaryFile(file)) {
+            return StatsEstimate(utf8ByteLength("File: $relativePath\n"), 0)
+        }
+
+        val app = ApplicationManager.getApplication()
+        if (app != null) {
+            val docText = ReadAction.compute<String?, Throwable> {
+                if (!file.isValid) return@compute null
+                val fdm = FileDocumentManager.getInstance()
+                val doc = fdm.getCachedDocument(file) ?: return@compute null
+                if (fdm.isPartialPreviewOfALargeFile(doc)) null else doc.text
+            }
+            if (docText != null) {
+                val fence = getCodeFence(docText)
+                val formattedBlock = "File: $relativePath\n\n$fence$language\n$docText\n$fence\n"
+                return StatsEstimate(utf8ByteLength(formattedBlock), estimateTokens(formattedBlock))
+            }
+        }
+
+        val size = if (file.isValid) max(0L, file.length) else 0L
+        return StatsEstimate(size, estimateTokensFromBytes(size))
     }
 
     fun getRelativePath(file: VirtualFile, project: Project?): String {
@@ -415,7 +453,8 @@ object MarkdownFormatter {
         val processedCount: Int,
         val stoppedEarly: Boolean,
         val skippedMissingCount: Int = 0,
-        val firstProcessedFileName: String? = null
+        val firstProcessedFileName: String? = null,
+        val truncatedAtPath: String? = null
     )
 
     fun processFiles(
@@ -429,6 +468,7 @@ object MarkdownFormatter {
         var stoppedEarly = false
         var skippedMissing = 0
         var firstProcessedFileName: String? = null
+        var truncatedAtPath: String? = null
         val total = files.size
 
         if (indicator != null && total > 0) {
@@ -442,13 +482,14 @@ object MarkdownFormatter {
                 indicator.text2 = "(${index + 1}/$total) ${file.name}"
             }
 
+            val relativePath = getRelativePath(file, project)
             val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR.length.toLong()
             val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
             if (remaining <= 0L) {
                 stoppedEarly = true
+                truncatedAtPath = relativePath
                 break
             }
-            val relativePath = getRelativePath(file, project)
             val block = if (isBinaryFile(file)) {
                 "File: $relativePath\n"
             } else {
@@ -459,6 +500,7 @@ object MarkdownFormatter {
                     }
                     is FileReadResult.TooLarge -> {
                         stoppedEarly = true
+                        truncatedAtPath = relativePath
                         break
                     }
                     is FileReadResult.Binary -> {
@@ -474,6 +516,7 @@ object MarkdownFormatter {
 
             if (block.length.toLong() > remaining) {
                 stoppedEarly = true
+                truncatedAtPath = relativePath
                 break
             }
             if (firstProcessedFileName == null) {
@@ -484,7 +527,14 @@ object MarkdownFormatter {
         }
 
         val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
-        return ProcessResult(finalContent, formattedContents.size, stoppedEarly, skippedMissing, firstProcessedFileName)
+        return ProcessResult(
+            finalContent,
+            formattedContents.size,
+            stoppedEarly,
+            skippedMissing,
+            firstProcessedFileName,
+            truncatedAtPath
+        )
     }
 
     fun formatClipItem(item: ClipItem, project: Project?): String {
@@ -525,6 +575,7 @@ object MarkdownFormatter {
         var stoppedEarly = false
         var skippedMissing = 0
         var firstProcessedFileName: String? = null
+        var truncatedAtPath: String? = null
         val total = items.size
 
         if (indicator != null && total > 0) {
@@ -538,13 +589,14 @@ object MarkdownFormatter {
                 indicator.text2 = "(${index + 1}/$total) ${item.file.name}"
             }
 
+            val relativePath = item.relativePath.ifEmpty { getRelativePath(item.file, project) }
             val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR.length.toLong()
             val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
             if (remaining <= 0L) {
                 stoppedEarly = true
+                truncatedAtPath = relativePath
                 break
             }
-            val relativePath = item.relativePath.ifEmpty { getRelativePath(item.file, project) }
             val block = if (!item.isSnippet && isBinaryFile(item.file)) {
                 "File: $relativePath\n"
             } else if (item.isSnippet) {
@@ -560,6 +612,7 @@ object MarkdownFormatter {
                     }
                     is FileReadResult.TooLarge -> {
                         stoppedEarly = true
+                        truncatedAtPath = relativePath
                         break
                     }
                     is FileReadResult.Binary -> {
@@ -574,6 +627,7 @@ object MarkdownFormatter {
 
             if (block.length.toLong() > remaining) {
                 stoppedEarly = true
+                truncatedAtPath = relativePath
                 break
             }
             if (firstProcessedFileName == null) {
@@ -584,6 +638,13 @@ object MarkdownFormatter {
         }
 
         val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
-        return ProcessResult(finalContent, formattedContents.size, stoppedEarly, skippedMissing, firstProcessedFileName)
+        return ProcessResult(
+            finalContent,
+            formattedContents.size,
+            stoppedEarly,
+            skippedMissing,
+            firstProcessedFileName,
+            truncatedAtPath
+        )
     }
 }

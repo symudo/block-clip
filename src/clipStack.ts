@@ -1,7 +1,13 @@
 import * as fs from 'node:fs/promises'
 import * as vscode from 'vscode'
-import { ClipStackStore, type FormatAllOptions, type FormatAllResult, type StackEntry } from './clipStackStore'
-import { isBinaryBuffer, normalizePathKey } from './formatter'
+import {
+  ClipStackStore,
+  type FormatAllOptions,
+  type FormatAllResult,
+  type StackEntry,
+  type StackStats
+} from './clipStackStore'
+import { formatByteAndTokenStats, isBinaryBuffer, normalizePathKey } from './formatter'
 
 export interface ClipItem extends StackEntry {
   uri: vscode.Uri
@@ -90,11 +96,20 @@ export class ClipStackManager {
     return this.store.count()
   }
 
+  public getTotalStats(): StackStats {
+    return this.store.getTotalStats()
+  }
+
   public updateStatusBar(): void {
-    const count = this.store.count()
+    const { count, totalBytes, totalTokens } = this.store.getTotalStats()
     if (count > 0) {
-      this.statusBarItem.text = `$(layers) ${vscode.l10n.t('Clip Stack: {0}', count)}`
-      this.statusBarItem.tooltip = vscode.l10n.t('Clip Stack contains {0} item(s). Click to manage or copy.', count)
+      const statsStr = formatByteAndTokenStats(totalBytes, totalTokens)
+      this.statusBarItem.text = `$(layers) ${vscode.l10n.t('Clip Stack: {0} ({1})', count, statsStr)}`
+      this.statusBarItem.tooltip = vscode.l10n.t(
+        'Clip Stack contains {0} item(s) [{1}]. Click to manage or copy.',
+        count,
+        statsStr
+      )
       this.statusBarItem.show()
     } else {
       this.statusBarItem.hide()
