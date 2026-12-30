@@ -242,4 +242,65 @@ class ClipStackTest {
             MarkdownFormatter.processFiles(listOf(pceOnHeaderFile), null, maxLength = 1024)
         }
     }
+
+    @Test
+    fun testProcessFilesAndClipItemsTrackSkippedBySizeCountAndStoppedAtPath() {
+        val missingFile = DummyVirtualFile("missing.kt", valid = false)
+        val okFile = DummyVirtualFile("ok.kt", rawContent = "fun ok() = 1")
+        val hugeFile = DummyVirtualFile("huge.sql", fakeLength = 60L * 1024 * 1024, failOnRead = true)
+        val afterFile = DummyVirtualFile("after.kt", rawContent = "fun after() = 2")
+
+        // processFiles: combined missing + size-limit
+        val filesCombined = MarkdownFormatter.processFiles(
+            listOf(missingFile, okFile, hugeFile, afterFile),
+            null,
+            maxLength = 1024
+        )
+        assertEquals(1, filesCombined.processedCount)
+        assertEquals(1, filesCombined.skippedMissingCount)
+        assertTrue(filesCombined.stoppedEarly)
+        assertEquals(2, filesCombined.skippedBySizeCount)
+        assertEquals("huge.sql", filesCombined.stoppedAtPath)
+
+        // processFiles: zero-copied with all missing
+        val filesAllMissing = MarkdownFormatter.processFiles(listOf(missingFile), null, maxLength = 1024)
+        assertEquals(0, filesAllMissing.processedCount)
+        assertEquals(1, filesAllMissing.skippedMissingCount)
+        assertFalse(filesAllMissing.stoppedEarly)
+        assertEquals(0, filesAllMissing.skippedBySizeCount)
+        assertEquals(null, filesAllMissing.stoppedAtPath)
+
+        // processClipItems: combined missing + size-limit
+        val clipCombined = MarkdownFormatter.processClipItems(
+            listOf(
+                ClipItem(file = missingFile, relativePath = "src/missing.kt", language = "kotlin", isSnippet = false),
+                ClipItem(file = okFile, relativePath = "src/ok.kt", language = "kotlin", isSnippet = false),
+                ClipItem(file = hugeFile, relativePath = "db/huge.sql", language = "sql", isSnippet = false),
+                ClipItem(file = afterFile, relativePath = "src/after.kt", language = "kotlin", isSnippet = false)
+            ),
+            null,
+            maxLength = 1024
+        )
+        assertEquals(1, clipCombined.processedCount)
+        assertEquals(1, clipCombined.skippedMissingCount)
+        assertTrue(clipCombined.stoppedEarly)
+        assertEquals(2, clipCombined.skippedBySizeCount)
+        assertEquals("huge.sql", clipCombined.stoppedAtPath)
+
+        // processClipItems: zero-copied with missing + size-limit
+        val clipZeroCombined = MarkdownFormatter.processClipItems(
+            listOf(
+                ClipItem(file = missingFile, relativePath = "src/missing.kt", language = "kotlin", isSnippet = false),
+                ClipItem(file = hugeFile, relativePath = "db/huge.sql", language = "sql", isSnippet = false),
+                ClipItem(file = afterFile, relativePath = "src/after.kt", language = "kotlin", isSnippet = false)
+            ),
+            null,
+            maxLength = 1024
+        )
+        assertEquals(0, clipZeroCombined.processedCount)
+        assertEquals(1, clipZeroCombined.skippedMissingCount)
+        assertTrue(clipZeroCombined.stoppedEarly)
+        assertEquals(2, clipZeroCombined.skippedBySizeCount)
+        assertEquals("huge.sql", clipZeroCombined.stoppedAtPath)
+    }
 }

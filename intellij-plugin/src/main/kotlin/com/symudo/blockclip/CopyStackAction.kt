@@ -1,7 +1,5 @@
 package com.symudo.blockclip
 
-import com.intellij.notification.NotificationAction
-import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
@@ -58,12 +56,11 @@ class CopyStackAction : AnAction(), DumbAware {
                         val result = stackService.formatAll(maxLength, indicator)
 
                         if (result.processedCount == 0) {
-                            val warnMsg = if (result.stoppedEarly) {
-                                BlockClipBundle.message("notification.error.too.large", maxSizeMB)
-                            } else {
-                                BlockClipBundle.message("notification.stack.no.readable")
-                            }
-                            notify(project, warnMsg, NotificationType.WARNING)
+                            val plan = CopyNotificationHelper.buildStackCopyNotification(
+                                result = result,
+                                maxSizeMB = maxSizeMB
+                            )
+                            CopyNotificationHelper.notify(project, plan)
                             return
                         }
 
@@ -72,25 +69,15 @@ class CopyStackAction : AnAction(), DumbAware {
                         CopyPasteManager.getInstance().setContents(StringSelection(result.content))
                         val stats = MarkdownFormatter.formatStats(result.content)
 
-                        val message = if (result.stoppedEarly) {
-                            BlockClipBundle.message("notification.stack.copied.truncated", result.processedCount, stats)
-                        } else {
-                            BlockClipBundle.message("notification.stack.copied.all", result.processedCount, stats)
-                        }
-
-                        val type = if (result.stoppedEarly) NotificationType.WARNING else NotificationType.INFORMATION
-                        val notification = NotificationGroupManager.getInstance()
-                            .getNotificationGroup("BlockClip Notification")
-                            .createNotification(message, type)
-
-                        notification.addAction(
-                            NotificationAction.createSimpleExpiring(BlockClipBundle.message("action.ClearStack.short.text")) {
-                                if (project.isDisposed) return@createSimpleExpiring
-                                stackService.clear()
-                                notify(project, BlockClipBundle.message("notification.stack.cleared"), NotificationType.INFORMATION)
-                            }
+                        val plan = CopyNotificationHelper.buildStackCopyNotification(
+                            result = result,
+                            maxSizeMB = maxSizeMB,
+                            stats = stats
                         )
-                        notification.notify(project)
+                        CopyNotificationHelper.notify(project, plan) {
+                            stackService.clear()
+                            notify(project, BlockClipBundle.message("notification.stack.cleared"), NotificationType.INFORMATION)
+                        }
                     } catch (ex: Exception) {
                         if (ex is ProcessCanceledException) throw ex
                         notify(
@@ -104,11 +91,7 @@ class CopyStackAction : AnAction(), DumbAware {
         }
 
         private fun notify(project: Project?, content: String, type: NotificationType) {
-            if (project != null && project.isDisposed) return
-            NotificationGroupManager.getInstance()
-                .getNotificationGroup("BlockClip Notification")
-                .createNotification(content, type)
-                .notify(project)
+            CopyNotificationHelper.notify(project, content, type)
         }
     }
 }

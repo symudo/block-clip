@@ -430,6 +430,81 @@ describe('ClipStackStore', () => {
     const exactTwoWithSep = await store.formatAll(async () => ({ status: 'missing' }), 55)
     assert.strictEqual(exactTwoWithSep.processedCount, 2)
     assert.strictEqual(exactTwoWithSep.stoppedEarly, false)
+    assert.strictEqual(exactTwoWithSep.skippedBySizeCount, 0)
+    assert.strictEqual(exactTwoWithSep.stoppedAtPath, undefined)
     assert.strictEqual(exactTwoWithSep.content.length, 55)
+  })
+
+  it('tracks skippedBySizeCount and stoppedAtPath for zero-copied, size-limit-only, and combined missing + size-limit outcomes', async () => {
+    const store = new ClipStackStore()
+    store.addItems([
+      {
+        id: '1',
+        fsPath: '/proj/src/missing.ts',
+        relativePath: 'src/missing.ts',
+        language: 'typescript',
+        isSnippet: false,
+        previewText: 'missing',
+        addedAt: 1
+      },
+      {
+        id: '2',
+        fsPath: '/proj/src/ok.ts',
+        relativePath: 'src/ok.ts',
+        language: 'typescript',
+        isSnippet: false,
+        previewText: 'ok',
+        addedAt: 2
+      },
+      {
+        id: '3',
+        fsPath: '/proj/data/huge.sql',
+        relativePath: 'data/huge.sql',
+        language: 'sql',
+        isSnippet: false,
+        previewText: 'huge',
+        addedAt: 3
+      },
+      {
+        id: '4',
+        fsPath: '/proj/src/after.ts',
+        relativePath: 'src/after.ts',
+        language: 'typescript',
+        isSnippet: false,
+        previewText: 'after',
+        addedAt: 4
+      }
+    ])
+
+    // Combined missing + size-limit (processedCount > 0)
+    const combined = await store.formatAll(async (item) => {
+      if (item.id === '1') return { status: 'missing' }
+      if (item.id === '3') return { status: 'too_large' }
+      return { status: 'ok', content: 'export const x = 1;' }
+    })
+    assert.strictEqual(combined.processedCount, 1)
+    assert.strictEqual(combined.skippedMissingCount, 1)
+    assert.strictEqual(combined.stoppedEarly, true)
+    assert.strictEqual(combined.skippedBySizeCount, 2)
+    assert.strictEqual(combined.stoppedAtPath, 'huge.sql')
+
+    // Zero-copied due to missing + size-limit
+    const zeroCombined = await store.formatAll(async (item) => {
+      if (item.id === '1') return { status: 'missing' }
+      return { status: 'too_large' }
+    })
+    assert.strictEqual(zeroCombined.processedCount, 0)
+    assert.strictEqual(zeroCombined.skippedMissingCount, 1)
+    assert.strictEqual(zeroCombined.stoppedEarly, true)
+    assert.strictEqual(zeroCombined.skippedBySizeCount, 3)
+    assert.strictEqual(zeroCombined.stoppedAtPath, 'ok.ts')
+
+    // Zero-copied because all items are missing
+    const allMissing = await store.formatAll(async () => ({ status: 'missing' }))
+    assert.strictEqual(allMissing.processedCount, 0)
+    assert.strictEqual(allMissing.skippedMissingCount, 4)
+    assert.strictEqual(allMissing.stoppedEarly, false)
+    assert.strictEqual(allMissing.skippedBySizeCount, 0)
+    assert.strictEqual(allMissing.stoppedAtPath, undefined)
   })
 })

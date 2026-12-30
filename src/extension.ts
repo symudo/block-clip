@@ -4,6 +4,15 @@ import ignore from 'ignore'
 import * as vscode from 'vscode'
 import { ClipStackManager } from './clipStack'
 import {
+  buildFilesCopyNotification,
+  buildFolderCopyNotification,
+  buildSelectionCopyNotification,
+  buildStackCopyNotification,
+  type CopyNotificationPlan,
+  dispatchCopyNotification,
+  OPEN_SETTINGS_COMMAND
+} from './copyNotification'
+import {
   BLOCK_SEPARATOR,
   DEFAULT_MAX_CONTENT_SIZE_MB,
   formatFileBlock,
@@ -25,8 +34,20 @@ interface ProcessUrisResult {
   processedCount: number
   stoppedEarly: boolean
   skippedMissingCount: number
+  skippedBySizeCount: number
+  stoppedAtPath?: string
   firstProcessedPath?: string
   cancelled?: boolean
+}
+
+function showCopyNotification(plan: CopyNotificationPlan, onClearStack?: () => void): void {
+  void dispatchCopyNotification(plan, {
+    t: (message, ...args) => vscode.l10n.t(message, ...args),
+    showInformationMessage: (message, ...items) => vscode.window.showInformationMessage(message, ...items),
+    showWarningMessage: (message, ...items) => vscode.window.showWarningMessage(message, ...items),
+    openSettings: (settingId) => vscode.commands.executeCommand(OPEN_SETTINGS_COMMAND, settingId),
+    onClearStack
+  })
 }
 
 type ProgressReporter = vscode.Progress<{ message?: string; increment?: number }>
@@ -384,6 +405,8 @@ async function processUris(
   let currentLength = 0
   let stoppedEarly = false
   let skippedMissingCount = 0
+  let skippedBySizeCount = 0
+  let stoppedAtPath: string | undefined
   let firstProcessedPath: string | undefined
   const total = uris.length
   const reportItem = progress ? createItemProgressCallback(progress) : undefined
@@ -395,6 +418,7 @@ async function processUris(
         processedCount: 0,
         stoppedEarly: false,
         skippedMissingCount,
+        skippedBySizeCount: 0,
         cancelled: true
       }
     }
@@ -407,6 +431,8 @@ async function processUris(
     const remaining = maxLength - currentLength - separatorLength
     if (remaining <= 0) {
       stoppedEarly = true
+      skippedBySizeCount = total - i
+      stoppedAtPath = displayName
       break
     }
 
@@ -418,6 +444,7 @@ async function processUris(
         processedCount: 0,
         stoppedEarly: false,
         skippedMissingCount,
+        skippedBySizeCount: 0,
         cancelled: true
       }
     }
@@ -428,6 +455,8 @@ async function processUris(
     }
     if (result.status === 'too_large') {
       stoppedEarly = true
+      skippedBySizeCount = total - i
+      stoppedAtPath = displayName
       break
     }
 
@@ -444,6 +473,8 @@ async function processUris(
     processedCount: allFormattedContents.length,
     stoppedEarly,
     skippedMissingCount,
+    skippedBySizeCount,
+    stoppedAtPath,
     firstProcessedPath,
     cancelled: false
   }
@@ -571,36 +602,48 @@ async function copyMixedTargetUris(targetUris: vscode.Uri[]): Promise<void> {
     return
   }
 
-  const { content: finalContent, processedCount, stoppedEarly, firstProcessedPath } = runResult.result
+  const {
+    content: finalContent,
+    processedCount,
+    stoppedEarly,
+    skippedMissingCount,
+    skippedBySizeCount,
+    stoppedAtPath,
+    firstProcessedPath
+  } = runResult.result
 
   if (processedCount === 0) {
-    vscode.window.showWarningMessage(
-      stoppedEarly
-        ? vscode.l10n.t('No files copied. File size exceeds the {0}MB limit.', sizeMB)
-        : vscode.l10n.t('No valid files found in the selection.')
+    showCopyNotification(
+      buildFilesCopyNotification({
+        processedCount,
+        stoppedEarly,
+        skippedMissingCount,
+        skippedBySizeCount,
+        stoppedAtPath,
+        maxSizeMB: sizeMB,
+        t: (message, ...args) => vscode.l10n.t(message, ...args)
+      })
     )
     return
   }
 
   await vscode.env.clipboard.writeText(finalContent)
   const contentStats = formatStats(finalContent)
+  const copiedName = path.basename(firstProcessedPath ?? runResult.firstFileUri?.fsPath ?? '')
 
-  if (stoppedEarly) {
-    vscode.window.showWarningMessage(
-      vscode.l10n.t(
-        'Copied {0} file(s) [{1}]. Some files were skipped due to size limits.',
-        processedCount,
-        contentStats
-      )
-    )
-  } else if (processedCount > 1) {
-    vscode.window.showInformationMessage(
-      vscode.l10n.t('Copied contents of {0} file(s) [{1}].', processedCount, contentStats)
-    )
-  } else {
-    const copiedName = path.basename(firstProcessedPath ?? runResult.firstFileUri?.fsPath ?? '')
-    vscode.window.showInformationMessage(vscode.l10n.t('Code copied: {0} [{1}]', copiedName, contentStats))
-  }
+  showCopyNotification(
+    buildFilesCopyNotification({
+      processedCount,
+      stoppedEarly,
+      skippedMissingCount,
+      skippedBySizeCount,
+      stoppedAtPath,
+      firstProcessedName: copiedName,
+      stats: contentStats,
+      maxSizeMB: sizeMB,
+      t: (message, ...args) => vscode.l10n.t(message, ...args)
+    })
+  )
 }
 
 export function activate(context: vscode.ExtensionContext) {
@@ -624,15 +667,30 @@ export function activate(context: vscode.ExtensionContext) {
       const lang = getLanguage(doc.uri.fsPath, doc.languageId)
       const formatted = sanitizeForClipboard(formatFileBlock(relPath, lang, snippetText, lineRange))
 
+      const fileName = path.basename(relPath) || relPath
       if (formatted.length > maxLength) {
-        vscode.window.showWarningMessage(vscode.l10n.t('Selected content exceeds the {0}MB size limit.', sizeMB))
+        showCopyNotification(
+          buildSelectionCopyNotification({
+            exceededSizeLimit: true,
+            fileName,
+            maxSizeMB: sizeMB,
+            t: (message, ...args) => vscode.l10n.t(message, ...args)
+          })
+        )
         return
       }
 
       await vscode.env.clipboard.writeText(formatted)
       const stats = formatStats(formatted)
-      vscode.window.showInformationMessage(
-        vscode.l10n.t('Snippet copied: {0} ({1}) [{2}]', path.basename(relPath), lineRange, stats)
+      showCopyNotification(
+        buildSelectionCopyNotification({
+          exceededSizeLimit: false,
+          fileName,
+          lineRange,
+          stats,
+          maxSizeMB: sizeMB,
+          t: (message, ...args) => vscode.l10n.t(message, ...args)
+        })
       )
     } catch (error) {
       console.error(error)
@@ -747,13 +805,27 @@ export function activate(context: vscode.ExtensionContext) {
           return
         }
 
-        const { content: finalContent, processedCount, stoppedEarly } = runResult.result
+        const {
+          content: finalContent,
+          processedCount,
+          stoppedEarly,
+          skippedMissingCount,
+          skippedBySizeCount,
+          stoppedAtPath
+        } = runResult.result
 
         if (processedCount === 0) {
-          vscode.window.showWarningMessage(
-            stoppedEarly
-              ? vscode.l10n.t('No files copied. File size exceeds the {0}MB limit.', sizeMB)
-              : vscode.l10n.t('The selected folder is empty or contains no copyable files.')
+          showCopyNotification(
+            buildFolderCopyNotification({
+              folderName,
+              processedCount,
+              stoppedEarly,
+              skippedMissingCount,
+              skippedBySizeCount,
+              stoppedAtPath,
+              maxSizeMB: sizeMB,
+              t: (message, ...args) => vscode.l10n.t(message, ...args)
+            })
           )
           return
         }
@@ -761,20 +833,19 @@ export function activate(context: vscode.ExtensionContext) {
         await vscode.env.clipboard.writeText(finalContent)
         const contentStats = formatStats(finalContent)
 
-        if (stoppedEarly) {
-          vscode.window.showWarningMessage(
-            vscode.l10n.t(
-              "Copied {1} item(s) from folder '{0}' [{2}]. Some files were skipped due to size limits.",
-              folderName,
-              processedCount,
-              contentStats
-            )
-          )
-        } else {
-          vscode.window.showInformationMessage(
-            vscode.l10n.t("Copied {1} item(s) from folder '{0}' [{2}].", folderName, processedCount, contentStats)
-          )
-        }
+        showCopyNotification(
+          buildFolderCopyNotification({
+            folderName,
+            processedCount,
+            stoppedEarly,
+            skippedMissingCount,
+            skippedBySizeCount,
+            stoppedAtPath,
+            stats: contentStats,
+            maxSizeMB: sizeMB,
+            t: (message, ...args) => vscode.l10n.t(message, ...args)
+          })
+        )
       } catch (error) {
         console.error(error)
         const message = getErrorMessage(error)
@@ -960,6 +1031,9 @@ export function activate(context: vscode.ExtensionContext) {
         content: finalContent,
         processedCount,
         stoppedEarly,
+        skippedMissingCount,
+        skippedBySizeCount,
+        stoppedAtPath,
         cancelled
       } = stackManager.count() > 1
         ? await vscode.window.withProgress(
@@ -983,38 +1057,39 @@ export function activate(context: vscode.ExtensionContext) {
       }
 
       if (processedCount === 0) {
-        vscode.window.showWarningMessage(
-          stoppedEarly
-            ? vscode.l10n.t('No items copied from clip stack. Content exceeds the {0}MB limit.', sizeMB)
-            : vscode.l10n.t('No readable files remain in the clip stack.')
+        showCopyNotification(
+          buildStackCopyNotification({
+            processedCount,
+            stoppedEarly,
+            skippedMissingCount,
+            skippedBySizeCount,
+            stoppedAtPath,
+            maxSizeMB: sizeMB,
+            t: (message, ...args) => vscode.l10n.t(message, ...args)
+          })
         )
         return
       }
 
       await vscode.env.clipboard.writeText(finalContent)
       const contentStats = formatStats(finalContent)
-      const clearBtn = vscode.l10n.t('Clear Stack')
 
-      const promptPromise = stoppedEarly
-        ? vscode.window.showWarningMessage(
-            vscode.l10n.t(
-              'Copied {0} item(s) from clip stack [{1}]. Some were skipped due to size limits.',
-              processedCount,
-              contentStats
-            ),
-            clearBtn
-          )
-        : vscode.window.showInformationMessage(
-            vscode.l10n.t('Copied all {0} item(s) from clip stack [{1}]!', processedCount, contentStats),
-            clearBtn
-          )
-
-      promptPromise.then((choice) => {
-        if (choice === clearBtn) {
+      showCopyNotification(
+        buildStackCopyNotification({
+          processedCount,
+          stoppedEarly,
+          skippedMissingCount,
+          skippedBySizeCount,
+          stoppedAtPath,
+          stats: contentStats,
+          maxSizeMB: sizeMB,
+          t: (message, ...args) => vscode.l10n.t(message, ...args)
+        }),
+        () => {
           stackManager.clear()
           vscode.window.showInformationMessage(vscode.l10n.t('Cleared clip stack.'))
         }
-      })
+      )
     } catch (error) {
       console.error(error)
       const message = getErrorMessage(error)

@@ -30,8 +30,16 @@ export interface FormatAllResult {
   processedCount: number
   stoppedEarly: boolean
   skippedMissingCount: number
+  skippedBySizeCount: number
+  stoppedAtPath?: string
   firstProcessedPath?: string
   cancelled?: boolean
+}
+
+function getItemBasename(item: Pick<StackEntry, 'relativePath' | 'fsPath'>): string {
+  const raw = item.relativePath || item.fsPath
+  const parts = raw.split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] || raw
 }
 
 export interface FormatAllOptions<T> {
@@ -140,6 +148,8 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
     let currentLength = 0
     let stoppedEarly = false
     let skippedMissingCount = 0
+    let skippedBySizeCount = 0
+    let stoppedAtPath: string | undefined
     let firstProcessedPath: string | undefined
     const total = itemsSnapshot.length
 
@@ -150,6 +160,7 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
           processedCount: 0,
           stoppedEarly: false,
           skippedMissingCount,
+          skippedBySizeCount: 0,
           cancelled: true
         }
       }
@@ -161,6 +172,8 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
       const remaining = maxLength - currentLength - separatorLength
       if (remaining <= 0) {
         stoppedEarly = true
+        skippedBySizeCount = total - i
+        stoppedAtPath = getItemBasename(item)
         break
       }
 
@@ -177,6 +190,7 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
             processedCount: 0,
             stoppedEarly: false,
             skippedMissingCount,
+            skippedBySizeCount: 0,
             cancelled: true
           }
         }
@@ -186,6 +200,8 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
         }
         if (readResult.status === 'too_large') {
           stoppedEarly = true
+          skippedBySizeCount = total - i
+          stoppedAtPath = getItemBasename(item)
           break
         }
         block =
@@ -196,6 +212,8 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
 
       if (block.length > remaining) {
         stoppedEarly = true
+        skippedBySizeCount = total - i
+        stoppedAtPath = getItemBasename(item)
         break
       }
 
@@ -212,6 +230,8 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
       processedCount: formattedBlocks.length,
       stoppedEarly,
       skippedMissingCount,
+      skippedBySizeCount,
+      stoppedAtPath,
       firstProcessedPath,
       cancelled: false
     }

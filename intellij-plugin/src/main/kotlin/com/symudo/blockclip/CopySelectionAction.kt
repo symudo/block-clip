@@ -1,7 +1,5 @@
 package com.symudo.blockclip
 
-import com.intellij.notification.NotificationGroupManager
-import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
@@ -57,26 +55,26 @@ class CopySelectionAction : AnAction(), DumbAware {
             val maxLength = BlockClipSettings.getCurrentMaxLength()
             val formatted = MarkdownFormatter.formatSelection(file, project, selectedText, lineRange)
             if (formatted.length.toLong() > maxLength) {
-                notify(project, BlockClipBundle.message("notification.error.too.large", maxSizeMB), NotificationType.WARNING)
+                val plan = CopyNotificationHelper.buildSelectionCopyNotification(
+                    exceededSizeLimit = true,
+                    fileName = file.name,
+                    maxSizeMB = maxSizeMB
+                )
+                CopyNotificationHelper.notify(project, plan)
                 return true
             }
 
             CopyPasteManager.getInstance().setContents(StringSelection(formatted))
             val stats = MarkdownFormatter.formatStats(formatted)
-            notify(
-                project,
-                BlockClipBundle.message("notification.copied.snippet", file.name, lineRange, stats),
-                NotificationType.INFORMATION
+            val plan = CopyNotificationHelper.buildSelectionCopyNotification(
+                exceededSizeLimit = false,
+                fileName = file.name,
+                lineRange = lineRange,
+                stats = stats,
+                maxSizeMB = maxSizeMB
             )
+            CopyNotificationHelper.notify(project, plan)
             return true
-        }
-
-        private fun notify(project: com.intellij.openapi.project.Project?, content: String, type: NotificationType) {
-            if (project != null && project.isDisposed) return
-            NotificationGroupManager.getInstance()
-                .getNotificationGroup("BlockClip Notification")
-                .createNotification(content, type)
-                .notify(project)
         }
     }
 }

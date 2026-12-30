@@ -1,6 +1,5 @@
 package com.symudo.blockclip
 
-import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUpdateThread
@@ -71,12 +70,12 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
                     val result = MarkdownFormatter.processFiles(files, project, maxLength, indicator)
 
                     if (result.processedCount == 0) {
-                        val warnMsg = if (result.stoppedEarly) {
-                            BlockClipBundle.message("notification.error.too.large", maxSizeMB)
-                        } else {
-                            BlockClipBundle.message("notification.empty.folder")
-                        }
-                        notify(project, warnMsg, NotificationType.WARNING)
+                        val plan = CopyNotificationHelper.buildFolderCopyNotification(
+                            folderName = folderName,
+                            result = result,
+                            maxSizeMB = maxSizeMB
+                        )
+                        CopyNotificationHelper.notify(project, plan)
                         return
                     }
 
@@ -85,24 +84,13 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
                     CopyPasteManager.getInstance().setContents(StringSelection(result.content))
                     val stats = MarkdownFormatter.formatStats(result.content)
 
-                    val message = if (result.stoppedEarly) {
-                        BlockClipBundle.message(
-                            "notification.copied.truncated.folder",
-                            folderName,
-                            result.processedCount,
-                            stats
-                        )
-                    } else {
-                        BlockClipBundle.message(
-                            "notification.copied.folder",
-                            folderName,
-                            result.processedCount,
-                            stats
-                        )
-                    }
-
-                    val type = if (result.stoppedEarly) NotificationType.WARNING else NotificationType.INFORMATION
-                    notify(project, message, type)
+                    val plan = CopyNotificationHelper.buildFolderCopyNotification(
+                        folderName = folderName,
+                        result = result,
+                        maxSizeMB = maxSizeMB,
+                        stats = stats
+                    )
+                    CopyNotificationHelper.notify(project, plan)
                 } catch (ex: Exception) {
                     if (ex is ProcessCanceledException) {
                         throw ex
@@ -136,10 +124,6 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
     }
 
     private fun notify(project: com.intellij.openapi.project.Project?, content: String, type: NotificationType) {
-        if (project != null && project.isDisposed) return
-        NotificationGroupManager.getInstance()
-            .getNotificationGroup("BlockClip Notification")
-            .createNotification(content, type)
-            .notify(project)
+        CopyNotificationHelper.notify(project, content, type)
     }
 }

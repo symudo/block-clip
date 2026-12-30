@@ -415,8 +415,16 @@ object MarkdownFormatter {
         val processedCount: Int,
         val stoppedEarly: Boolean,
         val skippedMissingCount: Int = 0,
-        val firstProcessedFileName: String? = null
+        val firstProcessedFileName: String? = null,
+        val skippedBySizeCount: Int = 0,
+        val stoppedAtPath: String? = null
     )
+
+    private fun extractBasename(path: String): String {
+        val trimmed = path.trim()
+        if (trimmed.isEmpty()) return ""
+        return trimmed.split('/', '\\').lastOrNull { it.isNotEmpty() } ?: trimmed
+    }
 
     fun processFiles(
         files: List<VirtualFile>,
@@ -428,6 +436,8 @@ object MarkdownFormatter {
         var currentLength = 0L
         var stoppedEarly = false
         var skippedMissing = 0
+        var skippedBySize = 0
+        var stoppedAtPath: String? = null
         var firstProcessedFileName: String? = null
         val total = files.size
 
@@ -446,6 +456,8 @@ object MarkdownFormatter {
             val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
             if (remaining <= 0L) {
                 stoppedEarly = true
+                skippedBySize = total - index
+                stoppedAtPath = file.name.ifBlank { extractBasename(file.path) }
                 break
             }
             val relativePath = getRelativePath(file, project)
@@ -459,6 +471,8 @@ object MarkdownFormatter {
                     }
                     is FileReadResult.TooLarge -> {
                         stoppedEarly = true
+                        skippedBySize = total - index
+                        stoppedAtPath = file.name.ifBlank { extractBasename(relativePath) }
                         break
                     }
                     is FileReadResult.Binary -> {
@@ -474,6 +488,8 @@ object MarkdownFormatter {
 
             if (block.length.toLong() > remaining) {
                 stoppedEarly = true
+                skippedBySize = total - index
+                stoppedAtPath = file.name.ifBlank { extractBasename(relativePath) }
                 break
             }
             if (firstProcessedFileName == null) {
@@ -484,7 +500,15 @@ object MarkdownFormatter {
         }
 
         val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
-        return ProcessResult(finalContent, formattedContents.size, stoppedEarly, skippedMissing, firstProcessedFileName)
+        return ProcessResult(
+            content = finalContent,
+            processedCount = formattedContents.size,
+            stoppedEarly = stoppedEarly,
+            skippedMissingCount = skippedMissing,
+            firstProcessedFileName = firstProcessedFileName,
+            skippedBySizeCount = skippedBySize,
+            stoppedAtPath = stoppedAtPath
+        )
     }
 
     fun formatClipItem(item: ClipItem, project: Project?): String {
@@ -524,6 +548,8 @@ object MarkdownFormatter {
         var currentLength = 0L
         var stoppedEarly = false
         var skippedMissing = 0
+        var skippedBySize = 0
+        var stoppedAtPath: String? = null
         var firstProcessedFileName: String? = null
         val total = items.size
 
@@ -540,8 +566,11 @@ object MarkdownFormatter {
 
             val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR.length.toLong()
             val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
+            val itemDisplayName = item.file.name.ifBlank { extractBasename(item.relativePath) }
             if (remaining <= 0L) {
                 stoppedEarly = true
+                skippedBySize = total - index
+                stoppedAtPath = itemDisplayName
                 break
             }
             val relativePath = item.relativePath.ifEmpty { getRelativePath(item.file, project) }
@@ -560,6 +589,8 @@ object MarkdownFormatter {
                     }
                     is FileReadResult.TooLarge -> {
                         stoppedEarly = true
+                        skippedBySize = total - index
+                        stoppedAtPath = itemDisplayName
                         break
                     }
                     is FileReadResult.Binary -> {
@@ -574,6 +605,8 @@ object MarkdownFormatter {
 
             if (block.length.toLong() > remaining) {
                 stoppedEarly = true
+                skippedBySize = total - index
+                stoppedAtPath = itemDisplayName
                 break
             }
             if (firstProcessedFileName == null) {
@@ -584,6 +617,14 @@ object MarkdownFormatter {
         }
 
         val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
-        return ProcessResult(finalContent, formattedContents.size, stoppedEarly, skippedMissing, firstProcessedFileName)
+        return ProcessResult(
+            content = finalContent,
+            processedCount = formattedContents.size,
+            stoppedEarly = stoppedEarly,
+            skippedMissingCount = skippedMissing,
+            firstProcessedFileName = firstProcessedFileName,
+            skippedBySizeCount = skippedBySize,
+            stoppedAtPath = stoppedAtPath
+        )
     }
 }
