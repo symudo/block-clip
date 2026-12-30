@@ -10,14 +10,46 @@ on:
       - main
       - dev
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  ci:
+  vscode:
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          version: 10.14.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type Check, Lint & Test
+        run: pnpm test
+
+      - name: Package VS Code Extension
+        run: pnpm exec vsce package --no-dependencies
+
+  intellij:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -43,27 +75,6 @@ jobs:
             echo "intellij=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # ------------------- 1. VS Code & 全仓库代码规范校验 -------------------
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10.14.0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'pnpm'
-
-      - name: Install Dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Type Check, Lint, Test & Build
-        run: |
-          pnpm test
-          pnpm run build
-
-      # ------------------- 2. IntelliJ 插件端校验（按需执行 + Gradle 缓存） -------------------
       - name: Setup Java
         if: steps.changes.outputs.intellij == 'true'
         uses: actions/setup-java@v5
@@ -76,9 +87,9 @@ jobs:
             intellij-plugin/settings.gradle.kts
             intellij-plugin/gradle/wrapper/gradle-wrapper.properties
 
-      - name: Test IntelliJ Plugin
+      - name: Test & Build IntelliJ Plugin
         if: steps.changes.outputs.intellij == 'true'
         run: |
           cd intellij-plugin
           chmod +x ./gradlew
-          ./gradlew test
+          ./gradlew test buildPlugin
