@@ -4,7 +4,11 @@ import ignore from 'ignore'
 import * as vscode from 'vscode'
 import { ClipStackManager } from './clipStack'
 import { parseCopiedFilePaths } from './explorerSelection'
-import { processItemsWithBoundedConcurrency } from './fileReader'
+import {
+  mapFileReadResultToItemResolution,
+  type ProcessItemsResult,
+  processItemsWithBoundedConcurrency
+} from './fileReader'
 import {
   DEFAULT_MAX_CONTENT_SIZE_MB,
   formatFileBlock,
@@ -20,15 +24,6 @@ import {
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
 import { findOpenDocument, readVscodeFileWithBudget } from './vscodeFileReader'
-
-interface ProcessUrisResult {
-  content: string
-  processedCount: number
-  stoppedEarly: boolean
-  skippedMissingCount: number
-  firstProcessedPath?: string
-  cancelled?: boolean
-}
 
 type ProgressReporter = vscode.Progress<{ message?: string; increment?: number }>
 
@@ -329,7 +324,7 @@ async function processUris(
   maxLength: number,
   progress?: ProgressReporter,
   token?: vscode.CancellationToken
-): Promise<ProcessUrisResult> {
+): Promise<ProcessItemsResult> {
   const reportItem = progress ? createItemProgressCallback(progress) : undefined
 
   return processItemsWithBoundedConcurrency(uris, {
@@ -368,17 +363,10 @@ async function processUris(
     readAsync: async (uri, remainingBudget) => {
       const relativePath = getRelativePath(uri)
       const readResult = await readVscodeFileWithBudget(uri, remainingBudget)
-      if (readResult.status === 'missing') {
-        return { status: 'missing' }
-      }
-      if (readResult.status === 'too_large') {
-        return { status: 'too_large' }
-      }
-      if (readResult.status === 'binary') {
-        return { status: 'block', block: `File: ${relativePath}\n` }
-      }
-      const language = getLanguage(uri.fsPath, readResult.languageId)
-      return { status: 'block', block: formatFileBlock(relativePath, language, readResult.content) }
+      return mapFileReadResultToItemResolution(readResult, relativePath, (content, languageId) => {
+        const language = getLanguage(uri.fsPath, languageId)
+        return formatFileBlock(relativePath, language, content)
+      })
     }
   })
 }
@@ -466,7 +454,7 @@ async function copyMixedTargetUris(targetUris: vscode.Uri[]): Promise<void> {
   const hasDirectory = resolvedTargets.some((t) => t.kind === 'directory')
   const { sizeMB, maxLength } = getMaxContentConfig()
 
-  let runResult: { cancelled: boolean; empty: boolean; firstFileUri?: vscode.Uri; result?: ProcessUrisResult }
+  let runResult: { cancelled: boolean; empty: boolean; firstFileUri?: vscode.Uri; result?: ProcessItemsResult }
 
   if (hasDirectory) {
     runResult = await vscode.window.withProgress(
@@ -860,20 +848,12 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     let removedCount = 0
-    const statResults = await Promise.allSettled(
-      targetUris.map((uri) =>
-        uri.scheme === 'untitled'
-          ? Promise.resolve({ type: vscode.FileType.File } as vscode.FileStat)
-          : vscode.workspace.fs.stat(uri)
-      )
-    )
-    for (let i = 0; i < targetUris.length; i++) {
-      const uri = targetUris[i]
-      const statRes = statResults[i]
-      if (statRes.status === 'fulfilled' && (statRes.value.type & vscode.FileType.Directory) !== 0) {
-        removedCount += stackManager.removeByDirectory(uri)
+    const resolvedTargets = await classifyTargetUris(targetUris)
+    for (const target of resolvedTargets) {
+      if (target.kind === 'directory') {
+        removedCount += stackManager.removeByDirectory(target.item)
       } else {
-        removedCount += stackManager.removeByUri(uri)
+        removedCount += stackManager.removeByUri(target.item)
       }
     }
 

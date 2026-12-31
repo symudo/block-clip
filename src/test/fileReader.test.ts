@@ -7,6 +7,7 @@ import {
   type FileReadAdapter,
   isLocalFileHeaderBinary,
   LARGE_FILE_HEADER_PROBE_THRESHOLD,
+  mapFileReadResultToItemResolution,
   processItemsWithBoundedConcurrency,
   readFileWithBudget
 } from '../fileReader'
@@ -289,5 +290,97 @@ describe('fileReader', () => {
       scheduledCancel.length <= 5,
       `expected cancellation to stop scheduling past window, got ${scheduledCancel.length} reads`
     )
+  })
+
+  it('maps all SharedFileReadResult statuses to ItemResolution via mapFileReadResultToItemResolution', () => {
+    let formatCalls = 0
+    const formatText = (content: string, languageId?: string) => {
+      formatCalls++
+      return formatFileBlock('src/demo.ts', languageId ?? 'plaintext', content)
+    }
+
+    assert.deepStrictEqual(mapFileReadResultToItemResolution({ status: 'missing' }, 'src/demo.ts', formatText), {
+      status: 'missing'
+    })
+    assert.deepStrictEqual(mapFileReadResultToItemResolution({ status: 'too_large' }, 'src/demo.ts', formatText), {
+      status: 'too_large'
+    })
+    assert.deepStrictEqual(mapFileReadResultToItemResolution({ status: 'binary' }, 'assets/logo.png', formatText), {
+      status: 'block',
+      block: 'File: assets/logo.png\n'
+    })
+    assert.strictEqual(formatCalls, 0)
+
+    const okWithLang = mapFileReadResultToItemResolution(
+      { status: 'ok', content: 'export const x = 1;', languageId: 'typescript' },
+      'src/demo.ts',
+      formatText
+    )
+    assert.deepStrictEqual(okWithLang, {
+      status: 'block',
+      block: formatFileBlock('src/demo.ts', 'typescript', 'export const x = 1;')
+    })
+
+    const okWithoutLang = mapFileReadResultToItemResolution(
+      { status: 'ok', content: 'plain text' },
+      'src/demo.ts',
+      formatText
+    )
+    assert.deepStrictEqual(okWithoutLang, {
+      status: 'block',
+      block: formatFileBlock('src/demo.ts', 'plaintext', 'plain text')
+    })
+    assert.strictEqual(formatCalls, 2)
+  })
+
+  it('handles resolveSync hits, resolveSync misses falling back to async, and post-await cancellation', async () => {
+    const items = [
+      { id: 'sync-hit', sync: true, syncHit: true },
+      { id: 'sync-miss-window', sync: false, syncHit: false },
+      { id: 'sync-miss-direct', sync: true, syncHit: false }
+    ]
+
+    const asyncReadIds: string[] = []
+    const res = await processItemsWithBoundedConcurrency(items, {
+      maxLength: 10_000,
+      concurrency: 2,
+      getFirstProcessedPath: (item) => `/proj/${item.id}.ts`,
+      canResolveSync: (item) => item.sync,
+      resolveSync: (item) =>
+        item.syncHit
+          ? { status: 'block', block: formatFileBlock(`${item.id}.ts`, 'ts', `// sync ${item.id}`) }
+          : undefined,
+      readAsync: async (item) => {
+        asyncReadIds.push(item.id)
+        await new Promise((resolve) => setTimeout(resolve, 2))
+        return { status: 'block', block: formatFileBlock(`${item.id}.ts`, 'ts', `// async ${item.id}`) }
+      }
+    })
+
+    assert.strictEqual(res.cancelled, false)
+    assert.strictEqual(res.processedCount, 3)
+    assert.deepStrictEqual(asyncReadIds, ['sync-miss-window', 'sync-miss-direct'])
+    assert.ok(res.content.includes('// sync sync-hit'))
+    assert.ok(res.content.includes('// async sync-miss-window'))
+    assert.ok(res.content.includes('// async sync-miss-direct'))
+
+    let cancelled = false
+    const cancelledRes = await processItemsWithBoundedConcurrency(items, {
+      maxLength: 10_000,
+      concurrency: 2,
+      isCancelled: () => cancelled,
+      getFirstProcessedPath: (item) => `/proj/${item.id}.ts`,
+      canResolveSync: () => true,
+      resolveSync: () => undefined,
+      readAsync: async (item) => {
+        await new Promise((resolve) => setTimeout(resolve, 2))
+        cancelled = true
+        return { status: 'block', block: formatFileBlock(`${item.id}.ts`, 'ts', `// async ${item.id}`) }
+      }
+    })
+
+    assert.strictEqual(cancelledRes.cancelled, true)
+    assert.strictEqual(cancelledRes.processedCount, 0)
+    assert.strictEqual(cancelledRes.content, '')
   })
 })
