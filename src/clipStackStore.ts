@@ -1,5 +1,11 @@
-import { processItemsWithBoundedConcurrency } from './fileReader'
+import { type ItemResolution, processItemsWithBoundedConcurrency } from './fileReader'
 import { formatFileBlock, isBinaryFile, MAX_CONTENT_LENGTH, normalizePathKey } from './formatter'
+import {
+  DEFAULT_SECRET_SCAN_MODE,
+  type SecretBatchSummary,
+  type SecretScanMode,
+  scanTextForSecrets
+} from './secretScanner'
 
 export interface StackEntry {
   id: string
@@ -21,9 +27,12 @@ export type FileReadResult =
 
 export interface FormatAllResult {
   content: string
+  redactedContent?: string
   processedCount: number
   stoppedEarly: boolean
   skippedMissingCount: number
+  skippedSecretCount: number
+  secretSummary: SecretBatchSummary
   firstProcessedPath?: string
   cancelled?: boolean
 }
@@ -32,6 +41,56 @@ export interface FormatAllOptions<T> {
   isCancelled?: () => boolean
   onProgress?: (processed: number, total: number, item: T) => void
   concurrency?: number
+  secretScanMode?: SecretScanMode
+}
+
+export function resolveBlockWithSecretScan(
+  relativePath: string,
+  language: string,
+  rawContent: string,
+  secretScanMode: SecretScanMode,
+  lineRange?: string,
+  isCancelled?: () => boolean
+): ItemResolution {
+  if (secretScanMode === 'off') {
+    return {
+      status: 'block',
+      block: formatFileBlock(relativePath, language, rawContent, lineRange)
+    }
+  }
+
+  const scan = scanTextForSecrets(rawContent, isCancelled)
+  if (!scan.hasSecrets) {
+    return {
+      status: 'block',
+      block: formatFileBlock(relativePath, language, rawContent, lineRange)
+    }
+  }
+
+  const findingPath = lineRange ? `${relativePath} (${lineRange})` : relativePath
+
+  if (secretScanMode === 'skip') {
+    return {
+      status: 'skipped_secret',
+      secretFinding: { path: findingPath, scan }
+    }
+  }
+
+  if (secretScanMode === 'redact') {
+    return {
+      status: 'block',
+      block: formatFileBlock(relativePath, language, scan.redactedText, lineRange),
+      secretFinding: { path: findingPath, scan }
+    }
+  }
+
+  // warn mode: keep raw block as primary content and store redacted block for Copy Redacted action
+  return {
+    status: 'block',
+    block: formatFileBlock(relativePath, language, rawContent, lineRange),
+    redactedBlock: formatFileBlock(relativePath, language, scan.redactedText, lineRange),
+    secretFinding: { path: findingPath, scan }
+  }
 }
 
 export class ClipStackStore<T extends StackEntry = StackEntry> {
@@ -131,6 +190,7 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
   ): Promise<FormatAllResult> {
     // 拷贝快照，防止异步读盘期间暂存栈被修改/清空导致遍历越界
     const itemsSnapshot = [...this.items]
+    const secretScanMode = options?.secretScanMode ?? DEFAULT_SECRET_SCAN_MODE
 
     return processItemsWithBoundedConcurrency(itemsSnapshot, {
       maxLength,
@@ -144,10 +204,14 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
           return { status: 'block', block: `File: ${item.relativePath}\n` }
         }
         if (item.isSnippet) {
-          return {
-            status: 'block',
-            block: formatFileBlock(item.relativePath, item.language, item.snippetContent ?? '', item.lineRange)
-          }
+          return resolveBlockWithSecretScan(
+            item.relativePath,
+            item.language,
+            item.snippetContent ?? '',
+            secretScanMode,
+            item.lineRange,
+            options?.isCancelled
+          )
         }
         return undefined
       },
@@ -159,11 +223,17 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
         if (readResult.status === 'too_large') {
           return { status: 'too_large' }
         }
-        const block =
-          readResult.status === 'binary'
-            ? `File: ${item.relativePath}\n`
-            : formatFileBlock(item.relativePath, item.language, readResult.content, item.lineRange)
-        return { status: 'block', block }
+        if (readResult.status === 'binary') {
+          return { status: 'block', block: `File: ${item.relativePath}\n` }
+        }
+        return resolveBlockWithSecretScan(
+          item.relativePath,
+          item.language,
+          readResult.content,
+          secretScanMode,
+          item.lineRange,
+          options?.isCancelled
+        )
       }
     })
   }

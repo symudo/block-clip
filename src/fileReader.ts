@@ -1,5 +1,11 @@
 import * as fs from 'node:fs/promises'
 import { BLOCK_SEPARATOR, isBinaryBuffer, sanitizeForClipboard } from './formatter'
+import {
+  createEmptyBatchSummary,
+  mergeBatchSummary,
+  type SecretBatchSummary,
+  type SecretScanResult
+} from './secretScanner'
 
 export const BINARY_HEADER_SAMPLE_SIZE = 8192
 export const LARGE_FILE_HEADER_PROBE_THRESHOLD = 1024 * 1024
@@ -26,13 +32,25 @@ export interface FileReadAdapter<TFile> {
   isHeaderBinary?: (file: TFile, sampleSize: number) => Promise<boolean>
 }
 
-export type ItemResolution = { status: 'block'; block: string } | { status: 'missing' } | { status: 'too_large' }
+export interface ItemSecretFinding {
+  path: string
+  scan: SecretScanResult
+}
+
+export type ItemResolution =
+  | { status: 'block'; block: string; redactedBlock?: string; secretFinding?: ItemSecretFinding }
+  | { status: 'missing' }
+  | { status: 'skipped_secret'; secretFinding?: ItemSecretFinding }
+  | { status: 'too_large' }
 
 export interface ProcessItemsResult {
   content: string
+  redactedContent?: string
   processedCount: number
   stoppedEarly: boolean
   skippedMissingCount: number
+  skippedSecretCount: number
+  secretSummary: SecretBatchSummary
   firstProcessedPath?: string
   cancelled: boolean
 }
@@ -160,9 +178,12 @@ export async function processItemsWithBoundedConcurrency<T>(
   const maxConcurrency = resolveConcurrency(concurrency)
   const total = items.length
   const formattedBlocks: string[] = []
+  let redactedBlocks: string[] | undefined
   let currentLength = 0
   let stoppedEarly = false
   let skippedMissingCount = 0
+  let skippedSecretCount = 0
+  const secretSummary = createEmptyBatchSummary()
   let firstProcessedPath: string | undefined
 
   let nextToSchedule = 0
@@ -173,6 +194,8 @@ export async function processItemsWithBoundedConcurrency<T>(
     processedCount: 0,
     stoppedEarly: false,
     skippedMissingCount,
+    skippedSecretCount,
+    secretSummary: createEmptyBatchSummary(),
     cancelled: true
   })
 
@@ -268,6 +291,16 @@ export async function processItemsWithBoundedConcurrency<T>(
       }
       continue
     }
+    if (resolution.status === 'skipped_secret') {
+      skippedSecretCount++
+      if (resolution.secretFinding) {
+        mergeBatchSummary(secretSummary, resolution.secretFinding.path, resolution.secretFinding.scan)
+      }
+      if (inFlight.size > 0) {
+        fillWindow(i + 1)
+      }
+      continue
+    }
     if (resolution.status === 'too_large') {
       stoppedEarly = true
       break
@@ -281,6 +314,17 @@ export async function processItemsWithBoundedConcurrency<T>(
     if (!firstProcessedPath) {
       firstProcessedPath = getFirstProcessedPath(item)
     }
+    if (resolution.secretFinding) {
+      mergeBatchSummary(secretSummary, resolution.secretFinding.path, resolution.secretFinding.scan)
+    }
+    if (resolution.redactedBlock !== undefined) {
+      if (!redactedBlocks) {
+        redactedBlocks = [...formattedBlocks]
+      }
+      redactedBlocks.push(resolution.redactedBlock)
+    } else if (redactedBlocks) {
+      redactedBlocks.push(resolution.block)
+    }
     formattedBlocks.push(resolution.block)
     currentLength += separatorLength + resolution.block.length
     if (inFlight.size > 0) {
@@ -289,11 +333,15 @@ export async function processItemsWithBoundedConcurrency<T>(
   }
 
   const finalContent = sanitizeForClipboard(formattedBlocks.join(BLOCK_SEPARATOR))
+  const finalRedactedContent = redactedBlocks ? sanitizeForClipboard(redactedBlocks.join(BLOCK_SEPARATOR)) : undefined
   return {
     content: finalContent,
+    redactedContent: finalRedactedContent,
     processedCount: formattedBlocks.length,
     stoppedEarly,
     skippedMissingCount,
+    skippedSecretCount,
+    secretSummary,
     firstProcessedPath,
     cancelled: false
   }

@@ -14,7 +14,8 @@ import com.intellij.openapi.components.Storage
 class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> {
 
     data class StateData(
-        var maxContentSizeMB: Int = DEFAULT_MAX_CONTENT_SIZE_MB
+        var maxContentSizeMB: Int = DEFAULT_MAX_CONTENT_SIZE_MB,
+        var secretScanMode: String = SecretScanMode.REDACT.id
     )
 
     private var state = StateData()
@@ -22,13 +23,22 @@ class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> 
     override fun getState(): StateData = state
 
     override fun loadState(state: StateData) {
-        this.state = StateData(maxContentSizeMB = state.maxContentSizeMB.coerceAtLeast(0))
+        this.state = StateData(
+            maxContentSizeMB = state.maxContentSizeMB.coerceAtLeast(0),
+            secretScanMode = SecretScanMode.fromId(state.secretScanMode).id
+        )
     }
 
     var maxContentSizeMB: Int
         get() = state.maxContentSizeMB
         set(value) {
             state.maxContentSizeMB = value.coerceAtLeast(0)
+        }
+
+    var secretScanMode: SecretScanMode
+        get() = SecretScanMode.fromId(state.secretScanMode)
+        set(value) {
+            state.secretScanMode = value.id
         }
 
     companion object {
@@ -44,6 +54,10 @@ class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> 
 
         fun getCurrentMaxLength(): Long {
             return MarkdownFormatter.resolveMaxContentLength(getCurrentMaxSizeMB())
+        }
+
+        fun getCurrentSecretScanMode(): SecretScanMode {
+            return getInstance()?.secretScanMode ?: SecretScanMode.REDACT
         }
     }
 }

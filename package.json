@@ -236,6 +236,23 @@
           "default": 50,
           "minimum": 0,
           "description": "%config.maxContentSizeMB.description%"
+        },
+        "blockClip.secretScanMode": {
+          "type": "string",
+          "enum": [
+            "redact",
+            "warn",
+            "skip",
+            "off"
+          ],
+          "enumDescriptions": [
+            "%config.secretScanMode.redact%",
+            "%config.secretScanMode.warn%",
+            "%config.secretScanMode.skip%",
+            "%config.secretScanMode.off%"
+          ],
+          "default": "redact",
+          "description": "%config.secretScanMode.description%"
         }
       }
     }

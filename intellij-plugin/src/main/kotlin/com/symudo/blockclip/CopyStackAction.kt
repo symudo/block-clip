@@ -55,30 +55,53 @@ class CopyStackAction : AnAction(), DumbAware {
                         indicator.checkCanceled()
                         val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB()
                         val maxLength = BlockClipSettings.getCurrentMaxLength()
-                        val result = stackService.formatAll(maxLength, indicator)
+                        val secretScanMode = BlockClipSettings.getCurrentSecretScanMode()
+                        val result = stackService.formatAll(maxLength, indicator, secretScanMode)
 
                         if (result.processedCount == 0) {
-                            val warnMsg = if (result.stoppedEarly) {
-                                BlockClipBundle.message("notification.error.too.large", maxSizeMB)
-                            } else {
-                                BlockClipBundle.message("notification.stack.no.readable")
+                            val warnMsg = when {
+                                result.skippedSecretCount > 0 -> BlockClipBundle.message(
+                                    "notification.secret.skipped.all.stack",
+                                    result.skippedSecretCount
+                                )
+                                result.stoppedEarly -> BlockClipBundle.message("notification.error.too.large", maxSizeMB)
+                                else -> BlockClipBundle.message("notification.stack.no.readable")
                             }
                             ActionHelpers.notify(project, warnMsg, NotificationType.WARNING)
                             return
                         }
 
+                        var finalContent = result.content
+                        var redactedCount = if (secretScanMode == SecretScanMode.REDACT) result.secretSummary.totalMatches else 0
+
+                        if (secretScanMode == SecretScanMode.WARN && result.secretSummary.totalMatches > 0) {
+                            when (ActionHelpers.confirmSecretWarnOnEdt(project, result.secretSummary)) {
+                                SecretWarnDecision.CANCEL -> return
+                                SecretWarnDecision.REDACT -> {
+                                    finalContent = result.redactedContent ?: result.content
+                                    redactedCount = result.secretSummary.totalMatches
+                                }
+                                SecretWarnDecision.RAW -> {}
+                            }
+                        }
+
                         indicator.checkCanceled()
                         if (project.isDisposed) return
-                        CopyPasteManager.getInstance().setContents(StringSelection(result.content))
-                        val stats = MarkdownFormatter.formatStats(result.content)
+                        CopyPasteManager.getInstance().setContents(StringSelection(finalContent))
+                        val stats = MarkdownFormatter.formatStats(finalContent)
 
-                        val message = if (result.stoppedEarly) {
+                        val baseMessage = if (result.stoppedEarly) {
                             BlockClipBundle.message("notification.stack.copied.truncated", result.processedCount, stats)
                         } else {
                             BlockClipBundle.message("notification.stack.copied.all", result.processedCount, stats)
                         }
+                        val message = ActionHelpers.appendSecretNoticeSuffix(baseMessage, redactedCount, result.skippedSecretCount)
 
-                        val type = if (result.stoppedEarly) NotificationType.WARNING else NotificationType.INFORMATION
+                        val type = if (result.stoppedEarly || result.skippedSecretCount > 0) {
+                            NotificationType.WARNING
+                        } else {
+                            NotificationType.INFORMATION
+                        }
                         val notification = NotificationGroupManager.getInstance()
                             .getNotificationGroup(ActionHelpers.NOTIFICATION_GROUP_ID)
                             .createNotification(message, type)

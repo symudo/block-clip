@@ -78,27 +78,45 @@ class CopyCodeAction : AnAction(), DumbAware {
 
                     val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB()
                     val maxLength = BlockClipSettings.getCurrentMaxLength()
-                    val result = MarkdownFormatter.processFiles(uniqueFiles, project, maxLength, indicator)
+                    val secretScanMode = BlockClipSettings.getCurrentSecretScanMode()
+                    val result = MarkdownFormatter.processFiles(uniqueFiles, project, maxLength, indicator, secretScanMode)
 
                     indicator.checkCanceled()
                     if (project != null && project.isDisposed) return
 
                     if (result.processedCount == 0) {
-                        val warnMsg = if (result.stoppedEarly) {
-                            BlockClipBundle.message("notification.error.too.large", maxSizeMB)
-                        } else {
-                            BlockClipBundle.message("notification.no.files")
+                        val warnMsg = when {
+                            result.skippedSecretCount > 0 -> BlockClipBundle.message(
+                                "notification.secret.skipped.all.files",
+                                result.skippedSecretCount
+                            )
+                            result.stoppedEarly -> BlockClipBundle.message("notification.error.too.large", maxSizeMB)
+                            else -> BlockClipBundle.message("notification.no.files")
                         }
                         ActionHelpers.notify(project, warnMsg, NotificationType.WARNING)
                         return
                     }
 
+                    var finalContent = result.content
+                    var redactedCount = if (secretScanMode == SecretScanMode.REDACT) result.secretSummary.totalMatches else 0
+
+                    if (secretScanMode == SecretScanMode.WARN && result.secretSummary.totalMatches > 0) {
+                        when (ActionHelpers.confirmSecretWarnOnEdt(project, result.secretSummary)) {
+                            SecretWarnDecision.CANCEL -> return
+                            SecretWarnDecision.REDACT -> {
+                                finalContent = result.redactedContent ?: result.content
+                                redactedCount = result.secretSummary.totalMatches
+                            }
+                            SecretWarnDecision.RAW -> {}
+                        }
+                    }
+
                     indicator.checkCanceled()
                     if (project != null && project.isDisposed) return
-                    CopyPasteManager.getInstance().setContents(StringSelection(result.content))
-                    val stats = MarkdownFormatter.formatStats(result.content)
+                    CopyPasteManager.getInstance().setContents(StringSelection(finalContent))
+                    val stats = MarkdownFormatter.formatStats(finalContent)
 
-                    val message = when {
+                    val baseMessage = when {
                         result.stoppedEarly -> BlockClipBundle.message(
                             "notification.copied.truncated.files",
                             result.processedCount,
@@ -115,8 +133,13 @@ class CopyCodeAction : AnAction(), DumbAware {
                             stats
                         )
                     }
+                    val message = ActionHelpers.appendSecretNoticeSuffix(baseMessage, redactedCount, result.skippedSecretCount)
 
-                    val type = if (result.stoppedEarly) NotificationType.WARNING else NotificationType.INFORMATION
+                    val type = if (result.stoppedEarly || result.skippedSecretCount > 0) {
+                        NotificationType.WARNING
+                    } else {
+                        NotificationType.INFORMATION
+                    }
                     ActionHelpers.notify(project, message, type)
                 } catch (ex: Exception) {
                     if (ex is ProcessCanceledException) throw ex

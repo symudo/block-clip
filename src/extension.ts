@@ -3,8 +3,9 @@ import * as path from 'node:path'
 import ignore from 'ignore'
 import * as vscode from 'vscode'
 import { ClipStackManager } from './clipStack'
+import { resolveBlockWithSecretScan } from './clipStackStore'
 import { parseCopiedFilePaths } from './explorerSelection'
-import { processItemsWithBoundedConcurrency } from './fileReader'
+import { type ProcessItemsResult, processItemsWithBoundedConcurrency } from './fileReader'
 import {
   DEFAULT_MAX_CONTENT_SIZE_MB,
   formatFileBlock,
@@ -18,17 +19,19 @@ import {
   sanitizeForClipboard
 } from './formatter'
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
+import {
+  createEmptyBatchSummary,
+  DEFAULT_SECRET_SCAN_MODE,
+  mergeBatchSummary,
+  resolveSecretScanMode,
+  type SecretBatchSummary,
+  type SecretScanMode,
+  scanTextForSecrets
+} from './secretScanner'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
 import { findOpenDocument, readVscodeFileWithBudget } from './vscodeFileReader'
 
-interface ProcessUrisResult {
-  content: string
-  processedCount: number
-  stoppedEarly: boolean
-  skippedMissingCount: number
-  firstProcessedPath?: string
-  cancelled?: boolean
-}
+type ProcessUrisResult = ProcessItemsResult
 
 type ProgressReporter = vscode.Progress<{ message?: string; increment?: number }>
 
@@ -54,6 +57,59 @@ function getMaxContentConfig(): { sizeMB: number; maxLength: number } {
     .get<number>('maxContentSizeMB', DEFAULT_MAX_CONTENT_SIZE_MB)
   const sizeMB = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_MAX_CONTENT_SIZE_MB
   return { sizeMB, maxLength: resolveMaxContentLength(sizeMB) }
+}
+
+function getSecretScanMode(): SecretScanMode {
+  const raw = vscode.workspace.getConfiguration('blockClip').get<string>('secretScanMode', DEFAULT_SECRET_SCAN_MODE)
+  return resolveSecretScanMode(raw)
+}
+
+const MAX_WARN_DISPLAY_PATHS = 5
+
+async function promptSecretWarnAction(summary: SecretBatchSummary): Promise<'redact' | 'raw' | 'cancel'> {
+  const copyRedactedBtn = vscode.l10n.t('Copy Redacted')
+  const copyAnywayBtn = vscode.l10n.t('Copy Anyway')
+
+  const displayedPaths = summary.affectedPaths.slice(0, MAX_WARN_DISPLAY_PATHS).map((p) => `- ${p}`)
+  if (summary.affectedPaths.length > MAX_WARN_DISPLAY_PATHS) {
+    displayedPaths.push(vscode.l10n.t('... and {0} more', summary.affectedPaths.length - MAX_WARN_DISPLAY_PATHS))
+  }
+
+  const message = vscode.l10n.t(
+    'Detected {0} potential secret(s) in {1} item(s). Choose how to proceed before copying to the clipboard.',
+    summary.totalMatches,
+    summary.affectedItemCount
+  )
+  const detail = vscode.l10n.t(
+    'Affected items:\n{0}\n\nMatched rules: {1}',
+    displayedPaths.join('\n'),
+    summary.ruleLabels.join(', ')
+  )
+
+  const choice = await vscode.window.showWarningMessage(
+    message,
+    { modal: true, detail },
+    copyRedactedBtn,
+    copyAnywayBtn
+  )
+  if (choice === copyRedactedBtn) {
+    return 'redact'
+  }
+  if (choice === copyAnywayBtn) {
+    return 'raw'
+  }
+  return 'cancel'
+}
+
+function appendSecretNoticeSuffix(baseMessage: string, redactedCount: number, skippedSecretCount: number): string {
+  const parts: string[] = [baseMessage]
+  if (redactedCount > 0) {
+    parts.push(vscode.l10n.t('({0} secret(s) redacted)', redactedCount))
+  }
+  if (skippedSecretCount > 0) {
+    parts.push(vscode.l10n.t('({0} item(s) skipped due to secrets)', skippedSecretCount))
+  }
+  return parts.join(' ')
 }
 
 function getErrorMessage(error: unknown): string {
@@ -328,13 +384,15 @@ async function processUris(
   uris: vscode.Uri[],
   maxLength: number,
   progress?: ProgressReporter,
-  token?: vscode.CancellationToken
+  token?: vscode.CancellationToken,
+  secretScanMode: SecretScanMode = getSecretScanMode()
 ): Promise<ProcessUrisResult> {
   const reportItem = progress ? createItemProgressCallback(progress) : undefined
+  const isCancelled = () => Boolean(token?.isCancellationRequested)
 
   return processItemsWithBoundedConcurrency(uris, {
     maxLength,
-    isCancelled: () => Boolean(token?.isCancellationRequested),
+    isCancelled,
     onProgress: reportItem
       ? (processed, total, uri) => {
           const displayName = uri.scheme === 'untitled' ? getRelativePath(uri) : path.basename(uri.fsPath)
@@ -358,7 +416,7 @@ async function processUris(
           return { status: 'too_large' }
         }
         const language = getLanguage(uri.fsPath, openDoc.languageId)
-        return { status: 'block', block: formatFileBlock(relativePath, language, fileContent) }
+        return resolveBlockWithSecretScan(relativePath, language, fileContent, secretScanMode, undefined, isCancelled)
       }
       if (uri.scheme === 'untitled') {
         return { status: 'missing' }
@@ -378,7 +436,14 @@ async function processUris(
         return { status: 'block', block: `File: ${relativePath}\n` }
       }
       const language = getLanguage(uri.fsPath, readResult.languageId)
-      return { status: 'block', block: formatFileBlock(relativePath, language, readResult.content) }
+      return resolveBlockWithSecretScan(
+        relativePath,
+        language,
+        readResult.content,
+        secretScanMode,
+        undefined,
+        isCancelled
+      )
     }
   })
 }
@@ -465,6 +530,7 @@ async function copyMixedTargetUris(targetUris: vscode.Uri[]): Promise<void> {
   const resolvedTargets = await classifyTargetUris(targetUris)
   const hasDirectory = resolvedTargets.some((t) => t.kind === 'directory')
   const { sizeMB, maxLength } = getMaxContentConfig()
+  const secretScanMode = getSecretScanMode()
 
   let runResult: { cancelled: boolean; empty: boolean; firstFileUri?: vscode.Uri; result?: ProcessUrisResult }
 
@@ -483,7 +549,7 @@ async function copyMixedTargetUris(targetUris: vscode.Uri[]): Promise<void> {
         if (collected.files.length === 0) {
           return { cancelled: false, empty: true }
         }
-        const res = await processUris(collected.files, maxLength, progress, token)
+        const res = await processUris(collected.files, maxLength, progress, token, secretScanMode)
         return {
           cancelled: Boolean(res.cancelled),
           empty: false,
@@ -507,9 +573,9 @@ async function copyMixedTargetUris(targetUris: vscode.Uri[]): Promise<void> {
               title: vscode.l10n.t('Copying selected files...'),
               cancellable: true
             },
-            (progress, token) => processUris(fileUris, maxLength, progress, token)
+            (progress, token) => processUris(fileUris, maxLength, progress, token, secretScanMode)
           )
-        : await processUris(fileUris, maxLength)
+        : await processUris(fileUris, maxLength, undefined, undefined, secretScanMode)
 
     runResult = {
       cancelled: Boolean(res.cancelled),
@@ -527,35 +593,78 @@ async function copyMixedTargetUris(targetUris: vscode.Uri[]): Promise<void> {
     return
   }
 
-  const { content: finalContent, processedCount, stoppedEarly, firstProcessedPath } = runResult.result
+  const {
+    content: rawContent,
+    redactedContent,
+    processedCount,
+    stoppedEarly,
+    skippedSecretCount,
+    secretSummary,
+    firstProcessedPath
+  } = runResult.result
 
   if (processedCount === 0) {
     vscode.window.showWarningMessage(
-      stoppedEarly
-        ? vscode.l10n.t('No files copied. File size exceeds the {0}MB limit.', sizeMB)
-        : vscode.l10n.t('No valid files found in the selection.')
+      skippedSecretCount > 0
+        ? vscode.l10n.t('No files copied. Skipped {0} item(s) containing potential secrets.', skippedSecretCount)
+        : stoppedEarly
+          ? vscode.l10n.t('No files copied. File size exceeds the {0}MB limit.', sizeMB)
+          : vscode.l10n.t('No valid files found in the selection.')
     )
     return
+  }
+
+  let finalContent = rawContent
+  let redactedCount = secretScanMode === 'redact' ? secretSummary.totalMatches : 0
+
+  if (secretScanMode === 'warn' && secretSummary.totalMatches > 0) {
+    const decision = await promptSecretWarnAction(secretSummary)
+    if (decision === 'cancel') {
+      return
+    }
+    if (decision === 'redact') {
+      finalContent = redactedContent ?? rawContent
+      redactedCount = secretSummary.totalMatches
+    }
   }
 
   await vscode.env.clipboard.writeText(finalContent)
   const contentStats = formatStats(finalContent)
 
   if (stoppedEarly) {
-    vscode.window.showWarningMessage(
+    const msg = appendSecretNoticeSuffix(
       vscode.l10n.t(
         'Copied {0} file(s) [{1}]. Some files were skipped due to size limits.',
         processedCount,
         contentStats
-      )
+      ),
+      redactedCount,
+      skippedSecretCount
     )
+    vscode.window.showWarningMessage(msg)
   } else if (processedCount > 1) {
-    vscode.window.showInformationMessage(
-      vscode.l10n.t('Copied contents of {0} file(s) [{1}].', processedCount, contentStats)
+    const msg = appendSecretNoticeSuffix(
+      vscode.l10n.t('Copied contents of {0} file(s) [{1}].', processedCount, contentStats),
+      redactedCount,
+      skippedSecretCount
     )
+    if (skippedSecretCount > 0) {
+      vscode.window.showWarningMessage(msg)
+    } else {
+      vscode.window.showInformationMessage(msg)
+    }
   } else {
     const copiedName = path.basename(firstProcessedPath ?? runResult.firstFileUri?.fsPath ?? '')
-    vscode.window.showInformationMessage(vscode.l10n.t('Code copied: {0} [{1}]', copiedName, contentStats))
+    const msg = appendSecretNoticeSuffix(
+      vscode.l10n.t('Code copied: {0} [{1}]', copiedName, contentStats),
+      redactedCount,
+      skippedSecretCount
+    )
+    if (skippedSecretCount > 0) {
+      vscode.window.showWarningMessage(msg)
+    } else {
+      vscode.window.showInformationMessage(msg)
+    }
   }
 }
 
@@ -572,13 +681,45 @@ export function activate(context: vscode.ExtensionContext) {
 
     try {
       const { sizeMB, maxLength } = getMaxContentConfig()
+      const secretScanMode = getSecretScanMode()
       const doc = editor.document
       const selection = editor.selection
       const snippetText = doc.getText(selection)
       const lineRange = formatLineRange(selection.start.line, selection.end.line, selection.end.character)
       const relPath = getRelativePath(doc.uri)
       const lang = getLanguage(doc.uri.fsPath, doc.languageId)
-      const formatted = sanitizeForClipboard(formatFileBlock(relPath, lang, snippetText, lineRange))
+
+      let textToCopy = snippetText
+      let redactedCount = 0
+
+      if (secretScanMode !== 'off') {
+        const scan = scanTextForSecrets(snippetText)
+        if (scan.hasSecrets) {
+          if (secretScanMode === 'skip') {
+            vscode.window.showWarningMessage(
+              vscode.l10n.t('Skipped copying selection: detected {0} potential secret(s).', scan.matchCount)
+            )
+            return
+          }
+          if (secretScanMode === 'redact') {
+            textToCopy = scan.redactedText
+            redactedCount = scan.matchCount
+          } else if (secretScanMode === 'warn') {
+            const summary = createEmptyBatchSummary()
+            mergeBatchSummary(summary, `${relPath} (${lineRange})`, scan)
+            const decision = await promptSecretWarnAction(summary)
+            if (decision === 'cancel') {
+              return
+            }
+            if (decision === 'redact') {
+              textToCopy = scan.redactedText
+              redactedCount = scan.matchCount
+            }
+          }
+        }
+      }
+
+      const formatted = sanitizeForClipboard(formatFileBlock(relPath, lang, textToCopy, lineRange))
 
       if (formatted.length > maxLength) {
         vscode.window.showWarningMessage(vscode.l10n.t('Selected content exceeds the {0}MB size limit.', sizeMB))
@@ -587,9 +728,12 @@ export function activate(context: vscode.ExtensionContext) {
 
       await vscode.env.clipboard.writeText(formatted)
       const stats = formatStats(formatted)
-      vscode.window.showInformationMessage(
-        vscode.l10n.t('Snippet copied: {0} ({1}) [{2}]', path.basename(relPath), lineRange, stats)
+      const msg = appendSecretNoticeSuffix(
+        vscode.l10n.t('Snippet copied: {0} ({1}) [{2}]', path.basename(relPath), lineRange, stats),
+        redactedCount,
+        0
       )
+      vscode.window.showInformationMessage(msg)
     } catch (error) {
       console.error(error)
       const message = getErrorMessage(error)
@@ -674,6 +818,7 @@ export function activate(context: vscode.ExtensionContext) {
 
         const folderName = path.basename(targetFolderUri.fsPath) || targetFolderUri.fsPath
         const { sizeMB, maxLength } = getMaxContentConfig()
+        const secretScanMode = getSecretScanMode()
 
         const runResult = await vscode.window.withProgress(
           {
@@ -690,7 +835,7 @@ export function activate(context: vscode.ExtensionContext) {
             if (allFileUris.length === 0) {
               return { cancelled: false as const, empty: true, result: undefined }
             }
-            const res = await processUris(allFileUris, maxLength, progress, token)
+            const res = await processUris(allFileUris, maxLength, progress, token, secretScanMode)
             return { cancelled: Boolean(res.cancelled), empty: false, result: res }
           }
         )
@@ -703,33 +848,66 @@ export function activate(context: vscode.ExtensionContext) {
           return
         }
 
-        const { content: finalContent, processedCount, stoppedEarly } = runResult.result
+        const {
+          content: rawContent,
+          redactedContent,
+          processedCount,
+          stoppedEarly,
+          skippedSecretCount,
+          secretSummary
+        } = runResult.result
 
         if (processedCount === 0) {
           vscode.window.showWarningMessage(
-            stoppedEarly
-              ? vscode.l10n.t('No files copied. File size exceeds the {0}MB limit.', sizeMB)
-              : vscode.l10n.t('The selected folder is empty or contains no copyable files.')
+            skippedSecretCount > 0
+              ? vscode.l10n.t('No files copied. Skipped {0} item(s) containing potential secrets.', skippedSecretCount)
+              : stoppedEarly
+                ? vscode.l10n.t('No files copied. File size exceeds the {0}MB limit.', sizeMB)
+                : vscode.l10n.t('The selected folder is empty or contains no copyable files.')
           )
           return
+        }
+
+        let finalContent = rawContent
+        let redactedCount = secretScanMode === 'redact' ? secretSummary.totalMatches : 0
+
+        if (secretScanMode === 'warn' && secretSummary.totalMatches > 0) {
+          const decision = await promptSecretWarnAction(secretSummary)
+          if (decision === 'cancel') {
+            return
+          }
+          if (decision === 'redact') {
+            finalContent = redactedContent ?? rawContent
+            redactedCount = secretSummary.totalMatches
+          }
         }
 
         await vscode.env.clipboard.writeText(finalContent)
         const contentStats = formatStats(finalContent)
 
         if (stoppedEarly) {
-          vscode.window.showWarningMessage(
+          const msg = appendSecretNoticeSuffix(
             vscode.l10n.t(
               "Copied {1} item(s) from folder '{0}' [{2}]. Some files were skipped due to size limits.",
               folderName,
               processedCount,
               contentStats
-            )
+            ),
+            redactedCount,
+            skippedSecretCount
           )
+          vscode.window.showWarningMessage(msg)
         } else {
-          vscode.window.showInformationMessage(
-            vscode.l10n.t("Copied {1} item(s) from folder '{0}' [{2}].", folderName, processedCount, contentStats)
+          const msg = appendSecretNoticeSuffix(
+            vscode.l10n.t("Copied {1} item(s) from folder '{0}' [{2}].", folderName, processedCount, contentStats),
+            redactedCount,
+            skippedSecretCount
           )
+          if (skippedSecretCount > 0) {
+            vscode.window.showWarningMessage(msg)
+          } else {
+            vscode.window.showInformationMessage(msg)
+          }
         }
       } catch (error) {
         console.error(error)
@@ -955,10 +1133,14 @@ export function activate(context: vscode.ExtensionContext) {
 
     try {
       const { sizeMB, maxLength } = getMaxContentConfig()
+      const secretScanMode = getSecretScanMode()
       const {
-        content: finalContent,
+        content: rawContent,
+        redactedContent,
         processedCount,
         stoppedEarly,
+        skippedSecretCount,
+        secretSummary,
         cancelled
       } = stackManager.count() > 1
         ? await vscode.window.withProgress(
@@ -971,11 +1153,12 @@ export function activate(context: vscode.ExtensionContext) {
               const reportItem = createItemProgressCallback(progress)
               return stackManager.formatAll(maxLength, {
                 isCancelled: () => token.isCancellationRequested,
-                onProgress: (current, total, item) => reportItem(current, total, path.basename(item.relativePath))
+                onProgress: (current, total, item) => reportItem(current, total, path.basename(item.relativePath)),
+                secretScanMode
               })
             }
           )
-        : await stackManager.formatAll(maxLength)
+        : await stackManager.formatAll(maxLength, { secretScanMode })
 
       if (cancelled) {
         return
@@ -983,30 +1166,49 @@ export function activate(context: vscode.ExtensionContext) {
 
       if (processedCount === 0) {
         vscode.window.showWarningMessage(
-          stoppedEarly
-            ? vscode.l10n.t('No items copied from clip stack. Content exceeds the {0}MB limit.', sizeMB)
-            : vscode.l10n.t('No readable files remain in the clip stack.')
+          skippedSecretCount > 0
+            ? vscode.l10n.t(
+                'No items copied from clip stack. Skipped {0} item(s) containing potential secrets.',
+                skippedSecretCount
+              )
+            : stoppedEarly
+              ? vscode.l10n.t('No items copied from clip stack. Content exceeds the {0}MB limit.', sizeMB)
+              : vscode.l10n.t('No readable files remain in the clip stack.')
         )
         return
+      }
+
+      let finalContent = rawContent
+      let redactedCount = secretScanMode === 'redact' ? secretSummary.totalMatches : 0
+
+      if (secretScanMode === 'warn' && secretSummary.totalMatches > 0) {
+        const decision = await promptSecretWarnAction(secretSummary)
+        if (decision === 'cancel') {
+          return
+        }
+        if (decision === 'redact') {
+          finalContent = redactedContent ?? rawContent
+          redactedCount = secretSummary.totalMatches
+        }
       }
 
       await vscode.env.clipboard.writeText(finalContent)
       const contentStats = formatStats(finalContent)
       const clearBtn = vscode.l10n.t('Clear Stack')
 
-      const promptPromise = stoppedEarly
-        ? vscode.window.showWarningMessage(
-            vscode.l10n.t(
-              'Copied {0} item(s) from clip stack [{1}]. Some were skipped due to size limits.',
-              processedCount,
-              contentStats
-            ),
-            clearBtn
+      const baseMsg = stoppedEarly
+        ? vscode.l10n.t(
+            'Copied {0} item(s) from clip stack [{1}]. Some were skipped due to size limits.',
+            processedCount,
+            contentStats
           )
-        : vscode.window.showInformationMessage(
-            vscode.l10n.t('Copied all {0} item(s) from clip stack [{1}]!', processedCount, contentStats),
-            clearBtn
-          )
+        : vscode.l10n.t('Copied all {0} item(s) from clip stack [{1}]!', processedCount, contentStats)
+      const msg = appendSecretNoticeSuffix(baseMsg, redactedCount, skippedSecretCount)
+
+      const promptPromise =
+        stoppedEarly || skippedSecretCount > 0
+          ? vscode.window.showWarningMessage(msg, clearBtn)
+          : vscode.window.showInformationMessage(msg, clearBtn)
 
       promptPromise.then((choice) => {
         if (choice === clearBtn) {

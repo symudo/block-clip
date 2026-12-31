@@ -142,10 +142,11 @@ class ClipStackService(private val project: Project) {
 
     fun formatAll(
         maxLength: Long = BlockClipSettings.getCurrentMaxLength(),
-        indicator: ProgressIndicator? = null
+        indicator: ProgressIndicator? = null,
+        secretScanMode: SecretScanMode = BlockClipSettings.getCurrentSecretScanMode()
     ): MarkdownFormatter.ProcessResult {
         val currentItems = getItems()
-        return MarkdownFormatter.processClipItems(currentItems, project, maxLength, indicator)
+        return MarkdownFormatter.processClipItems(currentItems, project, maxLength, indicator, secretScanMode)
     }
 
     companion object {

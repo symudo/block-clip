@@ -829,6 +829,213 @@
     return false
   }
 
+  const SECRET_EXACT_PLACEHOLDERS = new Set([
+    'password',
+    'passwd',
+    'pass',
+    'secret',
+    'token',
+    'apikey',
+    'api_key',
+    'api-key',
+    'your_api_key',
+    'your-api-key',
+    'your_token',
+    'your-token',
+    'your_password',
+    'your-password',
+    'your_secret',
+    'your-secret',
+    'example',
+    'sample',
+    'dummy',
+    'fake',
+    'test',
+    'changeme',
+    'placeholder',
+    'redacted'
+  ])
+
+  const SECRET_PLACEHOLDER_SUBSTRINGS = [
+    'your_',
+    'your-',
+    'yourkey',
+    'yourtoken',
+    'yourpassword',
+    'yoursecret',
+    'placeholder',
+    'replace_me',
+    'replace-me',
+    'changeme',
+    'dummy',
+    'fake_',
+    'fake-',
+    'sample_',
+    'sample-',
+    'example_',
+    'example-',
+    'my_api_key',
+    'insert_',
+    'redacted',
+    'todo_'
+  ]
+
+  const SECRET_CONTENT_RULES = [
+    {
+      label: 'AWS Access Key',
+      pattern: /\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b/g,
+      group: 0
+    },
+    {
+      label: 'AWS Secret Access Key',
+      pattern:
+        /\b(?:aws_secret_access_key|awsSecretAccessKey|AWS_SECRET_ACCESS_KEY)[ \t]*[:=][ \t]*(['"]?)([A-Za-z0-9/+=]{40})\1(?![A-Za-z0-9/+=])/gi,
+      group: 2
+    },
+    {
+      label: 'GitHub Token',
+      pattern: /\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b/g,
+      group: 0
+    },
+    {
+      label: 'GitLab Token',
+      pattern: /\b(?:glpat|glptt|glrt|gldt|glft|glimt|gloas|glagent)-[A-Za-z0-9_-]{20,255}\b/g,
+      group: 0
+    },
+    {
+      label: 'Slack Token',
+      pattern:
+        /\b(?:xox[bparse]-[0-9]{10,13}-[0-9A-Za-z-]{10,255}|xapp-\d-[A-Z0-9]{8,32}-\d{10,15}-[a-z0-9]{32,128})\b/g,
+      group: 0
+    },
+    {
+      label: 'Anthropic API Key',
+      pattern: /\bsk-ant-(?:api\d{2}|admin\d{2})-[A-Za-z0-9_-]{20,255}\b/g,
+      group: 0
+    },
+    {
+      label: 'OpenAI API Key',
+      pattern:
+        /\b(?:sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,255}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|sk-[A-Za-z0-9]{48})\b/g,
+      group: 0
+    },
+    {
+      label: 'Database URL Password',
+      pattern:
+        /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver):\/\/[^:/\s'"`<>@]{1,128}:([^@/\s'"`<>]{1,256})@[^\s'"`<>]{1,256}/gi,
+      group: 1
+    },
+    {
+      label: 'Bearer Token',
+      pattern: /\bAuthorization[ \t]*[:=][ \t]*['"]?Bearer[ \t]+([A-Za-z0-9._~+/=-]{20,512})(?![A-Za-z0-9._~+/=-])/gi,
+      group: 1
+    },
+    {
+      label: 'Bearer Token',
+      pattern: /\bBearer[ \t]+(eyJ[A-Za-z0-9_-]{10,256}\.eyJ[A-Za-z0-9_-]{10,512}\.[A-Za-z0-9_-]{10,256})\b/g,
+      group: 1
+    }
+  ]
+
+  function isLikelySecretPlaceholder(value) {
+    const trimmed = String(value || '').trim()
+    if (!trimmed) return true
+    if (
+      trimmed.includes('${') ||
+      trimmed.includes('{{') ||
+      (trimmed.includes('<') && trimmed.includes('>')) ||
+      trimmed.startsWith('[REDACTED:')
+    ) {
+      return true
+    }
+    const lower = trimmed.toLowerCase()
+    if (SECRET_EXACT_PLACEHOLDERS.has(lower)) return true
+    for (const marker of SECRET_PLACEHOLDER_SUBSTRINGS) {
+      if (lower.includes(marker)) return true
+    }
+    const hasLowDiversity = (segment) => {
+      const distinct = new Set()
+      for (let i = 0; i < segment.length; i++) {
+        const ch = segment[i]
+        if (ch !== '-' && ch !== '_' && ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '\n') {
+          distinct.add(ch)
+          if (distinct.size > 2) return false
+        }
+      }
+      return true
+    }
+    if (hasLowDiversity(lower)) return true
+    const sepIdx = Math.max(lower.lastIndexOf('_'), lower.lastIndexOf('-'))
+    if (sepIdx !== -1 && lower.length - sepIdx - 1 >= 8 && hasLowDiversity(lower.slice(sepIdx + 1))) {
+      return true
+    }
+    return false
+  }
+
+  function countPemPrivateKeys(text) {
+    const beginMarker = '-----BEGIN '
+    const endMarker = '-----END '
+    const suffix = '-----'
+    let count = 0
+    let pos = 0
+    while (pos < text.length) {
+      const beginIdx = text.indexOf(beginMarker, pos)
+      if (beginIdx === -1) break
+      const headerEnd = text.indexOf(suffix, beginIdx + beginMarker.length)
+      if (headerEnd === -1 || headerEnd - beginIdx > 80) {
+        pos = beginIdx + beginMarker.length
+        continue
+      }
+      const headerType = text.slice(beginIdx + beginMarker.length, headerEnd)
+      if (!headerType.endsWith('PRIVATE KEY') && !headerType.endsWith('PRIVATE KEY BLOCK')) {
+        pos = headerEnd + suffix.length
+        continue
+      }
+      const footer = `${endMarker}${headerType}${suffix}`
+      const bodyStart = headerEnd + suffix.length
+      const footerIdx = text.indexOf(footer, bodyStart)
+      if (footerIdx === -1) {
+        pos = bodyStart
+        continue
+      }
+      const compactBody = text.slice(bodyStart, footerIdx).replace(/\s+/g, '')
+      const endIdx = footerIdx + footer.length
+      if (compactBody.length >= 16 && !isLikelySecretPlaceholder(compactBody)) {
+        count++
+      }
+      pos = endIdx
+    }
+    return count
+  }
+
+  function detectEmbeddedSecrets(content) {
+    if (!content) return { count: 0, labels: [] }
+    let count = 0
+    const labels = new Set()
+
+    const pemCount = countPemPrivateKeys(content)
+    if (pemCount > 0) {
+      count += pemCount
+      labels.add('PEM Private Key')
+    }
+
+    for (const rule of SECRET_CONTENT_RULES) {
+      rule.pattern.lastIndex = 0
+      let m = rule.pattern.exec(content)
+      while (m !== null) {
+        const value = rule.group === 0 ? m[0] : m[rule.group]
+        if (value && !isLikelySecretPlaceholder(value)) {
+          count++
+          labels.add(rule.label)
+        }
+        if (m.index === rule.pattern.lastIndex) rule.pattern.lastIndex++
+        m = rule.pattern.exec(content)
+      }
+    }
+
+    return { count, labels: Array.from(labels) }
+  }
+
   function mergeParsedFiles(files) {
     const fileMap = new Map()
     for (const file of files) {
@@ -869,6 +1076,9 @@
           byteSize: 0,
           isBinary: true,
           isSensitive: isSensitiveFile(relativePath),
+          hasSecretContent: false,
+          secretMatchCount: 0,
+          secretLabels: [],
           snippetsCount: data.snippets.length,
           selected: true
         })
@@ -892,13 +1102,17 @@
         content = sections.join('\n\n')
       }
 
+      const secretInfo = detectEmbeddedSecrets(content)
       mergedList.push({
         relativePath,
         language: data.language,
         content,
         byteSize: utf8ByteLength(content),
         isBinary: false,
-        isSensitive: isSensitiveFile(relativePath),
+        isSensitive: isSensitiveFile(relativePath) || secretInfo.count > 0,
+        hasSecretContent: secretInfo.count > 0,
+        secretMatchCount: secretInfo.count,
+        secretLabels: secretInfo.labels,
         snippetsCount: data.snippets.length,
         selected: true
       })
@@ -3067,7 +3281,18 @@
         })
 
         const badges = []
-        if (item.isSensitive) {
+        if (item.hasSecretContent) {
+          badges.push(
+            safeEl(
+              'span',
+              {
+                className: 'bc-tree-warn',
+                title: `检测到疑似内嵌密钥（${item.secretMatchCount} 处：${(item.secretLabels || []).join(', ')}）`
+              },
+              '⚠️ 密钥'
+            )
+          )
+        } else if (item.isSensitive) {
           badges.push(safeEl('span', { className: 'bc-tree-warn', title: '疑似密钥或敏感配置文件' }, '⚠️ 敏感'))
         }
         badges.push(
@@ -3122,7 +3347,7 @@
       }
       treeToggleTitle.textContent = `包含文件列表（已选 ${selectedCount} / ${parsedFiles.length}）`
       if (sensitiveCount > 0) {
-        sensitiveAlertText.textContent = `⚠️ 检测到 ${sensitiveCount} 个疑似敏感文件（如 .env / 密钥配置）`
+        sensitiveAlertText.textContent = `⚠️ 检测到 ${sensitiveCount} 个疑似敏感文件（敏感文件名或内嵌密钥）`
         sensitiveAlertEl.style.display = 'flex'
       } else {
         sensitiveAlertEl.style.display = 'none'

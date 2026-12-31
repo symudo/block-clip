@@ -410,24 +410,159 @@ object MarkdownFormatter {
         return "File: $relativePath ($lineRange)\n\n$fence$language\n$cleanText\n$fence\n"
     }
 
+    data class SelectionFormatResult(
+        val content: String,
+        val redactedContent: String? = null,
+        val skippedSecret: Boolean = false,
+        val secretSummary: SecretBatchSummary = SecretBatchSummary()
+    )
+
+    fun formatSelectionWithScan(
+        file: VirtualFile,
+        project: Project?,
+        selectedText: String,
+        lineRange: String,
+        secretScanMode: SecretScanMode = BlockClipSettings.getCurrentSecretScanMode()
+    ): SelectionFormatResult {
+        val relativePath = getRelativePath(file, project)
+        val language = getLanguage(file)
+        if (secretScanMode == SecretScanMode.OFF) {
+            val cleanText = sanitizeForClipboard(selectedText)
+            val fence = getCodeFence(cleanText)
+            return SelectionFormatResult(
+                content = "File: $relativePath ($lineRange)\n\n$fence$language\n$cleanText\n$fence\n"
+            )
+        }
+
+        val scan = SecretScanner.scanText(selectedText)
+        if (!scan.hasSecrets) {
+            val cleanText = sanitizeForClipboard(selectedText)
+            val fence = getCodeFence(cleanText)
+            return SelectionFormatResult(
+                content = "File: $relativePath ($lineRange)\n\n$fence$language\n$cleanText\n$fence\n"
+            )
+        }
+
+        val summary = MutableSecretBatchSummary().apply {
+            merge("$relativePath ($lineRange)", scan)
+        }.toImmutable()
+
+        if (secretScanMode == SecretScanMode.SKIP) {
+            return SelectionFormatResult(
+                content = "",
+                skippedSecret = true,
+                secretSummary = summary
+            )
+        }
+
+        if (secretScanMode == SecretScanMode.REDACT) {
+            val cleanRedacted = sanitizeForClipboard(scan.redactedText)
+            val fence = getCodeFence(cleanRedacted)
+            return SelectionFormatResult(
+                content = "File: $relativePath ($lineRange)\n\n$fence$language\n$cleanRedacted\n$fence\n",
+                secretSummary = summary
+            )
+        }
+
+        // WARN mode
+        val cleanRaw = sanitizeForClipboard(selectedText)
+        val rawFence = getCodeFence(cleanRaw)
+        val cleanRedacted = sanitizeForClipboard(scan.redactedText)
+        val redactedFence = getCodeFence(cleanRedacted)
+        return SelectionFormatResult(
+            content = "File: $relativePath ($lineRange)\n\n$rawFence$language\n$cleanRaw\n$rawFence\n",
+            redactedContent = "File: $relativePath ($lineRange)\n\n$redactedFence$language\n$cleanRedacted\n$redactedFence\n",
+            secretSummary = summary
+        )
+    }
+
     data class ProcessResult(
         val content: String,
         val processedCount: Int,
         val stoppedEarly: Boolean,
         val skippedMissingCount: Int = 0,
-        val firstProcessedFileName: String? = null
+        val firstProcessedFileName: String? = null,
+        val skippedSecretCount: Int = 0,
+        val secretSummary: SecretBatchSummary = SecretBatchSummary(),
+        val redactedContent: String? = null
     )
+
+    private sealed class ScannedBlock {
+        data class Ready(
+            val block: String,
+            val redactedBlock: String? = null,
+            val findingPath: String? = null,
+            val scan: SecretScanResult? = null
+        ) : ScannedBlock()
+
+        data class SkippedSecret(
+            val findingPath: String,
+            val scan: SecretScanResult
+        ) : ScannedBlock()
+    }
+
+    private fun formatTextBlockWithScan(
+        relativePath: String,
+        language: String,
+        rawContent: String,
+        secretScanMode: SecretScanMode,
+        lineRange: String? = null,
+        indicator: ProgressIndicator? = null
+    ): ScannedBlock {
+        val header = if (lineRange != null) "File: $relativePath ($lineRange)" else "File: $relativePath"
+        if (secretScanMode == SecretScanMode.OFF) {
+            val fence = getCodeFence(rawContent)
+            return ScannedBlock.Ready(block = "$header\n\n$fence$language\n$rawContent\n$fence\n")
+        }
+
+        val scan = SecretScanner.scanText(rawContent, indicator)
+        if (!scan.hasSecrets) {
+            val fence = getCodeFence(rawContent)
+            return ScannedBlock.Ready(block = "$header\n\n$fence$language\n$rawContent\n$fence\n")
+        }
+
+        val findingPath = if (lineRange != null) "$relativePath ($lineRange)" else relativePath
+        return when (secretScanMode) {
+            SecretScanMode.SKIP -> ScannedBlock.SkippedSecret(findingPath, scan)
+            SecretScanMode.REDACT -> {
+                val fence = getCodeFence(scan.redactedText)
+                ScannedBlock.Ready(
+                    block = "$header\n\n$fence$language\n${scan.redactedText}\n$fence\n",
+                    findingPath = findingPath,
+                    scan = scan
+                )
+            }
+            SecretScanMode.WARN -> {
+                val rawFence = getCodeFence(rawContent)
+                val redactedFence = getCodeFence(scan.redactedText)
+                ScannedBlock.Ready(
+                    block = "$header\n\n$rawFence$language\n$rawContent\n$rawFence\n",
+                    redactedBlock = "$header\n\n$redactedFence$language\n${scan.redactedText}\n$redactedFence\n",
+                    findingPath = findingPath,
+                    scan = scan
+                )
+            }
+            SecretScanMode.OFF -> {
+                val fence = getCodeFence(rawContent)
+                ScannedBlock.Ready(block = "$header\n\n$fence$language\n$rawContent\n$fence\n")
+            }
+        }
+    }
 
     fun processFiles(
         files: List<VirtualFile>,
         project: Project?,
         maxLength: Long = BlockClipSettings.getCurrentMaxLength(),
-        indicator: ProgressIndicator? = null
+        indicator: ProgressIndicator? = null,
+        secretScanMode: SecretScanMode = BlockClipSettings.getCurrentSecretScanMode()
     ): ProcessResult {
         val formattedContents = mutableListOf<String>()
+        var redactedContents: MutableList<String>? = null
         var currentLength = 0L
         var stoppedEarly = false
         var skippedMissing = 0
+        var skippedSecret = 0
+        val secretSummary = MutableSecretBatchSummary()
         var firstProcessedFileName: String? = null
         val total = files.size
 
@@ -449,8 +584,8 @@ object MarkdownFormatter {
                 break
             }
             val relativePath = getRelativePath(file, project)
-            val block = if (isBinaryFile(file)) {
-                "File: $relativePath\n"
+            val scannedBlock: ScannedBlock = if (isBinaryFile(file)) {
+                ScannedBlock.Ready("File: $relativePath\n")
             } else {
                 when (val read = readFileContentSafely(file, remaining)) {
                     is FileReadResult.Missing -> {
@@ -462,29 +597,56 @@ object MarkdownFormatter {
                         break
                     }
                     is FileReadResult.Binary -> {
-                        "File: $relativePath\n"
+                        ScannedBlock.Ready("File: $relativePath\n")
                     }
                     is FileReadResult.Ok -> {
                         val language = getLanguage(file)
-                        val fence = getCodeFence(read.content)
-                        "File: $relativePath\n\n$fence$language\n${read.content}\n$fence\n"
+                        formatTextBlockWithScan(relativePath, language, read.content, secretScanMode, null, indicator)
                     }
                 }
             }
 
-            if (block.length.toLong() > remaining) {
+            if (scannedBlock is ScannedBlock.SkippedSecret) {
+                skippedSecret++
+                secretSummary.merge(scannedBlock.findingPath, scannedBlock.scan)
+                continue
+            }
+
+            val ready = scannedBlock as ScannedBlock.Ready
+            if (ready.block.length.toLong() > remaining) {
                 stoppedEarly = true
                 break
             }
             if (firstProcessedFileName == null) {
                 firstProcessedFileName = file.name
             }
-            formattedContents.add(block)
-            currentLength += separatorLen + block.length.toLong()
+            if (ready.findingPath != null && ready.scan != null) {
+                secretSummary.merge(ready.findingPath, ready.scan)
+            }
+            if (ready.redactedBlock != null) {
+                if (redactedContents == null) {
+                    redactedContents = formattedContents.toMutableList()
+                }
+                redactedContents.add(ready.redactedBlock)
+            } else if (redactedContents != null) {
+                redactedContents.add(ready.block)
+            }
+            formattedContents.add(ready.block)
+            currentLength += separatorLen + ready.block.length.toLong()
         }
 
         val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
-        return ProcessResult(finalContent, formattedContents.size, stoppedEarly, skippedMissing, firstProcessedFileName)
+        val finalRedacted = redactedContents?.let { sanitizeForClipboard(it.joinToString(BLOCK_SEPARATOR)) }
+        return ProcessResult(
+            content = finalContent,
+            processedCount = formattedContents.size,
+            stoppedEarly = stoppedEarly,
+            skippedMissingCount = skippedMissing,
+            firstProcessedFileName = firstProcessedFileName,
+            skippedSecretCount = skippedSecret,
+            secretSummary = secretSummary.toImmutable(),
+            redactedContent = finalRedacted
+        )
     }
 
     fun formatClipItem(item: ClipItem, project: Project?): String {
@@ -518,12 +680,16 @@ object MarkdownFormatter {
         items: List<ClipItem>,
         project: Project?,
         maxLength: Long = BlockClipSettings.getCurrentMaxLength(),
-        indicator: ProgressIndicator? = null
+        indicator: ProgressIndicator? = null,
+        secretScanMode: SecretScanMode = BlockClipSettings.getCurrentSecretScanMode()
     ): ProcessResult {
         val formattedContents = mutableListOf<String>()
+        var redactedContents: MutableList<String>? = null
         var currentLength = 0L
         var stoppedEarly = false
         var skippedMissing = 0
+        var skippedSecret = 0
+        val secretSummary = MutableSecretBatchSummary()
         var firstProcessedFileName: String? = null
         val total = items.size
 
@@ -545,13 +711,11 @@ object MarkdownFormatter {
                 break
             }
             val relativePath = item.relativePath.ifEmpty { getRelativePath(item.file, project) }
-            val block = if (!item.isSnippet && isBinaryFile(item.file)) {
-                "File: $relativePath\n"
+            val scannedBlock: ScannedBlock = if (!item.isSnippet && isBinaryFile(item.file)) {
+                ScannedBlock.Ready("File: $relativePath\n")
             } else if (item.isSnippet) {
                 val content = item.snippetContent ?: ""
-                val fence = getCodeFence(content)
-                val header = if (item.lineRange != null) "File: $relativePath (${item.lineRange})" else "File: $relativePath"
-                "$header\n\n$fence${item.language}\n$content\n$fence\n"
+                formatTextBlockWithScan(relativePath, item.language, content, secretScanMode, item.lineRange, indicator)
             } else {
                 when (val read = readFileContentSafely(item.file, remaining)) {
                     is FileReadResult.Missing -> {
@@ -563,27 +727,54 @@ object MarkdownFormatter {
                         break
                     }
                     is FileReadResult.Binary -> {
-                        "File: $relativePath\n"
+                        ScannedBlock.Ready("File: $relativePath\n")
                     }
                     is FileReadResult.Ok -> {
-                        val fence = getCodeFence(read.content)
-                        "File: $relativePath\n\n$fence${item.language}\n${read.content}\n$fence\n"
+                        formatTextBlockWithScan(relativePath, item.language, read.content, secretScanMode, null, indicator)
                     }
                 }
             }
 
-            if (block.length.toLong() > remaining) {
+            if (scannedBlock is ScannedBlock.SkippedSecret) {
+                skippedSecret++
+                secretSummary.merge(scannedBlock.findingPath, scannedBlock.scan)
+                continue
+            }
+
+            val ready = scannedBlock as ScannedBlock.Ready
+            if (ready.block.length.toLong() > remaining) {
                 stoppedEarly = true
                 break
             }
             if (firstProcessedFileName == null) {
                 firstProcessedFileName = item.file.name
             }
-            formattedContents.add(block)
-            currentLength += separatorLen + block.length.toLong()
+            if (ready.findingPath != null && ready.scan != null) {
+                secretSummary.merge(ready.findingPath, ready.scan)
+            }
+            if (ready.redactedBlock != null) {
+                if (redactedContents == null) {
+                    redactedContents = formattedContents.toMutableList()
+                }
+                redactedContents.add(ready.redactedBlock)
+            } else if (redactedContents != null) {
+                redactedContents.add(ready.block)
+            }
+            formattedContents.add(ready.block)
+            currentLength += separatorLen + ready.block.length.toLong()
         }
 
         val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
-        return ProcessResult(finalContent, formattedContents.size, stoppedEarly, skippedMissing, firstProcessedFileName)
+        val finalRedacted = redactedContents?.let { sanitizeForClipboard(it.joinToString(BLOCK_SEPARATOR)) }
+        return ProcessResult(
+            content = finalContent,
+            processedCount = formattedContents.size,
+            stoppedEarly = stoppedEarly,
+            skippedMissingCount = skippedMissing,
+            firstProcessedFileName = firstProcessedFileName,
+            skippedSecretCount = skippedSecret,
+            secretSummary = secretSummary.toImmutable(),
+            redactedContent = finalRedacted
+        )
     }
 }

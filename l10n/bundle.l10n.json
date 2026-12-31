@@ -47,5 +47,15 @@
   "Copying selected files...": "Copying selected files...",
   "Scanning folder files for Clip Stack...": "Scanning folder files for Clip Stack...",
   "Formatting and copying Clip Stack...": "Formatting and copying Clip Stack...",
-  "Scanning files ({0} found)...": "Scanning files ({0} found)..."
+  "Scanning files ({0} found)...": "Scanning files ({0} found)...",
+  "Copy Redacted": "Copy Redacted",
+  "Copy Anyway": "Copy Anyway",
+  "Detected {0} potential secret(s) in {1} item(s). Choose how to proceed before copying to the clipboard.": "Detected {0} potential secret(s) in {1} item(s). Choose how to proceed before copying to the clipboard.",
+  "Affected items:\n{0}\n\nMatched rules: {1}": "Affected items:\n{0}\n\nMatched rules: {1}",
+  "... and {0} more": "... and {0} more",
+  "({0} secret(s) redacted)": "({0} secret(s) redacted)",
+  "({0} item(s) skipped due to secrets)": "({0} item(s) skipped due to secrets)",
+  "Skipped copying selection: detected {0} potential secret(s).": "Skipped copying selection: detected {0} potential secret(s).",
+  "No files copied. Skipped {0} item(s) containing potential secrets.": "No files copied. Skipped {0} item(s) containing potential secrets.",
+  "No items copied from clip stack. Skipped {0} item(s) containing potential secrets.": "No items copied from clip stack. Skipped {0} item(s) containing potential secrets."
 }

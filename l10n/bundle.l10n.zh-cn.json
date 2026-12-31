@@ -47,5 +47,15 @@
   "Copying selected files...": "正在复制所选文件...",
   "Scanning folder files for Clip Stack...": "正在扫描文件夹并加入暂存栈...",
   "Formatting and copying Clip Stack...": "正在格式化并复制暂存栈代码...",
-  "Scanning files ({0} found)...": "正在扫描文件（已发现 {0} 个）..."
+  "Scanning files ({0} found)...": "正在扫描文件（已发现 {0} 个）...",
+  "Copy Redacted": "脱敏后复制",
+  "Copy Anyway": "仍然复制",
+  "Detected {0} potential secret(s) in {1} item(s). Choose how to proceed before copying to the clipboard.": "在 {1} 个项目中检测到 {0} 处疑似密钥。请在写入剪贴板前选择处理方式。",
+  "Affected items:\n{0}\n\nMatched rules: {1}": "受影响项目：\n{0}\n\n命中规则：{1}",
+  "... and {0} more": "……以及其余 {0} 项",
+  "({0} secret(s) redacted)": "（已脱敏 {0} 处密钥）",
+  "({0} item(s) skipped due to secrets)": "（已跳过 {0} 个含密钥项目）",
+  "Skipped copying selection: detected {0} potential secret(s).": "已跳过复制选中代码：检测到 {0} 处疑似密钥。",
+  "No files copied. Skipped {0} item(s) containing potential secrets.": "未复制任何文件，已跳过 {0} 个包含疑似密钥的项目。",
+  "No items copied from clip stack. Skipped {0} item(s) containing potential secrets.": "未复制暂存栈内容，已跳过 {0} 个包含疑似密钥的项目。"
 }

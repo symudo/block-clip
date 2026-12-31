@@ -1,6 +1,11 @@
 {
   "extension.description": "将文件内容及其相对路径复制到剪贴板",
   "config.maxContentSizeMB.description": "允许复制到剪贴板的最大文本总大小（单位：MB）。设为 0 表示不限制上限。",
+  "config.secretScanMode.description": "控制 BlockClip 在复制到剪贴板前检测到疑似密钥（API Key、Token、私钥、数据库密码等）时的处理策略。",
+  "config.secretScanMode.redact": "自动将命中的密钥替换为脱敏占位符并复制清理后的内容（默认）。",
+  "config.secretScanMode.warn": "写入剪贴板前弹窗提示，可选择「脱敏后复制」、「仍然复制」或「取消」。",
+  "config.secretScanMode.skip": "自动跳过包含疑似密钥的文件或代码片段，不将其写入剪贴板。",
+  "config.secretScanMode.off": "关闭内容密钥扫描，按原样复制文本。",
   "command.copySelection": "复制选中代码",
   "command.copyCode": "复制文件代码",
   "command.copyFolderCode": "复制文件夹代码",
