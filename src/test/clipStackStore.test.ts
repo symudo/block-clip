@@ -484,4 +484,109 @@ describe('ClipStackStore', () => {
     const idx11 = res.content.indexOf('File: f11.ts')
     assert.ok(idx0 !== -1 && idx0 < idx5 && idx5 < idx11)
   })
+
+  it('captures a snapshot on non-empty clear and restores items in original order', () => {
+    const store = new ClipStackStore()
+    const fileItem = {
+      id: '1',
+      fsPath: '/proj/a.ts',
+      relativePath: 'a.ts',
+      language: 'typescript',
+      isSnippet: false,
+      previewText: 'Whole file',
+      addedAt: 1
+    }
+    const snippetItem = {
+      id: '2',
+      fsPath: '/proj/b.ts',
+      relativePath: 'b.ts',
+      language: 'typescript',
+      isSnippet: true,
+      lineRange: 'lines 10-20',
+      snippetContent: 'export const b = 2;',
+      previewText: 'export const b = 2;',
+      addedAt: 2
+    }
+    store.addItems([fileItem, snippetItem])
+
+    assert.strictEqual(store.clear(), 2)
+    assert.strictEqual(store.count(), 0)
+
+    assert.strictEqual(store.restoreLastCleared(), 2)
+    assert.strictEqual(store.count(), 2)
+    assert.deepStrictEqual(
+      store.getItems().map((item) => item.id),
+      ['1', '2']
+    )
+    assert.strictEqual(store.getItems()[1].snippetContent, 'export const b = 2;')
+
+    // Snapshot is consumed after restore
+    assert.strictEqual(store.restoreLastCleared(), 0)
+  })
+
+  it('preserves existing snapshot when clear runs on an already empty stack', () => {
+    const store = new ClipStackStore()
+    assert.strictEqual(store.clear(), 0)
+    assert.strictEqual(store.restoreLastCleared(), 0)
+
+    store.addItem({
+      id: '1',
+      fsPath: '/proj/a.ts',
+      relativePath: 'a.ts',
+      language: 'typescript',
+      isSnippet: false,
+      previewText: 'a',
+      addedAt: 1
+    })
+
+    assert.strictEqual(store.clear(), 1)
+    assert.strictEqual(store.clear(), 0)
+    assert.strictEqual(store.restoreLastCleared(), 1)
+    assert.deepStrictEqual(
+      store.getItems().map((item) => item.id),
+      ['1']
+    )
+  })
+
+  it('invalidates saved snapshot when new items are added after clear', () => {
+    const store = new ClipStackStore()
+    store.addItem({
+      id: 'old-1',
+      fsPath: '/proj/old.ts',
+      relativePath: 'old.ts',
+      language: 'typescript',
+      isSnippet: false,
+      previewText: 'old',
+      addedAt: 1
+    })
+    assert.strictEqual(store.clear(), 1)
+
+    // Empty batch add should not invalidate the snapshot
+    assert.strictEqual(store.addItems([]), 0)
+
+    store.addItem({
+      id: 'new-1',
+      fsPath: '/proj/new.ts',
+      relativePath: 'new.ts',
+      language: 'typescript',
+      isSnippet: false,
+      previewText: 'new',
+      addedAt: 2
+    })
+
+    // Stale undo must not overwrite or duplicate newly added items
+    assert.strictEqual(store.restoreLastCleared(), 0)
+    assert.deepStrictEqual(
+      store.getItems().map((item) => item.id),
+      ['new-1']
+    )
+
+    // Subsequent non-empty clear replaces the single-slot snapshot
+    assert.strictEqual(store.clear(), 1)
+    assert.strictEqual(store.restoreLastCleared(), 1)
+    assert.deepStrictEqual(
+      store.getItems().map((item) => item.id),
+      ['new-1']
+    )
+  })
 })

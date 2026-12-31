@@ -1,15 +1,19 @@
 package com.symudo.blockclip
 
 import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.lang.reflect.Proxy
 
 class ClipStackTest {
 
@@ -241,5 +245,163 @@ class ClipStackTest {
         assertThrows(ProcessCanceledException::class.java) {
             MarkdownFormatter.processFiles(listOf(pceOnHeaderFile), null, maxLength = 1024)
         }
+    }
+
+    private fun createDummyProject(disposed: () -> Boolean = { false }): Project {
+        return Proxy.newProxyInstance(
+            Project::class.java.classLoader,
+            arrayOf(Project::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "isDisposed" -> disposed()
+                "toString" -> "DummyProject"
+                "hashCode" -> 0
+                "equals" -> false
+                else -> null
+            }
+        } as Project
+    }
+
+    @Test
+    fun testClipStackServiceClearSnapshotAndRestore() {
+        val project = createDummyProject()
+        val service = ClipStackService(project)
+        val file1 = DummyVirtualFile("A.kt", "fun a() = 1")
+        val file2 = DummyVirtualFile("B.kt", "fun b() = 2")
+        val item1 = ClipItem(id = "1", file = file1, relativePath = "src/A.kt", language = "kotlin", isSnippet = false)
+        val item2 = ClipItem(
+            id = "2",
+            file = file2,
+            relativePath = "src/B.kt",
+            language = "kotlin",
+            isSnippet = true,
+            lineRange = "lines 1-3",
+            snippetContent = "fun b() = 2"
+        )
+
+        service.addItems(listOf(item1, item2))
+        assertEquals(2, service.clear())
+        assertEquals(0, service.count())
+
+        assertEquals(2, service.restoreLastCleared())
+        assertEquals(2, service.count())
+        assertEquals(listOf("1", "2"), service.getItems().map { it.id })
+        assertEquals("fun b() = 2", service.getItems()[1].snippetContent)
+
+        // Second restore is a no-op once snapshot is consumed
+        assertEquals(0, service.restoreLastCleared())
+    }
+
+    @Test
+    fun testClipStackServiceEmptyClearPreservesSnapshot() {
+        val project = createDummyProject()
+        val service = ClipStackService(project)
+        assertEquals(0, service.clear())
+        assertEquals(0, service.restoreLastCleared())
+
+        val item = ClipItem(
+            id = "1",
+            file = DummyVirtualFile("A.kt"),
+            relativePath = "src/A.kt",
+            language = "kotlin",
+            isSnippet = false
+        )
+        service.addItem(item)
+        assertEquals(1, service.clear())
+        assertEquals(0, service.clear())
+        assertEquals(1, service.restoreLastCleared())
+        assertEquals(listOf("1"), service.getItems().map { it.id })
+    }
+
+    @Test
+    fun testClipStackServicePostClearMutationInvalidatesSnapshot() {
+        val project = createDummyProject()
+        val service = ClipStackService(project)
+        val oldItem = ClipItem(
+            id = "old",
+            file = DummyVirtualFile("Old.kt"),
+            relativePath = "src/Old.kt",
+            language = "kotlin",
+            isSnippet = false
+        )
+        val newItem = ClipItem(
+            id = "new",
+            file = DummyVirtualFile("New.kt"),
+            relativePath = "src/New.kt",
+            language = "kotlin",
+            isSnippet = false
+        )
+
+        service.addItem(oldItem)
+        assertEquals(1, service.clear())
+
+        // Empty batch add should not invalidate snapshot
+        assertEquals(0, service.addItems(emptyList()))
+
+        service.addItem(newItem)
+        assertEquals(0, service.restoreLastCleared())
+        assertEquals(listOf("new"), service.getItems().map { it.id })
+
+        // Clearing again replaces the snapshot with the newer stack
+        assertEquals(1, service.clear())
+        assertEquals(1, service.restoreLastCleared())
+        assertEquals(listOf("new"), service.getItems().map { it.id })
+    }
+
+    @Test
+    fun testClipStackServiceDoesNotRestoreWhenProjectDisposed() {
+        var disposed = false
+        val project = createDummyProject { disposed }
+        val service = ClipStackService(project)
+        service.addItem(
+            ClipItem(
+                id = "1",
+                file = DummyVirtualFile("A.kt"),
+                relativePath = "src/A.kt",
+                language = "kotlin",
+                isSnippet = false
+            )
+        )
+        assertEquals(1, service.clear())
+
+        disposed = true
+        assertEquals(0, service.restoreLastCleared())
+        assertEquals(0, service.count())
+    }
+
+    @Test
+    fun testManageStackPopupPlacesClearAtBottomWithSeparator() {
+        val project = createDummyProject()
+        val service = ClipStackService(project)
+        val item1 = ClipItem(
+            id = "1",
+            file = DummyVirtualFile("A.kt"),
+            relativePath = "src/A.kt",
+            language = "kotlin",
+            isSnippet = false
+        )
+        val item2 = ClipItem(
+            id = "2",
+            file = DummyVirtualFile("B.kt"),
+            relativePath = "src/B.kt",
+            language = "kotlin",
+            isSnippet = true,
+            lineRange = "line 5",
+            snippetContent = "val x = 1"
+        )
+        val items = listOf(item1, item2)
+        val step = ManageStackAction.createManagePopupStep(project, service, items)
+        val entries = step.values
+
+        assertEquals(4, entries.size)
+        assertEquals("copy", entries[0].actionId)
+        assertEquals("1", entries[1].item?.id)
+        assertEquals("2", entries[2].item?.id)
+        assertEquals("clear", entries[3].actionId)
+
+        assertNull(step.getSeparatorAbove(entries[0]))
+        assertNotNull(step.getSeparatorAbove(entries[1]))
+        assertNull(step.getSeparatorAbove(entries[2]))
+        assertNotNull(step.getSeparatorAbove(entries[3]))
     }
 }

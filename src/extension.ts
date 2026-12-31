@@ -1010,8 +1010,7 @@ export function activate(context: vscode.ExtensionContext) {
 
       promptPromise.then((choice) => {
         if (choice === clearBtn) {
-          stackManager.clear()
-          vscode.window.showInformationMessage(vscode.l10n.t('Cleared clip stack.'))
+          clearClipStackWithUndo()
         }
       })
     } catch (error) {
@@ -1021,14 +1020,33 @@ export function activate(context: vscode.ExtensionContext) {
     }
   })
 
-  // 7. 清空暂存栈
-  const clearStackCommand = vscode.commands.registerCommand('copy-code-with-path.clearStack', () => {
-    if (stackManager.count() === 0) {
+  const clearClipStackWithUndo = (): void => {
+    const clearedCount = stackManager.clear()
+    if (clearedCount === 0) {
       vscode.window.showInformationMessage(vscode.l10n.t('Clip stack is already empty.'))
       return
     }
-    stackManager.clear()
-    vscode.window.showInformationMessage(vscode.l10n.t('Cleared clip stack.'))
+    const undoBtn = vscode.l10n.t('Undo')
+    void vscode.window
+      .showInformationMessage(vscode.l10n.t('Cleared {0} item(s) from clip stack.', clearedCount), undoBtn)
+      .then((choice) => {
+        if (choice !== undoBtn) {
+          return
+        }
+        const restoredCount = stackManager.restoreLastCleared()
+        if (restoredCount > 0) {
+          vscode.window.showInformationMessage(vscode.l10n.t('Restored {0} item(s) to clip stack.', restoredCount))
+        } else {
+          vscode.window.showInformationMessage(
+            vscode.l10n.t('Cannot undo clear because the clip stack has already changed.')
+          )
+        }
+      })
+  }
+
+  // 7. 清空暂存栈
+  const clearStackCommand = vscode.commands.registerCommand('copy-code-with-path.clearStack', () => {
+    clearClipStackWithUndo()
   })
 
   // 8. 交互式查看与管理暂存栈 (QuickPick)
@@ -1051,10 +1069,6 @@ export function activate(context: vscode.ExtensionContext) {
         action: 'copy'
       },
       {
-        label: `$(trash) ${vscode.l10n.t('Clear Entire Clip Stack')}`,
-        action: 'clear'
-      },
-      {
         label: '',
         kind: vscode.QuickPickItemKind.Separator
       }
@@ -1074,6 +1088,17 @@ export function activate(context: vscode.ExtensionContext) {
         ]
       })
     })
+
+    qpItems.push(
+      {
+        label: '',
+        kind: vscode.QuickPickItemKind.Separator
+      },
+      {
+        label: `$(trash) ${vscode.l10n.t('Clear Entire Clip Stack')}`,
+        action: 'clear'
+      }
+    )
 
     const qp = vscode.window.createQuickPick<StackQuickPickItem>()
     qp.title = vscode.l10n.t('Clip Stack Manager ({0} items)', items.length)
