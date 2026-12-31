@@ -191,8 +191,10 @@
   // 必须穿透 shadowRoot.activeElement 才能拿到真正的 <select>/<textarea>
   function deepActiveElement() {
     let active = document.activeElement
-    while (active?.shadowRoot?.activeElement) {
-      active = active.shadowRoot.activeElement
+    while (active) {
+      const root = active === host ? hostShadow : active.shadowRoot
+      if (!root?.activeElement || root.activeElement === active) break
+      active = root.activeElement
     }
     return active
   }
@@ -1510,7 +1512,7 @@
       }
     })
 
-    const shadow = host.attachShadow({ mode: 'open' })
+    const shadow = host.attachShadow({ mode: 'closed' })
     hostShadow = shadow
 
     // [FIX-06] 优先 Constructable Stylesheet：未挂载的 <style> 取不到 .sheet，
@@ -1901,6 +1903,7 @@
       e.preventDefault()
     })
     dockBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return
       e.preventDefault()
       e.stopPropagation()
       triggerActivePasteAsFile()
@@ -2257,7 +2260,8 @@
 
     dropBtn.addEventListener('click', handleManualSubmit)
 
-    clipBtn.addEventListener('click', () => {
+    clipBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return
       triggerActivePasteAsFile(
         fileNameInput.value,
         (finalName) => {
@@ -2951,6 +2955,7 @@
     window.addEventListener(
       'keydown',
       (e) => {
+        if (!e.isTrusted) return
         if (e.repeat) return
         // [FIX-11] 输入法组合态下所有快捷键让行，避免 Esc 取消候选词时误关面板
         if (e.isComposing || e.keyCode === 229) return

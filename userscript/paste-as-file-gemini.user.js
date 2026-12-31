@@ -174,8 +174,10 @@
 
   function deepActiveElement() {
     let active = document.activeElement
-    while (active?.shadowRoot?.activeElement) {
-      active = active.shadowRoot.activeElement
+    while (active) {
+      const root = active === host ? hostShadow : active.shadowRoot
+      if (!root?.activeElement || root.activeElement === active) break
+      active = root.activeElement
     }
     return active
   }
@@ -1361,7 +1363,7 @@
       }
     })
 
-    const shadow = host.attachShadow({ mode: 'open' })
+    const shadow = host.attachShadow({ mode: 'closed' })
     hostShadow = shadow
 
     const cssText = [
@@ -1747,6 +1749,7 @@
       e.preventDefault()
     })
     dockBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return
       e.preventDefault()
       e.stopPropagation()
       triggerActivePasteAsFile()
@@ -2089,7 +2092,8 @@
 
     dropBtn.addEventListener('click', handleManualSubmit)
 
-    clipBtn.addEventListener('click', () => {
+    clipBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return
       triggerActivePasteAsFile(
         fileNameInput.value,
         (finalName) => {
@@ -2751,6 +2755,7 @@
     window.addEventListener(
       'keydown',
       (e) => {
+        if (!e.isTrusted) return
         if (e.repeat) return
         if (e.isComposing || e.keyCode === 229) return
 
