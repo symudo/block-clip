@@ -141,4 +141,98 @@ describe('targetCollector', () => {
     assert.deepStrictEqual(res.files, [])
     assert.strictEqual(secondDirCalled, false)
   })
+
+  it('overlaps directory scans within concurrency bound while committing files and counts in original target order', async () => {
+    const delays: Record<string, number> = {
+      '/repo/dir1': 45,
+      '/repo/dir2': 15,
+      '/repo/dir3': 5,
+      '/repo/dir4': 20
+    }
+    const tree: Record<string, string[]> = {
+      '/repo/dir1': ['/repo/dir1/a.ts', '/repo/shared.ts'],
+      '/repo/dir2': ['/repo/shared.ts', '/repo/dir2/b.ts'],
+      '/repo/dir3': ['/repo/dir3/c.ts'],
+      '/repo/dir4': ['/repo/dir4/d.ts']
+    }
+
+    let inFlight = 0
+    let maxInFlight = 0
+    const counts: number[] = []
+
+    const res = await collectMixedTargets(
+      [
+        { item: '/repo/first.ts', kind: 'file' },
+        { item: '/repo/dir1', kind: 'directory' },
+        { item: '/repo/mid.ts', kind: 'file' },
+        { item: '/repo/dir2', kind: 'directory' },
+        { item: '/repo/dir3', kind: 'directory' },
+        { item: '/repo/dir4', kind: 'directory' }
+      ],
+      {
+        getPath: (p) => p,
+        concurrency: 2,
+        collectDirectory: async (dir, onDiscoverFile) => {
+          inFlight++
+          maxInFlight = Math.max(maxInFlight, inFlight)
+          await new Promise((resolve) => setTimeout(resolve, delays[dir] ?? 5))
+          const items = tree[dir] ?? []
+          for (const item of items) {
+            onDiscoverFile?.(item)
+          }
+          inFlight--
+          return items
+        },
+        onFileFound: (count) => counts.push(count),
+        isCaseInsensitive: false
+      }
+    )
+
+    assert.strictEqual(res.cancelled, false)
+    assert.strictEqual(maxInFlight, 2, 'must overlap directory scans up to concurrency=2')
+    assert.deepStrictEqual(res.files, [
+      '/repo/first.ts',
+      '/repo/dir1/a.ts',
+      '/repo/shared.ts',
+      '/repo/mid.ts',
+      '/repo/dir2/b.ts',
+      '/repo/dir3/c.ts',
+      '/repo/dir4/d.ts'
+    ])
+    assert.deepStrictEqual(counts, [1, 2, 3, 4, 5, 6, 7])
+  })
+
+  it('halts scheduling new directory targets when cancelled during concurrent collection', async () => {
+    let cancelled = false
+    const started: string[] = []
+
+    const res = await collectMixedTargets(
+      [
+        { item: '/repo/dir1', kind: 'directory' },
+        { item: '/repo/dir2', kind: 'directory' },
+        { item: '/repo/dir3', kind: 'directory' },
+        { item: '/repo/dir4', kind: 'directory' }
+      ],
+      {
+        getPath: (p) => p,
+        concurrency: 2,
+        collectDirectory: async (dir) => {
+          started.push(dir)
+          if (dir === '/repo/dir1') {
+            await new Promise((resolve) => setTimeout(resolve, 10))
+            cancelled = true
+            return ['/repo/dir1/a.ts']
+          }
+          await new Promise((resolve) => setTimeout(resolve, 25))
+          return [`${dir}/file.ts`]
+        },
+        isCancelled: () => cancelled,
+        isCaseInsensitive: false
+      }
+    )
+
+    assert.strictEqual(res.cancelled, true)
+    assert.deepStrictEqual(res.files, [])
+    assert.deepStrictEqual(started, ['/repo/dir1', '/repo/dir2'])
+  })
 })
