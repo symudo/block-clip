@@ -4,6 +4,14 @@ import path from 'node:path'
 import { describe, it } from 'node:test'
 import vm from 'node:vm'
 import zlib from 'node:zlib'
+import {
+  createDomEnvironment,
+  createStubEvent,
+  type DomEnvironment,
+  getClosedShadowRoot,
+  type StubElement,
+  type StubShadowRoot
+} from './userscriptDomStub'
 
 interface FenceMatch {
   fenceChar: string
@@ -719,4 +727,821 @@ describe('Userscript vm regression tests', () => {
       })
     })
   }
+})
+
+interface SiteAdapterApi {
+  findEditor: () => StubElement | null
+  findComposerBox: (editor?: StubElement | null) => StubElement | null
+  findUploadScope: (editor: StubElement) => StubElement | null
+}
+
+type ResolveCompactComposerBoxFn = (
+  editor: StubElement | null,
+  candidateSelectors: string[],
+  options?: { preferVisualCard?: boolean }
+) => StubElement | null
+
+interface ZipBootExports {
+  runInstantPackAndInject: (rawText: string) => Promise<boolean>
+  pauseInstantInjectForSensitiveReview: (sensitiveCount: number) => void
+  getIsOpen: () => boolean
+  panelEl: StubElement
+  sensitiveAlertEl: StubElement
+  dockBtn: StubElement
+  instantClipboardBtn: StubElement
+}
+
+interface ZipDomHarness {
+  env: DomEnvironment
+  hostId: string
+  hostEl: StubElement | null
+  shadow: StubShadowRoot | null
+  boot: () => void
+  site: SiteAdapterApi
+  resolveCompactComposerBox?: ResolveCompactComposerBoxFn
+  bootApi: ZipBootExports | null
+  injectedArtifacts: Array<{ name: string; blob: Blob }>
+  clipboardTriggerCalls: number
+  cleanup: () => void
+}
+
+interface PastePanelApi {
+  openPanel: () => void
+  closePanel: () => void
+  isPanelOpen: () => boolean
+}
+
+interface PasteDomHarness {
+  env: DomEnvironment
+  hostId: string
+  hostEl: StubElement | null
+  shadow: StubShadowRoot | null
+  site: SiteAdapterApi
+  deepActiveElement: () => StubElement | null
+  resolveCompactComposerBox?: ResolveCompactComposerBoxFn
+  getPanelApi: () => PastePanelApi | null
+  attachedTexts: string[]
+  triggeredActivePaste: number
+  cleanup: () => void
+}
+
+const ZIP_BOOT_TAIL_RE =
+  /syncModeUI\(\)\r?\n\s*onRouteOrWake\(8000, true\)\r?\n\s*requestAnimationFrame\(syncAllPositions\)/
+
+function createZipDomHarness(
+  scriptFileName: string,
+  hostname: string,
+  options: {
+    preExistingHostId?: string
+    viewportWidth?: number
+    viewportHeight?: number
+    setupDom?: (env: DomEnvironment) => void
+  } = {}
+): ZipDomHarness {
+  const scriptPath = path.join(USERSCRIPT_DIR, scriptFileName)
+  const rawSource = fs.readFileSync(scriptPath, 'utf8')
+  assert.ok(BOOT_GUARD_RE.test(rawSource), `Expected boot guard in ${scriptFileName}`)
+  assert.ok(ZIP_BOOT_TAIL_RE.test(rawSource), `Expected boot tail in ${scriptFileName}`)
+
+  const env = createDomEnvironment(hostname, {
+    viewportWidth: options.viewportWidth,
+    viewportHeight: options.viewportHeight
+  })
+  if (options.preExistingHostId && env.document.body) {
+    const existing = env.document.createElement('div')
+    existing.id = options.preExistingHostId
+    env.document.body.appendChild(existing)
+  }
+  options.setupDom?.(env)
+
+  const injectedArtifacts: Array<{ name: string; blob: Blob }> = []
+  let clipboardTriggerCalls = 0
+  const topApiHolder: {
+    current: {
+      boot: () => void
+      site: SiteAdapterApi
+      resolveCompactComposerBox?: ResolveCompactComposerBoxFn
+      hostId: string
+    } | null
+  } = { current: null }
+  const bootApiHolder: { current: ZipBootExports | null } = { current: null }
+
+  const withBootHook = rawSource.replace(
+    ZIP_BOOT_TAIL_RE,
+    `performInjectArtifact = async (artifact) => {
+      globalThis.__BC_RECORD_INJECT__(artifact)
+      return true
+    }
+    const __origRunInstantFromClipboard = runInstantFromClipboard
+    runInstantFromClipboard = async () => {
+      globalThis.__BC_RECORD_CLIPBOARD_TRIGGER__()
+      return false
+    }
+    void __origRunInstantFromClipboard
+    globalThis.__BC_EXPORT_BOOT__({
+      runInstantPackAndInject,
+      pauseInstantInjectForSensitiveReview,
+      getIsOpen: () => isOpen,
+      panelEl,
+      sensitiveAlertEl,
+      dockBtn,
+      instantClipboardBtn
+    })
+    $&`
+  )
+
+  const instrumentedSource = withBootHook.replace(
+    BOOT_GUARD_RE,
+    `globalThis.__BC_EXPORT_TOP__({
+      boot,
+      site: SITE,
+      resolveCompactComposerBox: typeof resolveCompactComposerBox === 'function' ? resolveCompactComposerBox : undefined,
+      hostId: HOST_ID
+    })
+    $&`
+  )
+
+  const sandbox: Record<string, unknown> = {
+    ...env.sandboxGlobals,
+    __BC_RECORD_INJECT__: (artifact: { name: string; blob: Blob }) => {
+      injectedArtifacts.push(artifact)
+    },
+    __BC_RECORD_CLIPBOARD_TRIGGER__: () => {
+      clipboardTriggerCalls += 1
+    },
+    __BC_EXPORT_TOP__: (api: NonNullable<typeof topApiHolder.current>) => {
+      topApiHolder.current = api
+    },
+    __BC_EXPORT_BOOT__: (api: ZipBootExports) => {
+      bootApiHolder.current = api
+    }
+  }
+
+  const context = vm.createContext(sandbox)
+  vm.runInContext(instrumentedSource, context, { filename: scriptPath })
+
+  const topApi = topApiHolder.current
+  const hostId = topApi?.hostId ?? options.preExistingHostId ?? ''
+  const hostEl = hostId ? env.document.getElementById(hostId) : null
+  const shadow = hostEl ? getClosedShadowRoot(hostEl) : null
+
+  return {
+    env,
+    hostId,
+    hostEl,
+    shadow,
+    boot: () => topApi?.boot(),
+    site: topApi?.site as SiteAdapterApi,
+    resolveCompactComposerBox: topApi?.resolveCompactComposerBox,
+    bootApi: bootApiHolder.current,
+    injectedArtifacts,
+    get clipboardTriggerCalls() {
+      return clipboardTriggerCalls
+    },
+    cleanup: () => env.cleanup()
+  }
+}
+
+function createPasteAsFileDomHarness(
+  scriptFileName: string,
+  hostname: string,
+  options: {
+    preExistingHostId?: string
+    viewportWidth?: number
+    viewportHeight?: number
+    setupDom?: (env: DomEnvironment) => void
+  } = {}
+): PasteDomHarness {
+  const scriptPath = path.join(USERSCRIPT_DIR, scriptFileName)
+  const rawSource = fs.readFileSync(scriptPath, 'utf8')
+  assert.ok(PASTE_BOOT_GUARD_RE.test(rawSource), `Expected boot guard in ${scriptFileName}`)
+
+  const env = createDomEnvironment(hostname, {
+    viewportWidth: options.viewportWidth,
+    viewportHeight: options.viewportHeight
+  })
+  if (options.preExistingHostId && env.document.body) {
+    const existing = env.document.createElement('div')
+    existing.id = options.preExistingHostId
+    env.document.body.appendChild(existing)
+  }
+  options.setupDom?.(env)
+
+  const attachedTexts: string[] = []
+  let triggeredActivePaste = 0
+  const topApiHolder: {
+    current: {
+      site: SiteAdapterApi
+      deepActiveElement: () => StubElement | null
+      resolveCompactComposerBox?: ResolveCompactComposerBoxFn
+      hostId: string
+      getPanelApi: () => PastePanelApi | null
+      config: { threshold: number; autoIntercept: boolean }
+    } | null
+  } = { current: null }
+
+  const instrumentedSource = rawSource.replace(
+    PASTE_BOOT_GUARD_RE,
+    `attachTextAsFile = (text) => {
+      globalThis.__PAF_RECORD_ATTACH__(text)
+      return Promise.resolve(true)
+    }
+    triggerActivePasteAsFile = () => {
+      globalThis.__PAF_RECORD_TRIGGER__()
+      return Promise.resolve(true)
+    }
+    globalThis.__PAF_EXPORT_TOP__({
+      site: SITE,
+      deepActiveElement,
+      resolveCompactComposerBox: typeof resolveCompactComposerBox === 'function' ? resolveCompactComposerBox : undefined,
+      hostId: HOST_ID,
+      getPanelApi: () => panelApi,
+      config
+    })
+    $&`
+  )
+
+  const sandbox: Record<string, unknown> = {
+    ...env.sandboxGlobals,
+    __PAF_RECORD_ATTACH__: (text: string) => {
+      attachedTexts.push(text)
+    },
+    __PAF_RECORD_TRIGGER__: () => {
+      triggeredActivePaste += 1
+    },
+    __PAF_EXPORT_TOP__: (api: NonNullable<typeof topApiHolder.current>) => {
+      topApiHolder.current = api
+    }
+  }
+
+  const context = vm.createContext(sandbox)
+  vm.runInContext(instrumentedSource, context, { filename: scriptPath })
+
+  const topApi = topApiHolder.current
+  const hostId = topApi?.hostId ?? options.preExistingHostId ?? ''
+  const hostEl = hostId ? env.document.getElementById(hostId) : null
+  const shadow = hostEl ? getClosedShadowRoot(hostEl) : null
+
+  return {
+    env,
+    hostId,
+    hostEl,
+    shadow,
+    site: topApi?.site as SiteAdapterApi,
+    deepActiveElement: () => topApi?.deepActiveElement() ?? null,
+    resolveCompactComposerBox: topApi?.resolveCompactComposerBox,
+    getPanelApi: () => topApi?.getPanelApi() ?? null,
+    attachedTexts,
+    get triggeredActivePaste() {
+      return triggeredActivePaste
+    },
+    cleanup: () => env.cleanup()
+  }
+}
+
+function makeVisibleElement(
+  env: DomEnvironment,
+  tag: string,
+  attrs: Record<string, string>,
+  rect: { left?: number; top?: number; width: number; height: number },
+  computedStyle?: Record<string, string>
+): StubElement {
+  const el = env.document.createElement(tag)
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'id') el.id = v
+    else if (k === 'class') el.className = v
+    else el.setAttribute(k, v)
+  }
+  el.setRect({ left: rect.left ?? 100, top: rect.top ?? 600, width: rect.width, height: rect.height })
+  if (computedStyle) {
+    Object.assign(el.computedStyle, computedStyle)
+  }
+  return el
+}
+
+describe('Userscript VM DOM tests: security, closed shadow, docking, and sensitive pauses', () => {
+  describe('Closed Shadow DOM isolation, style fallback, boot idempotency, and isTrusted guards', () => {
+    for (const script of BLOCKCLIP_ZIP_SCRIPTS) {
+      it(`${script.name}: mounts closed shadow root, falls back to <style>, stays idempotent, and enforces isTrusted`, () => {
+        const harness = createZipDomHarness(script.name, script.hostname, {
+          setupDom: (env) => {
+            const editor = makeVisibleElement(
+              env,
+              'div',
+              script.hostname === 'chatgpt.com'
+                ? { id: 'prompt-textarea', class: 'ProseMirror', contenteditable: 'true', role: 'textbox' }
+                : { class: 'ql-editor', contenteditable: 'true', role: 'textbox' },
+              { left: 200, top: 640, width: 680, height: 60 }
+            )
+            env.document.body?.appendChild(editor)
+            env.document.activeElement = editor
+          }
+        })
+        try {
+          assert.ok(harness.hostEl, 'Host element should be mounted in document.body')
+          assert.strictEqual(
+            harness.hostEl.shadowRoot,
+            null,
+            'Closed shadow root must not be exposed on host.shadowRoot'
+          )
+          assert.ok(harness.shadow, 'Closed shadow root should be attached')
+          assert.strictEqual(harness.env.attachShadowCalls.length, 1)
+          assert.strictEqual(harness.env.attachShadowCalls[0].mode, 'closed')
+
+          // CSSStyleSheet is absent in VM -> falls back to <style> injection inside closed shadow root
+          const styleEl = harness.shadow.querySelector('style')
+          assert.ok(styleEl, 'Expected fallback <style> element inside closed shadow root')
+          assert.ok(styleEl.textContent.length > 100)
+
+          // Observer callbacks execute safely in Node VM
+          for (const obs of harness.env.mutationObservers) obs.trigger([])
+          for (const obs of harness.env.resizeObservers) obs.trigger([])
+
+          // boot() idempotency: second call does not attach another shadow root or duplicate host
+          harness.boot()
+          assert.strictEqual(harness.env.attachShadowCalls.length, 1)
+          assert.strictEqual(harness.env.document.querySelectorAll(`#${harness.hostId}`).length, 1)
+
+          assert.ok(harness.bootApi)
+
+          // Untrusted click on dockBtn & instantClipboardBtn must be ignored
+          harness.bootApi.dockBtn.dispatchEvent(
+            createStubEvent('click', { isTrusted: false, target: harness.bootApi.dockBtn })
+          )
+          harness.bootApi.instantClipboardBtn.dispatchEvent(
+            createStubEvent('click', { isTrusted: false, target: harness.bootApi.instantClipboardBtn })
+          )
+          assert.strictEqual(harness.clipboardTriggerCalls, 0)
+
+          // Trusted click on dockBtn invokes clipboard instant flow
+          harness.bootApi.dockBtn.dispatchEvent(
+            createStubEvent('click', { isTrusted: true, target: harness.bootApi.dockBtn })
+          )
+          assert.strictEqual(harness.clipboardTriggerCalls, 1)
+
+          // Untrusted keydown (Alt+B) must not toggle panel
+          assert.strictEqual(harness.bootApi.getIsOpen(), false)
+          harness.env.window.dispatchEvent(
+            createStubEvent('keydown', { isTrusted: false, altKey: true, code: 'KeyB', key: 'b' })
+          )
+          assert.strictEqual(harness.bootApi.getIsOpen(), false)
+
+          // Trusted keydown (Alt+B) opens panel; untrusted Escape does not close; trusted Escape closes
+          harness.env.window.dispatchEvent(
+            createStubEvent('keydown', { isTrusted: true, altKey: true, code: 'KeyB', key: 'b' })
+          )
+          assert.strictEqual(harness.bootApi.getIsOpen(), true)
+
+          harness.env.window.dispatchEvent(createStubEvent('keydown', { isTrusted: false, key: 'Escape' }))
+          assert.strictEqual(harness.bootApi.getIsOpen(), true)
+
+          harness.env.window.dispatchEvent(createStubEvent('keydown', { isTrusted: true, key: 'Escape' }))
+          assert.strictEqual(harness.bootApi.getIsOpen(), false)
+
+          // Untrusted paste event with BlockClip payload must be ignored
+          const editor = harness.site.findEditor()
+          assert.ok(editor)
+          const bcPayload = [
+            'File: src/a.ts',
+            '',
+            '```ts',
+            'export const a = 1',
+            '```',
+            '',
+            'File: src/b.ts',
+            '',
+            '```ts',
+            'export const b = 2',
+            '```'
+          ].join('\n')
+          const untrustedPaste = createStubEvent('paste', {
+            isTrusted: false,
+            target: editor,
+            composedPath: [editor],
+            clipboardData: {
+              getData: (type) => (type === 'text/plain' ? bcPayload : ''),
+              files: [],
+              items: []
+            }
+          })
+          harness.env.window.dispatchEvent(untrustedPaste)
+          assert.strictEqual(untrustedPaste.defaultPrevented, false)
+        } finally {
+          harness.cleanup()
+        }
+
+        // Pre-existing host element prevents duplicate initialization on re-injection
+        const idempotentHarness = createZipDomHarness(script.name, script.hostname, {
+          preExistingHostId: harness.hostId
+        })
+        try {
+          assert.strictEqual(idempotentHarness.env.attachShadowCalls.length, 0)
+        } finally {
+          idempotentHarness.cleanup()
+        }
+      })
+    }
+
+    for (const script of PASTE_AS_FILE_SCRIPTS) {
+      it(`${script.name}: mounts closed shadow root, falls back to <style>, stays idempotent, enforces isTrusted, and resolves deepActiveElement`, () => {
+        const harness = createPasteAsFileDomHarness(script.name, script.hostname, {
+          setupDom: (env) => {
+            const editor = makeVisibleElement(
+              env,
+              'div',
+              script.hostname === 'chatgpt.com'
+                ? { id: 'prompt-textarea', class: 'ProseMirror', contenteditable: 'true', role: 'textbox' }
+                : { class: 'ql-editor', contenteditable: 'true', role: 'textbox' },
+              { left: 200, top: 640, width: 680, height: 60 }
+            )
+            env.document.body?.appendChild(editor)
+            env.document.activeElement = editor
+          }
+        })
+        try {
+          assert.ok(harness.hostEl, 'Host element should be mounted in document.body')
+          assert.strictEqual(
+            harness.hostEl.shadowRoot,
+            null,
+            'Closed shadow root must not be exposed on host.shadowRoot'
+          )
+          assert.ok(harness.shadow, 'Closed shadow root should be attached')
+          assert.strictEqual(harness.env.attachShadowCalls.length, 1)
+          assert.strictEqual(harness.env.attachShadowCalls[0].mode, 'closed')
+
+          // CSSStyleSheet absent -> <style> fallback injected inside closed shadow root
+          const styleEl = harness.shadow.querySelector('style')
+          assert.ok(styleEl, 'Expected fallback <style> element inside closed shadow root')
+          assert.ok(styleEl.textContent.includes('.txt-composer-dock-btn'))
+
+          // Observer callbacks run safely in Node VM
+          for (const obs of harness.env.mutationObservers) obs.trigger([])
+          for (const obs of harness.env.resizeObservers) obs.trigger([])
+
+          const panelApi = harness.getPanelApi()
+          assert.ok(panelApi, 'Expected real buildSidePanel() to initialize panelApi')
+
+          // Untrusted click on dock button must be ignored; trusted click triggers paste-as-file
+          const dockBtn = harness.shadow.querySelector('.txt-composer-dock-btn')
+          assert.ok(dockBtn, 'Expected dock button inside closed shadow root')
+          dockBtn.dispatchEvent(createStubEvent('click', { isTrusted: false, target: dockBtn }))
+          assert.strictEqual(harness.triggeredActivePaste, 0)
+
+          dockBtn.dispatchEvent(createStubEvent('click', { isTrusted: true, target: dockBtn }))
+          assert.strictEqual(harness.triggeredActivePaste, 1)
+
+          // Untrusted keydown (Alt+T) must not open panel
+          assert.strictEqual(panelApi.isPanelOpen(), false)
+          harness.env.window.dispatchEvent(
+            createStubEvent('keydown', { isTrusted: false, altKey: true, code: 'KeyT', key: 't' })
+          )
+          assert.strictEqual(panelApi.isPanelOpen(), false)
+
+          // Trusted keydown (Alt+T) opens panel
+          harness.env.window.dispatchEvent(
+            createStubEvent('keydown', { isTrusted: true, altKey: true, code: 'KeyT', key: 't' })
+          )
+          assert.strictEqual(panelApi.isPanelOpen(), true)
+
+          // deepActiveElement traverses into closed shadow root even when host.shadowRoot is null
+          const selectEl = harness.shadow.querySelector('select')
+          assert.ok(selectEl, 'Expected <select> control inside closed shadow root')
+          selectEl.focus()
+          assert.strictEqual(harness.env.document.activeElement, harness.hostEl)
+          assert.strictEqual(harness.hostEl.shadowRoot, null)
+          assert.strictEqual(harness.deepActiveElement(), selectEl)
+
+          // Escape while <select> inside closed shadow root is focused must NOT close panel
+          harness.env.window.dispatchEvent(createStubEvent('keydown', { isTrusted: true, key: 'Escape' }))
+          assert.strictEqual(panelApi.isPanelOpen(), true)
+
+          // Move focus to a non-select control inside closed shadow root -> Escape closes panel
+          const textareaEl = harness.shadow.querySelector('textarea')
+          assert.ok(textareaEl, 'Expected <textarea> inside closed shadow root')
+          textareaEl.focus()
+          assert.strictEqual(harness.deepActiveElement(), textareaEl)
+          harness.env.window.dispatchEvent(createStubEvent('keydown', { isTrusted: true, key: 'Escape' }))
+          assert.strictEqual(panelApi.isPanelOpen(), false)
+
+          // Untrusted paste event is ignored
+          const editor = harness.site.findEditor()
+          assert.ok(editor)
+          const untrustedPaste = createStubEvent('paste', {
+            isTrusted: false,
+            target: editor,
+            composedPath: [editor],
+            clipboardData: {
+              getData: (type) => (type === 'text/plain' ? 'x'.repeat(25000) : ''),
+              files: [],
+              items: []
+            }
+          })
+          harness.env.window.dispatchEvent(untrustedPaste)
+          assert.strictEqual(untrustedPaste.defaultPrevented, false)
+          assert.strictEqual(harness.attachedTexts.length, 0)
+        } finally {
+          harness.cleanup()
+        }
+
+        // Pre-existing host element prevents duplicate initialization on re-injection
+        const idempotentHarness = createPasteAsFileDomHarness(script.name, script.hostname, {
+          preExistingHostId: harness.hostId
+        })
+        try {
+          assert.strictEqual(idempotentHarness.env.attachShadowCalls.length, 0)
+        } finally {
+          idempotentHarness.cleanup()
+        }
+      })
+    }
+  })
+
+  describe('Composer docking and upload scope fixtures (commits 8ce45d5, 5c7b27b, 0801f8e, 9092e87, b4cc222)', () => {
+    const geminiScripts: ReadonlyArray<{
+      label: string
+      create: (hostname: string) => {
+        env: DomEnvironment
+        site: SiteAdapterApi
+        resolveCompactComposerBox?: ResolveCompactComposerBoxFn
+        cleanup: () => void
+      }
+    }> = [
+      {
+        label: 'blockclip-to-zip.user.js',
+        create: (hostname) => createZipDomHarness('blockclip-to-zip.user.js', hostname)
+      },
+      {
+        label: 'paste-as-file-gemini.user.js',
+        create: (hostname) => createPasteAsFileDomHarness('paste-as-file-gemini.user.js', hostname)
+      }
+    ]
+
+    for (const entry of geminiScripts) {
+      it(`${entry.label}: resolves Gemini Spark [data-testid="vega-composer"] and compact inner card`, () => {
+        const harness = entry.create('gemini.google.com')
+        try {
+          const shell = makeVisibleElement(
+            harness.env,
+            'div',
+            { 'data-testid': 'vega-shell' },
+            { left: 0, top: 0, width: 1280, height: 760 }
+          )
+          const vegaComposer = makeVisibleElement(
+            harness.env,
+            'div',
+            { 'data-testid': 'vega-composer' },
+            { left: 260, top: 620, width: 760, height: 112 }
+          )
+          const editor = makeVisibleElement(
+            harness.env,
+            'div',
+            { class: 'ql-editor', contenteditable: 'true', role: 'textbox' },
+            { left: 280, top: 640, width: 700, height: 48 }
+          )
+          vegaComposer.appendChild(editor)
+          shell.appendChild(vegaComposer)
+          harness.env.document.body?.appendChild(shell)
+
+          assert.strictEqual(harness.site.findEditor(), editor)
+          assert.strictEqual(harness.site.findComposerBox(editor), vegaComposer)
+          assert.strictEqual(harness.site.findUploadScope(editor), vegaComposer)
+
+          // Full-width outer form (> 88% viewport) narrows to centered compact inner card of comparable height
+          const fullForm = makeVisibleElement(harness.env, 'form', {}, { left: 0, top: 600, width: 1260, height: 120 })
+          const innerCard = makeVisibleElement(harness.env, 'div', {}, { left: 240, top: 608, width: 800, height: 104 })
+          const innerEditor = makeVisibleElement(
+            harness.env,
+            'div',
+            { contenteditable: 'true', role: 'textbox' },
+            { left: 260, top: 620, width: 740, height: 44 }
+          )
+          innerCard.appendChild(innerEditor)
+          fullForm.appendChild(innerCard)
+          harness.env.document.body?.appendChild(fullForm)
+
+          assert.ok(harness.resolveCompactComposerBox)
+          assert.strictEqual(harness.resolveCompactComposerBox(innerEditor, ['form']), innerCard)
+        } finally {
+          harness.cleanup()
+        }
+      })
+
+      it(`${entry.label}: excludes ms-system-instructions and prefers visual card on AI Studio`, () => {
+        const harness = entry.create('aistudio.google.com')
+        try {
+          const sysInstr = makeVisibleElement(
+            harness.env,
+            'ms-system-instructions',
+            {},
+            { left: 40, top: 60, width: 600, height: 120 }
+          )
+          const sysTextarea = makeVisibleElement(
+            harness.env,
+            'textarea',
+            { 'aria-label': 'Enter a prompt' },
+            { left: 50, top: 80, width: 580, height: 80 }
+          )
+          sysInstr.appendChild(sysTextarea)
+          harness.env.document.body?.appendChild(sysInstr)
+
+          const promptBox = makeVisibleElement(
+            harness.env,
+            'ms-prompt-box',
+            {},
+            { left: 100, top: 610, width: 1080, height: 130 }
+          )
+          const outerWrapper = makeVisibleElement(
+            harness.env,
+            'div',
+            { class: 'prompt-box-container' },
+            { left: 120, top: 615, width: 1040, height: 120 },
+            {
+              borderTopLeftRadius: '0px',
+              borderTopWidth: '0px',
+              boxShadow: 'none',
+              backgroundColor: 'rgba(0, 0, 0, 0)'
+            }
+          )
+          const visualCard = makeVisibleElement(
+            harness.env,
+            'div',
+            { class: 'inner-card' },
+            { left: 220, top: 625, width: 840, height: 96 },
+            {
+              borderTopLeftRadius: '16px',
+              borderTopWidth: '1px',
+              borderLeftWidth: '1px',
+              backgroundColor: 'rgb(30, 31, 32)'
+            }
+          )
+          const promptTextarea = makeVisibleElement(
+            harness.env,
+            'textarea',
+            { 'aria-label': 'Enter a prompt' },
+            { left: 240, top: 640, width: 780, height: 48 }
+          )
+          visualCard.appendChild(promptTextarea)
+          outerWrapper.appendChild(visualCard)
+          promptBox.appendChild(outerWrapper)
+          harness.env.document.body?.appendChild(promptBox)
+
+          // Even when system instructions textarea is active, findEditor must ignore it and pick the prompt textarea
+          harness.env.document.activeElement = sysTextarea
+          assert.strictEqual(harness.site.findEditor(), promptTextarea)
+
+          // preferVisualCard selects the styled inner card over the unstyled .prompt-box-container
+          assert.strictEqual(harness.site.findComposerBox(promptTextarea), visualCard)
+          assert.strictEqual(harness.site.findUploadScope(promptTextarea), outerWrapper)
+        } finally {
+          harness.cleanup()
+        }
+      })
+    }
+
+    const chatgptScripts: ReadonlyArray<{
+      label: string
+      create: () => {
+        env: DomEnvironment
+        site: SiteAdapterApi
+        cleanup: () => void
+      }
+    }> = [
+      {
+        label: 'blockclip-to-zip-chatgpt.user.js',
+        create: () => createZipDomHarness('blockclip-to-zip-chatgpt.user.js', 'chatgpt.com')
+      },
+      {
+        label: 'paste-as-file-chatgpt.user.js',
+        create: () => createPasteAsFileDomHarness('paste-as-file-chatgpt.user.js', 'chatgpt.com')
+      }
+    ]
+
+    for (const entry of chatgptScripts) {
+      it(`${entry.label}: enforces EXCLUDE_EDITOR_SEL and prioritizes #composer-background / form fieldset`, () => {
+        const harness = entry.create()
+        try {
+          // Excluded editors inside dialog, role="search", and conversation-turn-* must be ignored
+          const dialog = makeVisibleElement(harness.env, 'dialog', {}, { left: 100, top: 100, width: 500, height: 200 })
+          const dialogEditor = makeVisibleElement(
+            harness.env,
+            'div',
+            { class: 'ProseMirror', contenteditable: 'true', role: 'textbox' },
+            { left: 120, top: 120, width: 460, height: 60 }
+          )
+          dialog.appendChild(dialogEditor)
+          harness.env.document.body?.appendChild(dialog)
+
+          const turn = makeVisibleElement(
+            harness.env,
+            'article',
+            { 'data-testid': 'conversation-turn-3' },
+            { left: 100, top: 320, width: 700, height: 120 }
+          )
+          const turnEditor = makeVisibleElement(
+            harness.env,
+            'div',
+            { class: 'ProseMirror', contenteditable: 'true', role: 'textbox' },
+            { left: 120, top: 340, width: 660, height: 60 }
+          )
+          turn.appendChild(turnEditor)
+          harness.env.document.body?.appendChild(turn)
+
+          // Real composer with #composer-background inside form[data-type="unified-composer"]
+          const form = makeVisibleElement(
+            harness.env,
+            'form',
+            { 'data-type': 'unified-composer' },
+            { left: 200, top: 620, width: 880, height: 112 }
+          )
+          const composerBg = makeVisibleElement(
+            harness.env,
+            'div',
+            { id: 'composer-background' },
+            { left: 210, top: 628, width: 860, height: 96 }
+          )
+          const realEditor = makeVisibleElement(
+            harness.env,
+            'div',
+            { id: 'prompt-textarea', class: 'ProseMirror', contenteditable: 'true', role: 'textbox' },
+            { left: 230, top: 640, width: 800, height: 48 }
+          )
+          composerBg.appendChild(realEditor)
+          form.appendChild(composerBg)
+          harness.env.document.body?.appendChild(form)
+
+          // Even when dialogEditor or turnEditor is focused, findEditor skips excluded containers
+          harness.env.document.activeElement = dialogEditor
+          assert.strictEqual(harness.site.findEditor(), realEditor)
+          harness.env.document.activeElement = turnEditor
+          assert.strictEqual(harness.site.findEditor(), realEditor)
+
+          assert.strictEqual(harness.site.findComposerBox(realEditor), composerBg)
+          assert.strictEqual(harness.site.findUploadScope(realEditor), form)
+
+          // When #composer-background is absent, form fieldset (<= 88% viewport) is selected
+          const form2 = makeVisibleElement(harness.env, 'form', {}, { left: 0, top: 620, width: 1260, height: 120 })
+          const fieldset = makeVisibleElement(
+            harness.env,
+            'fieldset',
+            {},
+            { left: 220, top: 628, width: 820, height: 100 }
+          )
+          const editor2 = makeVisibleElement(
+            harness.env,
+            'div',
+            { class: 'ProseMirror', contenteditable: 'true', role: 'textbox' },
+            { left: 240, top: 640, width: 760, height: 48 }
+          )
+          fieldset.appendChild(editor2)
+          form2.appendChild(fieldset)
+          harness.env.document.body?.appendChild(form2)
+
+          assert.strictEqual(harness.site.findComposerBox(editor2), fieldset)
+        } finally {
+          harness.cleanup()
+        }
+      })
+    }
+  })
+
+  describe('Sensitive-file upload pause in ZIP userscripts (commit 81e55c1)', () => {
+    for (const script of BLOCKCLIP_ZIP_SCRIPTS) {
+      it(`${script.name}: pauses instant inject and opens review panel on sensitive file, proceeds on clean payload`, async () => {
+        const harness = createZipDomHarness(script.name, script.hostname)
+        try {
+          assert.ok(harness.bootApi, 'Expected boot() to export sensitive-file pause hooks')
+
+          const sensitivePayload = [
+            'File: .env',
+            '',
+            '```dotenv',
+            'OPENAI_API_KEY=sk-test-secret',
+            '```',
+            '',
+            'File: src/app.ts',
+            '',
+            '```ts',
+            'export const ok = true',
+            '```'
+          ].join('\n')
+
+          assert.strictEqual(harness.bootApi.panelEl.classList.contains('hidden'), true)
+          const sensitiveOk = await harness.bootApi.runInstantPackAndInject(sensitivePayload)
+          assert.strictEqual(sensitiveOk, false, 'Instant inject must pause and return false for sensitive files')
+          assert.strictEqual(harness.injectedArtifacts.length, 0, 'performInjectArtifact must be skipped on pause')
+          assert.strictEqual(harness.bootApi.getIsOpen(), true, 'Review panel must open on sensitive-file pause')
+          assert.strictEqual(harness.bootApi.panelEl.classList.contains('hidden'), false)
+          assert.strictEqual(harness.bootApi.sensitiveAlertEl.style.display, 'flex')
+
+          const cleanPayload = ['File: src/app.ts', '', '```ts', 'export const ok = true', '```'].join('\n')
+          const cleanOk = await harness.bootApi.runInstantPackAndInject(cleanPayload)
+          assert.strictEqual(cleanOk, true, 'Clean payload must proceed through performInjectArtifact')
+          assert.strictEqual(harness.injectedArtifacts.length, 1)
+          assert.strictEqual(harness.bootApi.sensitiveAlertEl.style.display, 'none')
+        } finally {
+          harness.cleanup()
+        }
+      })
+    }
+  })
 })
