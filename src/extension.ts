@@ -3,7 +3,7 @@ import * as path from 'node:path'
 import ignore from 'ignore'
 import * as vscode from 'vscode'
 import { ClipStackManager } from './clipStack'
-import { parseCopiedFilePaths } from './explorerSelection'
+import { createExplorerSelectionResolver } from './explorerSelection'
 import { processItemsWithBoundedConcurrency } from './fileReader'
 import {
   DEFAULT_MAX_CONTENT_SIZE_MB,
@@ -396,26 +396,15 @@ function resolveTargetUris(clickedUri?: vscode.Uri, allSelectedUris?: vscode.Uri
   return []
 }
 
-async function resolveExplorerSelectedUris(): Promise<vscode.Uri[]> {
-  let previousClipboard: string | undefined
-  try {
-    previousClipboard = await vscode.env.clipboard.readText()
-  } catch {
-    previousClipboard = undefined
-  }
+const resolveExplorerSelectedPaths = createExplorerSelectionResolver({
+  readClipboard: () => vscode.env.clipboard.readText(),
+  writeClipboard: (value) => vscode.env.clipboard.writeText(value),
+  copyFilePath: () => vscode.commands.executeCommand('copyFilePath')
+})
 
-  try {
-    await vscode.env.clipboard.writeText('')
-    await vscode.commands.executeCommand('copyFilePath')
-    const copiedPaths = await vscode.env.clipboard.readText()
-    return parseCopiedFilePaths(copiedPaths).map((fsPath) => vscode.Uri.file(fsPath))
-  } catch {
-    return []
-  } finally {
-    if (previousClipboard !== undefined) {
-      await vscode.env.clipboard.writeText(previousClipboard).then(undefined, () => {})
-    }
-  }
+async function resolveExplorerSelectedUris(): Promise<vscode.Uri[]> {
+  const copiedPaths = await resolveExplorerSelectedPaths()
+  return copiedPaths.map((fsPath) => vscode.Uri.file(fsPath))
 }
 
 async function classifyTargetUris(targetUris: vscode.Uri[]): Promise<ResolvedTarget<vscode.Uri>[]> {
