@@ -4,6 +4,7 @@ import { BLOCK_SEPARATOR, isBinaryBuffer, sanitizeForClipboard } from './formatt
 export const BINARY_HEADER_SAMPLE_SIZE = 8192
 export const LARGE_FILE_HEADER_PROBE_THRESHOLD = 1024 * 1024
 export const DEFAULT_FILE_READ_CONCURRENCY = 16
+const BLOCK_SEPARATOR_BYTE_LENGTH = Buffer.byteLength(BLOCK_SEPARATOR, 'utf8')
 
 export type SharedFileReadResult =
   | { status: 'ok'; content: string; languageId?: string }
@@ -27,6 +28,23 @@ export interface FileReadAdapter<TFile> {
 }
 
 export type ItemResolution = { status: 'block'; block: string } | { status: 'missing' } | { status: 'too_large' }
+
+export function mapFileReadResultToItemResolution(
+  readResult: SharedFileReadResult,
+  relativePath: string,
+  formatTextBlock: (content: string, languageId?: string) => string
+): ItemResolution {
+  if (readResult.status === 'missing') {
+    return { status: 'missing' }
+  }
+  if (readResult.status === 'too_large') {
+    return { status: 'too_large' }
+  }
+  if (readResult.status === 'binary') {
+    return { status: 'block', block: `File: ${relativePath}\n` }
+  }
+  return { status: 'block', block: formatTextBlock(readResult.content, readResult.languageId) }
+}
 
 export interface ProcessItemsResult {
   content: string
@@ -83,7 +101,7 @@ export async function readFileWithBudget<TFile>(
 ): Promise<SharedFileReadResult> {
   const openDoc = adapter.findOpenDocument(file)
   if (openDoc) {
-    if (openDoc.text.length > remainingBudget) {
+    if (Buffer.byteLength(openDoc.text, 'utf8') > remainingBudget) {
       return { status: 'too_large' }
     }
     return { status: 'ok', content: openDoc.text, languageId: openDoc.languageId }
@@ -120,7 +138,7 @@ export async function readFileWithBudget<TFile>(
     const content = (
       Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
     ).toString('utf8')
-    if (content.length > remainingBudget) {
+    if (Buffer.byteLength(content, 'utf8') > remainingBudget) {
       return { status: 'too_large' }
     }
     return { status: 'ok', content }
@@ -180,7 +198,7 @@ export async function processItemsWithBoundedConcurrency<T>(
     if (isCancelled?.()) {
       return
     }
-    const sep = formattedBlocks.length > 0 ? BLOCK_SEPARATOR.length : 0
+    const sep = formattedBlocks.length > 0 ? BLOCK_SEPARATOR_BYTE_LENGTH : 0
     const budget = maxLength - currentLength - sep
     if (budget <= 0) {
       return
@@ -209,6 +227,16 @@ export async function processItemsWithBoundedConcurrency<T>(
     }
   }
 
+  const resolveAsyncWithWindow = async (index: number, item: T, remaining: number): Promise<ItemResolution> => {
+    fillWindow(index)
+    const pending = inFlight.get(index)
+    if (pending) {
+      inFlight.delete(index)
+      return pending
+    }
+    return readAsync(item, remaining)
+  }
+
   for (let i = 0; i < total; i++) {
     if (isCancelled?.()) {
       return cancelledResult()
@@ -217,7 +245,7 @@ export async function processItemsWithBoundedConcurrency<T>(
     const item = items[i]
     onProgress?.(i + 1, total, item)
 
-    const separatorLength = formattedBlocks.length > 0 ? BLOCK_SEPARATOR.length : 0
+    const separatorLength = formattedBlocks.length > 0 ? BLOCK_SEPARATOR_BYTE_LENGTH : 0
     const remaining = maxLength - currentLength - separatorLength
     if (remaining <= 0) {
       stoppedEarly = true
@@ -235,27 +263,13 @@ export async function processItemsWithBoundedConcurrency<T>(
     } else if (resolveSync) {
       resolution = resolveSync(item, remaining)
       if (resolution === undefined) {
-        fillWindow(i)
-        const pending = inFlight.get(i)
-        if (pending) {
-          inFlight.delete(i)
-          resolution = await pending
-        } else {
-          resolution = await readAsync(item, remaining)
-        }
+        resolution = await resolveAsyncWithWindow(i, item, remaining)
         if (isCancelled?.()) {
           return cancelledResult()
         }
       }
     } else {
-      fillWindow(i)
-      const pending = inFlight.get(i)
-      if (pending) {
-        inFlight.delete(i)
-        resolution = await pending
-      } else {
-        resolution = await readAsync(item, remaining)
-      }
+      resolution = await resolveAsyncWithWindow(i, item, remaining)
       if (isCancelled?.()) {
         return cancelledResult()
       }
@@ -273,7 +287,8 @@ export async function processItemsWithBoundedConcurrency<T>(
       break
     }
 
-    if (resolution.block.length > remaining) {
+    const blockByteLength = Buffer.byteLength(resolution.block, 'utf8')
+    if (blockByteLength > remaining) {
       stoppedEarly = true
       break
     }
@@ -282,7 +297,7 @@ export async function processItemsWithBoundedConcurrency<T>(
       firstProcessedPath = getFirstProcessedPath(item)
     }
     formattedBlocks.push(resolution.block)
-    currentLength += separatorLength + resolution.block.length
+    currentLength += separatorLength + blockByteLength
     if (inFlight.size > 0) {
       fillWindow(i + 1)
     }

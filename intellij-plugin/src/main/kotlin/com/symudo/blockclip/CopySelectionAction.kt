@@ -44,7 +44,7 @@ class CopySelectionAction : AnAction(), DumbAware {
             val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB()
             val maxLength = BlockClipSettings.getCurrentMaxLength()
             val formatted = MarkdownFormatter.formatSelection(file, project, selectedText, lineRange)
-            if (formatted.length.toLong() > maxLength) {
+            if (MarkdownFormatter.utf8ByteLength(formatted) > maxLength) {
                 ActionHelpers.notify(project, BlockClipBundle.message("notification.error.too.large", maxSizeMB), NotificationType.WARNING)
                 return true
             }

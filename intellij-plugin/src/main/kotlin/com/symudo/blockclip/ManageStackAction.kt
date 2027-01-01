@@ -4,11 +4,13 @@ import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.openapi.ui.popup.ListSeparator
 import com.intellij.openapi.ui.popup.PopupStep
 import com.intellij.openapi.ui.popup.util.BaseListPopupStep
 
@@ -17,43 +19,77 @@ class ManageStackAction : AnAction(), DumbAware {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
 
     override fun update(e: AnActionEvent) {
-        val project = e.project
-        val count = if (project != null && !project.isDisposed) ClipStackService.getInstance(project).count() else 0
-        e.presentation.isEnabled = count > 0
+        val count = ActionHelpers.getStackCount(e.project)
+        e.presentation.isEnabledAndVisible = count > 0
         e.presentation.text = BlockClipBundle.message("action.ManageStack.text")
     }
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
+        if (project.isDisposed) return
         showManagePopup(project)
     }
 
     companion object {
-        fun showManagePopup(project: Project) {
-            val stackService = ClipStackService.getInstance(project)
-            val items = stackService.getItems()
+        internal fun shouldReopenAfterRemoval(remainingCount: Int, isProjectDisposed: Boolean): Boolean {
+            return !isProjectDisposed && remainingCount > 0
+        }
 
-            if (items.isEmpty()) {
-                ActionHelpers.notify(project, BlockClipBundle.message("notification.stack.empty"), NotificationType.WARNING)
-                return
+        internal fun removeItemAndMaybeReopen(
+            stackService: ClipStackService,
+            itemId: String,
+            isProjectDisposed: () -> Boolean,
+            notifyRemoved: () -> Unit,
+            scheduleReopen: (Runnable) -> Unit,
+            reopenPopup: () -> Unit
+        ) {
+            stackService.removeById(itemId)
+            notifyRemoved()
+            if (shouldReopenAfterRemoval(stackService.count(), isProjectDisposed())) {
+                scheduleReopen(Runnable {
+                    if (shouldReopenAfterRemoval(stackService.count(), isProjectDisposed())) {
+                        reopenPopup()
+                    }
+                })
             }
+        }
 
-            data class PopupEntry(val title: String, val item: ClipItem?, val actionId: String? = null)
+        internal data class PopupEntry(val title: String, val item: ClipItem?, val actionId: String? = null)
 
+        internal fun buildPopupEntries(items: List<ClipItem>): List<PopupEntry> {
             val entries = mutableListOf<PopupEntry>()
             entries.add(PopupEntry(BlockClipBundle.message("action.CopyStack.text"), null, "copy"))
-            entries.add(PopupEntry(BlockClipBundle.message("action.ClearStack.text"), null, "clear"))
 
             items.forEachIndexed { index, item ->
                 val tag = if (item.isSnippet) "(${item.lineRange})" else "(${BlockClipBundle.message("label.whole.file")})"
                 entries.add(PopupEntry("${index + 1}. ${item.relativePath} $tag - ${item.previewText}", item))
             }
 
-            val step = object : BaseListPopupStep<PopupEntry>(
+            entries.add(PopupEntry(BlockClipBundle.message("action.ClearStack.text"), null, "clear"))
+            return entries
+        }
+
+        internal fun createManagePopupStep(
+            project: Project,
+            stackService: ClipStackService,
+            items: List<ClipItem>
+        ): BaseListPopupStep<PopupEntry> {
+            val entries = buildPopupEntries(items)
+            val firstItemEntry = entries.firstOrNull { it.item != null }
+
+            return object : BaseListPopupStep<PopupEntry>(
                 BlockClipBundle.message("title.manage.stack", items.size),
                 entries
             ) {
                 override fun getTextFor(value: PopupEntry): String = value.title
+
+                override fun getSeparatorAbove(value: PopupEntry?): ListSeparator? {
+                    return when {
+                        value?.actionId == "clear" -> ListSeparator()
+                        value != null && value === firstItemEntry -> ListSeparator()
+                        else -> null
+                    }
+                }
 
                 // 必须覆写 hasSubstep，否则 IntelliJ Popup 框架不会展开二级“跳转 / 删除”子菜单
                 override fun hasSubstep(selectedValue: PopupEntry?): Boolean = selectedValue?.item != null
@@ -83,11 +119,21 @@ class ManageStackAction : AnAction(), DumbAware {
                             return doFinalStep {
                                 if (project.isDisposed) return@doFinalStep
                                 if (actionTitle == removeLabel) {
-                                    stackService.removeById(item.id)
-                                    ActionHelpers.notify(
-                                        project,
-                                        BlockClipBundle.message("notification.stack.item.removed"),
-                                        NotificationType.INFORMATION
+                                    removeItemAndMaybeReopen(
+                                        stackService = stackService,
+                                        itemId = item.id,
+                                        isProjectDisposed = { project.isDisposed },
+                                        notifyRemoved = {
+                                            ActionHelpers.notify(
+                                                project,
+                                                BlockClipBundle.message("notification.stack.item.removed"),
+                                                NotificationType.INFORMATION
+                                            )
+                                        },
+                                        scheduleReopen = { runnable ->
+                                            ApplicationManager.getApplication()?.invokeLater(runnable)
+                                        },
+                                        reopenPopup = { showManagePopup(project) }
                                     )
                                 } else if (actionTitle == jumpLabel) {
                                     if (!item.file.isValid) {
@@ -110,7 +156,19 @@ class ManageStackAction : AnAction(), DumbAware {
                     }
                 }
             }
+        }
 
+        fun showManagePopup(project: Project) {
+            if (project.isDisposed) return
+            val stackService = ClipStackService.getInstance(project)
+            val items = stackService.getItems()
+
+            if (items.isEmpty()) {
+                ActionHelpers.notify(project, BlockClipBundle.message("notification.stack.empty"), NotificationType.WARNING)
+                return
+            }
+
+            val step = createManagePopupStep(project, stackService, items)
             val popup = JBPopupFactory.getInstance().createListPopup(step, 15)
             popup.showCenteredInCurrentWindow(project)
         }

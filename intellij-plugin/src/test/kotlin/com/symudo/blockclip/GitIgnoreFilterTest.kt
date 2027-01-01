@@ -100,6 +100,113 @@ class GitIgnoreFilterTest {
     }
 
     @Test
+    fun testGitIgnoreEscapeAndWhitespaceParsing(@TempDir tempDir: File) {
+        val gitignoreFile = File(tempDir, ".gitignore")
+        gitignoreFile.writeText(
+            listOf(
+                " foo\\  ",
+                " foo\\\\  ",
+                "my\\ file.log",
+                "   temp.log ",
+                "\\#notes.txt",
+                "\\!important.txt",
+                "*.keep",
+                "!  keep.keep",
+                "a\\*b.txt",
+                "a\\?b.txt",
+                "a\\\\b",
+                "escaped_slash\\/",
+                "   "
+            ).joinToString("\n")
+        )
+
+        val filter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(filter.loadGitIgnore(gitignoreFile))
+
+        // Escaped trailing space with leading space and unescaped trailing space: " foo\  " -> " foo "
+        assertTrue(filter.isIgnoredPath(" foo ", false))
+        assertTrue(filter.isIgnoredPath("sub/ foo ", false))
+        assertFalse(filter.isIgnoredPath("foo", false))
+        assertFalse(filter.isIgnoredPath(" foo", false))
+        assertFalse(filter.isIgnoredPath("foo ", false))
+        assertFalse(filter.isIgnoredPath(" foo  ", false))
+
+        // Even backslashes before trailing spaces strip the trailing spaces and do not treat \ as /
+        assertFalse(filter.isIgnoredPath(" foo/", false))
+        assertFalse(filter.isIgnoredPath(" foo\\", false))
+
+        // Escaped internal space is not converted to / and does not anchor to root
+        assertTrue(filter.isIgnoredPath("my file.log", false))
+        assertTrue(filter.isIgnoredPath("sub/my file.log", false))
+        assertFalse(filter.isIgnoredPath("my/ file.log", false))
+
+        // Leading spaces are preserved while unescaped trailing spaces are stripped
+        assertTrue(filter.isIgnoredPath("   temp.log", false))
+        assertTrue(filter.isIgnoredPath("nested/   temp.log", false))
+        assertFalse(filter.isIgnoredPath("temp.log", false))
+        assertFalse(filter.isIgnoredPath("   temp.log ", false))
+
+        // Escaped leading # and ! match literal filenames rather than comments or negations
+        assertTrue(filter.isIgnoredPath("#notes.txt", false))
+        assertTrue(filter.isIgnoredPath("sub/#notes.txt", false))
+        assertFalse(filter.isIgnoredPath("notes.txt", false))
+        assertTrue(filter.isIgnoredPath("!important.txt", false))
+        assertTrue(filter.isIgnoredPath("sub/!important.txt", false))
+        assertFalse(filter.isIgnoredPath("important.txt", false))
+
+        // Negated rule preserves leading spaces after !
+        assertFalse(filter.isIgnoredPath("  keep.keep", false))
+        assertFalse(filter.isIgnoredPath("sub/  keep.keep", false))
+        assertTrue(filter.isIgnoredPath("keep.keep", false))
+
+        // Escaped wildcards match literally
+        assertTrue(filter.isIgnoredPath("a*b.txt", false))
+        assertTrue(filter.isIgnoredPath("sub/a*b.txt", false))
+        assertFalse(filter.isIgnoredPath("axxb.txt", false))
+        assertTrue(filter.isIgnoredPath("a?b.txt", false))
+        assertTrue(filter.isIgnoredPath("sub/a?b.txt", false))
+        assertFalse(filter.isIgnoredPath("axb.txt", false))
+
+        // Escaped backslash does not turn into a path separator
+        assertFalse(filter.isIgnoredPath("a/b", false))
+
+        // Escaped trailing slash is not treated as a directory-only suffix
+        assertFalse(filter.isIgnoredPath("escaped_slash", true))
+        assertFalse(filter.isIgnoredPath("escaped_slash/file.txt", false))
+
+        // Even backslashes before trailing spaces compile cleanly; dangling trailing backslash is rejected
+        val evenBackslashFile = File(tempDir, ".gitignore-even")
+        evenBackslashFile.writeText("\\\\\n")
+        val evenFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(evenFilter.loadGitIgnore(evenBackslashFile))
+        assertFalse(evenFilter.isIgnoredPath("/", false))
+
+        val evenTrailingSpacesFile = File(tempDir, ".gitignore-even-spaces")
+        evenTrailingSpacesFile.writeText(" foo\\\\  \n")
+        val evenTrailingFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(evenTrailingFilter.loadGitIgnore(evenTrailingSpacesFile))
+        assertFalse(evenTrailingFilter.isIgnoredPath(" foo ", false))
+        assertFalse(evenTrailingFilter.isIgnoredPath(" foo", false))
+
+        val danglingBackslashFile = File(tempDir, ".gitignore-dangling")
+        danglingBackslashFile.writeText("trailing\\\nodd\\\\\\\n")
+        val danglingFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertFalse(danglingFilter.loadGitIgnore(danglingBackslashFile))
+        assertFalse(danglingFilter.isIgnoredPath("trailing", false))
+        assertFalse(danglingFilter.isIgnoredPath("trailing/", true))
+        assertFalse(danglingFilter.isIgnoredPath("odd", false))
+
+        // UTF-8 BOM is stripped only from line 1, not subsequent lines
+        val bomFile = File(tempDir, ".gitignore-bom")
+        bomFile.writeText("\uFEFFfirst.tmp\n\uFEFFsecond.tmp\n")
+        val bomFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(bomFilter.loadGitIgnore(bomFile))
+        assertTrue(bomFilter.isIgnoredPath("first.tmp", false))
+        assertFalse(bomFilter.isIgnoredPath("second.tmp", false))
+        assertTrue(bomFilter.isIgnoredPath("\uFEFFsecond.tmp", false))
+    }
+
+    @Test
     fun testNestedGitIgnoreNegationOverridesParentButNotSensitiveFiles(@TempDir tempDir: File) {
         // 根目录忽略所有 *.log
         File(tempDir, ".gitignore").writeText("\uFEFF*.log\n")

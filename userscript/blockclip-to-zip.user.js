@@ -1960,7 +1960,7 @@
     hostEl.id = HOST_ID
     ;(document.body || document.documentElement).appendChild(hostEl)
 
-    const shadow = hostEl.attachShadow({ mode: 'open' })
+    const shadow = hostEl.attachShadow({ mode: 'closed' })
     try {
       if ('adoptedStyleSheets' in shadow && typeof CSSStyleSheet === 'function') {
         const sheet = new CSSStyleSheet()
@@ -2631,7 +2631,10 @@
         type: 'button',
         className: 'bc-quick-btn',
         title: '读取剪贴板 -> 自动解析打包 -> 秒传为附件 (快捷键 Alt+Shift+Z)',
-        onClick: runInstantFromClipboard
+        onClick: (e) => {
+          if (!e?.isTrusted) return
+          return runInstantFromClipboard()
+        }
       },
       '🚀 剪贴板一键秒传'
     )
@@ -2776,7 +2779,8 @@
       {
         type: 'button',
         className: 'bc-paste-btn',
-        onClick: async () => {
+        onClick: async (e) => {
+          if (!e?.isTrusted) return
           if (busy) {
             showNotice('正在处理上一个任务，请稍候…', 'warn', '', 1600)
             return
@@ -3499,6 +3503,7 @@
       e.preventDefault()
     })
     dockBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) return
       e.preventDefault()
       e.stopPropagation()
       runInstantFromClipboard()
@@ -3625,6 +3630,7 @@
     window.addEventListener(
       'keydown',
       (e) => {
+        if (!e.isTrusted) return
         if (e.repeat) return
         if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.code === 'KeyB' || e.key.toLowerCase() === 'b')) {
           e.preventDefault()

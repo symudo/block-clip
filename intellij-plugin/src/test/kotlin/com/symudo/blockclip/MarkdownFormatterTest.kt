@@ -1,9 +1,13 @@
 package com.symudo.blockclip
 
+import com.intellij.openapi.vfs.VirtualFile
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.Locale
 
 class MarkdownFormatterTest {
@@ -149,5 +153,127 @@ class MarkdownFormatterTest {
                 "Mismatch for sample: $sample"
             )
         }
+    }
+
+    private class Utf8MockVirtualFile(
+        private val fileName: String,
+        private val content: String,
+        private val failOnRead: Boolean = false
+    ) : VirtualFile() {
+        var readCount: Int = 0
+            private set
+        var headerStreamCount: Int = 0
+            private set
+        private val utf8Bytes: ByteArray = content.toByteArray(Charsets.UTF_8)
+
+        override fun getName(): String = fileName
+        override fun getFileSystem() = throw UnsupportedOperationException()
+        override fun getPath(): String = "/project/$fileName"
+        override fun isWritable(): Boolean = false
+        override fun isDirectory(): Boolean = false
+        override fun isValid(): Boolean = true
+        override fun getParent(): VirtualFile? = null
+        override fun getChildren(): Array<VirtualFile> = emptyArray()
+        override fun getOutputStream(requestor: Any?, newModificationStamp: Long, newTimeStamp: Long): OutputStream =
+            throw UnsupportedOperationException()
+
+        override fun contentsToByteArray(): ByteArray {
+            if (failOnRead) {
+                throw AssertionError("Should not read oversized file bytes into memory")
+            }
+            readCount++
+            return utf8Bytes
+        }
+
+        override fun getTimeStamp(): Long = 0
+        override fun getLength(): Long = utf8Bytes.size.toLong()
+        override fun refresh(asynchronous: Boolean, recursive: Boolean, postRunnable: Runnable?) {}
+        override fun getInputStream(): InputStream {
+            headerStreamCount++
+            return ByteArrayInputStream(utf8Bytes)
+        }
+
+        override fun getExtension(): String = fileName.substringAfterLast('.', "")
+    }
+
+    @Test
+    fun testOpenAndClosedMultiByteFilesShareExactUtf8ByteBoundary() {
+        // 6 CJK chars (18 UTF-8 bytes) + 2 emojis (8 UTF-8 bytes) + 6 ASCII bytes = 32 UTF-8 bytes, 16 UTF-16 code units
+        val content = "你好世界测试🚀🎉abcdef"
+        val utf8Bytes = MarkdownFormatter.utf8ByteLength(content)
+        assertEquals(32L, utf8Bytes)
+        assertEquals(16, content.length)
+
+        val closedFile = Utf8MockVirtualFile("cjk.kt", content)
+        val openResultExact = MarkdownFormatter.readFileContentSafely(closedFile, utf8Bytes) { content }
+        val closedResultExact = MarkdownFormatter.readFileContentSafely(closedFile, utf8Bytes) { null }
+        assertEquals(MarkdownFormatter.FileReadResult.Ok(content), openResultExact)
+        assertEquals(MarkdownFormatter.FileReadResult.Ok(content), closedResultExact)
+        assertEquals(1, closedFile.readCount)
+        assertEquals(0, closedFile.headerStreamCount)
+
+        // One byte below UTF-8 length (still well above UTF-16 length 16): both return TooLarge and closed skips full read
+        val oversizedClosed = Utf8MockVirtualFile("cjk_over.kt", content, failOnRead = true)
+        val openResultUnder = MarkdownFormatter.readFileContentSafely(oversizedClosed, utf8Bytes - 1L) { content }
+        val closedResultUnder = MarkdownFormatter.readFileContentSafely(oversizedClosed, utf8Bytes - 1L) { null }
+        assertEquals(MarkdownFormatter.FileReadResult.TooLarge, openResultUnder)
+        assertEquals(MarkdownFormatter.FileReadResult.TooLarge, closedResultUnder)
+        assertEquals(0, oversizedClosed.readCount)
+        assertEquals(1, oversizedClosed.headerStreamCount)
+    }
+
+    @Test
+    fun testProcessFilesAndClipItemsEnforceUtf8ByteBudgetForMultiByteContent() {
+        val cjk1 = "val msg = \"你好世界🚀\""
+        val cjk2 = "val note = \"中文测试🎉\""
+        val file1 = Utf8MockVirtualFile("a.kt", cjk1)
+        val file2 = Utf8MockVirtualFile("b.kt", cjk2)
+
+        val block1 = "File: a.kt\n\n```kotlin\n$cjk1\n```\n"
+        val block2 = "File: b.kt\n\n```kotlin\n$cjk2\n```\n"
+        val block1Bytes = MarkdownFormatter.utf8ByteLength(block1)
+        val block2Bytes = MarkdownFormatter.utf8ByteLength(block2)
+        val sepBytes = MarkdownFormatter.utf8ByteLength(MarkdownFormatter.BLOCK_SEPARATOR)
+        val totalBytes = block1Bytes + sepBytes + block2Bytes
+
+        assertTrue(totalBytes > (block1.length + MarkdownFormatter.BLOCK_SEPARATOR.length + block2.length).toLong())
+
+        // 1) processFiles: one byte short truncates second file; exact UTF-8 byte budget includes both
+        val filesTruncated = MarkdownFormatter.processFiles(listOf(file1, file2), null, maxLength = totalBytes - 1L)
+        assertEquals(1, filesTruncated.processedCount)
+        assertTrue(filesTruncated.stoppedEarly)
+        assertTrue(MarkdownFormatter.utf8ByteLength(filesTruncated.content) <= totalBytes - 1L)
+        assertEquals(block1Bytes, MarkdownFormatter.utf8ByteLength(filesTruncated.content))
+
+        val filesExact = MarkdownFormatter.processFiles(listOf(file1, file2), null, maxLength = totalBytes)
+        assertEquals(2, filesExact.processedCount)
+        assertFalse(filesExact.stoppedEarly)
+        assertEquals(totalBytes, MarkdownFormatter.utf8ByteLength(filesExact.content))
+        assertTrue(MarkdownFormatter.formatStats(filesExact.content).startsWith("$totalBytes B,"))
+
+        // 2) processClipItems: mix of CJK/emoji snippet and closed file enforces exact UTF-8 byte budget
+        val item1 = ClipItem(
+            file = file1,
+            relativePath = "a.kt",
+            language = "kotlin",
+            isSnippet = true,
+            snippetContent = cjk1
+        )
+        val item2 = ClipItem(
+            file = file2,
+            relativePath = "b.kt",
+            language = "kotlin",
+            isSnippet = false
+        )
+
+        val clipTruncated = MarkdownFormatter.processClipItems(listOf(item1, item2), null, maxLength = totalBytes - 1L)
+        assertEquals(1, clipTruncated.processedCount)
+        assertTrue(clipTruncated.stoppedEarly)
+        assertTrue(MarkdownFormatter.utf8ByteLength(clipTruncated.content) <= totalBytes - 1L)
+
+        val clipExact = MarkdownFormatter.processClipItems(listOf(item1, item2), null, maxLength = totalBytes)
+        assertEquals(2, clipExact.processedCount)
+        assertFalse(clipExact.stoppedEarly)
+        assertEquals(totalBytes, MarkdownFormatter.utf8ByteLength(clipExact.content))
     }
 }

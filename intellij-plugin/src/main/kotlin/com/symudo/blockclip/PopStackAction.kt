@@ -11,14 +11,14 @@ class PopStackAction : AnAction(), DumbAware {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
 
     override fun update(e: AnActionEvent) {
-        val project = e.project
-        val count = if (project != null && !project.isDisposed) ClipStackService.getInstance(project).count() else 0
-        e.presentation.isEnabled = count > 0
+        val count = ActionHelpers.getStackCount(e.project)
+        e.presentation.isEnabledAndVisible = count > 0
         e.presentation.text = BlockClipBundle.message("action.PopStack.text")
     }
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
+        if (project.isDisposed) return
         val stackService = ClipStackService.getInstance(project)
         val popped = stackService.popItem()
 

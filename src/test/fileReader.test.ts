@@ -3,14 +3,16 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
+import { ClipStackStore } from '../clipStackStore'
 import {
   type FileReadAdapter,
   isLocalFileHeaderBinary,
   LARGE_FILE_HEADER_PROBE_THRESHOLD,
+  mapFileReadResultToItemResolution,
   processItemsWithBoundedConcurrency,
   readFileWithBudget
 } from '../fileReader'
-import { BLOCK_SEPARATOR, formatFileBlock } from '../formatter'
+import { BLOCK_SEPARATOR, formatFileBlock, formatStats } from '../formatter'
 
 interface MockFile {
   fsPath: string
@@ -289,5 +291,230 @@ describe('fileReader', () => {
       scheduledCancel.length <= 5,
       `expected cancellation to stop scheduling past window, got ${scheduledCancel.length} reads`
     )
+  })
+
+  it('enforces identical UTF-8 byte boundaries for open and closed CJK/emoji files', async () => {
+    // 6 CJK chars (18 UTF-8 bytes) + 2 emojis (8 UTF-8 bytes) + ASCII (6 bytes) = 32 UTF-8 bytes, 16 UTF-16 code units
+    const content = '你好世界测试🚀🎉abcdef'
+    const utf8Bytes = Buffer.byteLength(content, 'utf8')
+    assert.strictEqual(utf8Bytes, 32)
+    assert.strictEqual(content.length, 16)
+
+    const diskBytes = Buffer.from(content, 'utf8')
+    let closedReadCalls = 0
+    let closedProbeCalls = 0
+
+    const openAdapter: FileReadAdapter<MockFile> = {
+      isUntitled: () => false,
+      isLocalFile: () => true,
+      getFsPath: (f) => f.fsPath,
+      findOpenDocument: () => ({ text: content, languageId: 'typescript' }),
+      statSize: async () => {
+        throw new Error('should not stat open doc')
+      },
+      readFileBytes: async () => {
+        throw new Error('should not read open doc')
+      }
+    }
+
+    const closedAdapter: FileReadAdapter<MockFile> = {
+      isUntitled: () => false,
+      isLocalFile: () => true,
+      getFsPath: (f) => f.fsPath,
+      findOpenDocument: () => undefined,
+      statSize: async () => diskBytes.byteLength,
+      readFileBytes: async () => {
+        closedReadCalls++
+        return diskBytes
+      },
+      isHeaderBinary: async () => {
+        closedProbeCalls++
+        return false
+      }
+    }
+
+    // Exact UTF-8 byte boundary: both open and closed succeed
+    const openAtExact = await readFileWithBudget({ fsPath: '/proj/cjk.ts' }, utf8Bytes, openAdapter)
+    const closedAtExact = await readFileWithBudget({ fsPath: '/proj/cjk.ts' }, utf8Bytes, closedAdapter)
+    assert.strictEqual(openAtExact.status, 'ok')
+    assert.strictEqual(closedAtExact.status, 'ok')
+    if (openAtExact.status === 'ok' && closedAtExact.status === 'ok') {
+      assert.strictEqual(openAtExact.content, content)
+      assert.strictEqual(closedAtExact.content, content)
+    }
+    assert.strictEqual(closedReadCalls, 1)
+    assert.strictEqual(closedProbeCalls, 0)
+
+    // One byte under UTF-8 size (still well above UTF-16 length 16): both return too_large and closed skips full read
+    const openUnder = await readFileWithBudget({ fsPath: '/proj/cjk.ts' }, utf8Bytes - 1, openAdapter)
+    const closedUnder = await readFileWithBudget({ fsPath: '/proj/cjk.ts' }, utf8Bytes - 1, closedAdapter)
+    assert.deepStrictEqual(openUnder, { status: 'too_large' })
+    assert.deepStrictEqual(closedUnder, { status: 'too_large' })
+    assert.strictEqual(closedReadCalls, 1, 'oversized closed CJK file must not trigger full readFileBytes')
+    assert.strictEqual(closedProbeCalls, 1, 'oversized closed CJK file should still run 8KB binary header probe')
+  })
+
+  it('tracks UTF-8 byte budget across multi-byte blocks, separators, and clip-stack copies', async () => {
+    const cjk1 = 'const msg = "你好世界🚀";'
+    const cjk2 = 'const note = "中文测试🎉";'
+    const block1 = formatFileBlock('a.ts', 'typescript', cjk1)
+    const block2 = formatFileBlock('b.ts', 'typescript', cjk2)
+    const block1Bytes = Buffer.byteLength(block1, 'utf8')
+    const block2Bytes = Buffer.byteLength(block2, 'utf8')
+    const sepBytes = Buffer.byteLength(BLOCK_SEPARATOR, 'utf8')
+    const totalBytes = block1Bytes + sepBytes + block2Bytes
+
+    assert.ok(totalBytes > block1.length + BLOCK_SEPARATOR.length + block2.length)
+
+    // 1) processItemsWithBoundedConcurrency stops before exceeding UTF-8 byte budget
+    const items = [
+      { path: '/proj/a.ts', block: block1 },
+      { path: '/proj/b.ts', block: block2 }
+    ]
+    const truncated = await processItemsWithBoundedConcurrency(items, {
+      maxLength: totalBytes - 1,
+      getFirstProcessedPath: (item) => item.path,
+      readAsync: async (item) => ({ status: 'block', block: item.block })
+    })
+    assert.strictEqual(truncated.processedCount, 1)
+    assert.strictEqual(truncated.stoppedEarly, true)
+    assert.ok(Buffer.byteLength(truncated.content, 'utf8') <= totalBytes - 1)
+    assert.strictEqual(Buffer.byteLength(truncated.content, 'utf8'), block1Bytes)
+
+    const exactFit = await processItemsWithBoundedConcurrency(items, {
+      maxLength: totalBytes,
+      getFirstProcessedPath: (item) => item.path,
+      readAsync: async (item) => ({ status: 'block', block: item.block })
+    })
+    assert.strictEqual(exactFit.processedCount, 2)
+    assert.strictEqual(exactFit.stoppedEarly, false)
+    assert.strictEqual(Buffer.byteLength(exactFit.content, 'utf8'), totalBytes)
+    assert.ok(formatStats(exactFit.content).startsWith(`${totalBytes} B,`))
+
+    // 2) ClipStackStore.formatAll enforces UTF-8 byte budget across snippets and whole files
+    const store = new ClipStackStore()
+    store.addItems([
+      {
+        id: '1',
+        fsPath: '/proj/a.ts',
+        relativePath: 'a.ts',
+        language: 'typescript',
+        isSnippet: true,
+        snippetContent: cjk1,
+        previewText: cjk1,
+        addedAt: 1
+      },
+      {
+        id: '2',
+        fsPath: '/proj/b.ts',
+        relativePath: 'b.ts',
+        language: 'typescript',
+        isSnippet: false,
+        previewText: 'b.ts',
+        addedAt: 2
+      }
+    ])
+
+    const stackTruncated = await store.formatAll(async () => ({ status: 'ok', content: cjk2 }), totalBytes - 1)
+    assert.strictEqual(stackTruncated.processedCount, 1)
+    assert.strictEqual(stackTruncated.stoppedEarly, true)
+    assert.ok(Buffer.byteLength(stackTruncated.content, 'utf8') <= totalBytes - 1)
+
+    const stackExact = await store.formatAll(async () => ({ status: 'ok', content: cjk2 }), totalBytes)
+    assert.strictEqual(stackExact.processedCount, 2)
+    assert.strictEqual(stackExact.stoppedEarly, false)
+    assert.strictEqual(Buffer.byteLength(stackExact.content, 'utf8'), totalBytes)
+  })
+
+  it('maps all SharedFileReadResult statuses to ItemResolution via mapFileReadResultToItemResolution', () => {
+    let formatCalls = 0
+    const formatText = (content: string, languageId?: string) => {
+      formatCalls++
+      return formatFileBlock('src/demo.ts', languageId ?? 'plaintext', content)
+    }
+
+    assert.deepStrictEqual(mapFileReadResultToItemResolution({ status: 'missing' }, 'src/demo.ts', formatText), {
+      status: 'missing'
+    })
+    assert.deepStrictEqual(mapFileReadResultToItemResolution({ status: 'too_large' }, 'src/demo.ts', formatText), {
+      status: 'too_large'
+    })
+    assert.deepStrictEqual(mapFileReadResultToItemResolution({ status: 'binary' }, 'assets/logo.png', formatText), {
+      status: 'block',
+      block: 'File: assets/logo.png\n'
+    })
+    assert.strictEqual(formatCalls, 0)
+
+    const okWithLang = mapFileReadResultToItemResolution(
+      { status: 'ok', content: 'export const x = 1;', languageId: 'typescript' },
+      'src/demo.ts',
+      formatText
+    )
+    assert.deepStrictEqual(okWithLang, {
+      status: 'block',
+      block: formatFileBlock('src/demo.ts', 'typescript', 'export const x = 1;')
+    })
+
+    const okWithoutLang = mapFileReadResultToItemResolution(
+      { status: 'ok', content: 'plain text' },
+      'src/demo.ts',
+      formatText
+    )
+    assert.deepStrictEqual(okWithoutLang, {
+      status: 'block',
+      block: formatFileBlock('src/demo.ts', 'plaintext', 'plain text')
+    })
+    assert.strictEqual(formatCalls, 2)
+  })
+
+  it('handles resolveSync hits, resolveSync misses falling back to async, and post-await cancellation', async () => {
+    const items = [
+      { id: 'sync-hit', sync: true, syncHit: true },
+      { id: 'sync-miss-window', sync: false, syncHit: false },
+      { id: 'sync-miss-direct', sync: true, syncHit: false }
+    ]
+
+    const asyncReadIds: string[] = []
+    const res = await processItemsWithBoundedConcurrency(items, {
+      maxLength: 10_000,
+      concurrency: 2,
+      getFirstProcessedPath: (item) => `/proj/${item.id}.ts`,
+      canResolveSync: (item) => item.sync,
+      resolveSync: (item) =>
+        item.syncHit
+          ? { status: 'block', block: formatFileBlock(`${item.id}.ts`, 'ts', `// sync ${item.id}`) }
+          : undefined,
+      readAsync: async (item) => {
+        asyncReadIds.push(item.id)
+        await new Promise((resolve) => setTimeout(resolve, 2))
+        return { status: 'block', block: formatFileBlock(`${item.id}.ts`, 'ts', `// async ${item.id}`) }
+      }
+    })
+
+    assert.strictEqual(res.cancelled, false)
+    assert.strictEqual(res.processedCount, 3)
+    assert.deepStrictEqual(asyncReadIds, ['sync-miss-window', 'sync-miss-direct'])
+    assert.ok(res.content.includes('// sync sync-hit'))
+    assert.ok(res.content.includes('// async sync-miss-window'))
+    assert.ok(res.content.includes('// async sync-miss-direct'))
+
+    let cancelled = false
+    const cancelledRes = await processItemsWithBoundedConcurrency(items, {
+      maxLength: 10_000,
+      concurrency: 2,
+      isCancelled: () => cancelled,
+      getFirstProcessedPath: (item) => `/proj/${item.id}.ts`,
+      canResolveSync: () => true,
+      resolveSync: () => undefined,
+      readAsync: async (item) => {
+        await new Promise((resolve) => setTimeout(resolve, 2))
+        cancelled = true
+        return { status: 'block', block: formatFileBlock(`${item.id}.ts`, 'ts', `// async ${item.id}`) }
+      }
+    })
+
+    assert.strictEqual(cancelledRes.cancelled, true)
+    assert.strictEqual(cancelledRes.processedCount, 0)
+    assert.strictEqual(cancelledRes.content, '')
   })
 })

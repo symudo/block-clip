@@ -41,3 +41,7 @@ Before pushing a `vX.Y.Z` tag, verify that `package.json` (`version`) and `intel
 - **Formatting & Linting**: Biome runs with `"recommended": true` and `--error-on-warnings`. Run `pnpm run format` to auto-format and fix underlying diagnostics instead of disabling recommended rules.
 - **Commit Messages**: Conventional Commits are enforced locally (`commit-msg` hook) and in CI (`commitlint`).
 - **CI Checks**: Pull requests run two parallel jobs (`vscode` and `intellij`). The `intellij` job skips Gradle cleanly when neither `intellij-plugin/` nor `.github/workflows/ci.yaml` changed.
+- **Pull Request Triage**: When handling PRs, categorize and act as follows:
+  - **Valuable to merge**: Summarize the findings and report to the maintainer; wait for explicit confirmation before merging.
+  - **Objections / changes needed**: Request changes directly with concrete feedback so the author can revise.
+  - **No merge value**: Close directly with a brief rationale.
