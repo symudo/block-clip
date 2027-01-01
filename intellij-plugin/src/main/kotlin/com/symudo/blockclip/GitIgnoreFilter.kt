@@ -45,7 +45,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         private val chars: CharArray,
         private val anchored: Boolean
     ) {
-        fun matches(path: String, requireTrailingSlash: Boolean): Boolean {
+        fun matches(path: String): Boolean {
             val acceptState = ops.size
             var current = BooleanArray(acceptState + 1)
             var next = BooleanArray(acceptState + 1)
@@ -56,9 +56,6 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             val len = path.length
             for (i in 0 until len) {
                 val c = path[i]
-                if (c == '/' && current[acceptState]) {
-                    return true
-                }
 
                 next.fill(false)
                 for (s in 0 until acceptState) {
@@ -97,7 +94,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                 next = tmp
             }
 
-            return !requireTrailingSlash && current[acceptState]
+            return current[acceptState]
         }
 
         private fun applyEpsilonClosure(states: BooleanArray) {
@@ -296,15 +293,33 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
     }
 
     fun evaluatePath(relativePath: String, isDirectory: Boolean, initialIgnored: Boolean = false): Boolean {
-        val normalized = relativePath.replace('\\', '/').trimStart('/')
+        val normalized = relativePath.replace('\\', '/').trimStart('/').trimEnd('/')
         if (normalized.isEmpty()) return initialIgnored
         if (!isDirectory && MarkdownFormatter.isSensitiveFile(normalized)) {
             return true
         }
+
+        // 按由外到内顺序评估父目录段：若任一父目录在当前过滤器中处于忽略状态，
+        // 则其后代路径必须保持忽略，与递归遍历及 git check-ignore 行为保持一致
+        var slashIdx = normalized.indexOf('/')
+        while (slashIdx != -1) {
+            if (slashIdx > 0) {
+                val parentPath = normalized.substring(0, slashIdx)
+                if (evaluateExactPath(parentPath, isDirectory = true, initialIgnored = false)) {
+                    return true
+                }
+            }
+            slashIdx = normalized.indexOf('/', slashIdx + 1)
+        }
+
+        return evaluateExactPath(normalized, isDirectory, initialIgnored)
+    }
+
+    private fun evaluateExactPath(normalizedPath: String, isDirectory: Boolean, initialIgnored: Boolean): Boolean {
         var ignored = initialIgnored
         for (rule in patterns) {
-            // 目录规则（如 build/）同样忽略其内部文件（如 build/a.js），但不忽略同名普通文件（如 build）
-            if (rule.matcher.matches(normalized, requireTrailingSlash = rule.isDirectoryOnly && !isDirectory)) {
+            if (rule.isDirectoryOnly && !isDirectory) continue
+            if (rule.matcher.matches(normalizedPath)) {
                 ignored = !rule.isNegation
             }
         }
@@ -315,16 +330,30 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         return evaluatePath(relativePath, isDirectory, initialIgnored = false)
     }
 
-    fun evaluate(virtualFile: VirtualFile, initialIgnored: Boolean): Boolean {
+    private fun toRelativePath(rawFilePath: String): String? {
         val rawRoot = rootDir.path.replace('\\', '/').trimEnd('/')
-        val rawFile = virtualFile.path.replace('\\', '/')
+        val rawFile = rawFilePath.replace('\\', '/')
         val rootNorm = MarkdownFormatter.normalizePathKey(rawRoot)
         val fileNorm = MarkdownFormatter.normalizePathKey(rawFile)
-        val relativePath = if (fileNorm.startsWith("$rootNorm/") && rawFile.length > rawRoot.length) {
+        return if (fileNorm.startsWith("$rootNorm/") && rawFile.length > rawRoot.length) {
             rawFile.substring(rawRoot.length + 1)
         } else {
-            return initialIgnored
+            null
         }
+    }
+
+    private fun evaluateExact(rawFilePath: String, isDirectory: Boolean, initialIgnored: Boolean): Boolean {
+        val relativePath = toRelativePath(rawFilePath) ?: return initialIgnored
+        val normalized = relativePath.replace('\\', '/').trimStart('/').trimEnd('/')
+        if (normalized.isEmpty()) return initialIgnored
+        if (!isDirectory && MarkdownFormatter.isSensitiveFile(normalized)) {
+            return true
+        }
+        return evaluateExactPath(normalized, isDirectory, initialIgnored)
+    }
+
+    fun evaluate(virtualFile: VirtualFile, initialIgnored: Boolean): Boolean {
+        val relativePath = toRelativePath(virtualFile.path) ?: return initialIgnored
         return evaluatePath(relativePath, virtualFile.isDirectory, initialIgnored)
     }
 
@@ -512,8 +541,18 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                         .split('/')
                         .filter { it.isNotEmpty() }
                     var cur = projectBaseDir
+                    var folderIgnoredByParent = false
                     for (part in relParts) {
                         cur = File(cur, part)
+                        // 按由外到内逐段链式评估目录状态，使子目录 .gitignore 的 !dir/ 能正确反选外层被忽略的目录，
+                        // 同时在任一祖先目录未被反选而保持忽略时正确回退为本地根过滤器
+                        val curIgnored = filters.fold(false) { ignored, filter ->
+                            filter.evaluateExact(cur.path, isDirectory = true, initialIgnored = ignored)
+                        }
+                        if (curIgnored) {
+                            folderIgnoredByParent = true
+                            break
+                        }
                         val giFile = File(cur, ".gitignore")
                         if (giFile.exists() && giFile.isFile) {
                             val midFilter = GitIgnoreFilter(cur, includeDefaults = false)
@@ -525,9 +564,6 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
 
                     // 若用户主动复制一个自身已被父级规则/默认规则忽略的目录（如 dist / build / .vscode），
                     // 改为以该目录为根应用忽略规则，避免因目录名命中父级规则而将其内部文件全部过滤为空（与 VS Code 对齐）
-                    val folderIgnoredByParent = filters.fold(false) { ignored, filter ->
-                        filter.evaluate(folder, ignored)
-                    }
                     if (folderIgnoredByParent) {
                         filters.clear()
                         val localFilter = GitIgnoreFilter(folderFile, includeDefaults = true)
@@ -597,9 +633,10 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                 if (isHiddenOrExcludedInIde(child, project, skipProjectExcluded)) {
                     continue
                 }
-                // 从外到内链式评估多层 .gitignore，使子目录反选规则（!pattern）能够覆盖父级忽略规则
+                // 从外到内链式评估多层 .gitignore；所有祖先目录已由自顶向下遍历逐层确认未被忽略，
+                // 因此此处仅做精确路径匹配，避免外层目录规则覆盖内层 !dir/ 跨层反选放行的后代文件
                 val isIgnored = activeFilters.fold(false) { ignored, filter ->
-                    filter.evaluate(child, ignored)
+                    filter.evaluateExact(child.path, isDirectory = child.isDirectory, initialIgnored = ignored)
                 }
                 if (isIgnored) {
                     continue

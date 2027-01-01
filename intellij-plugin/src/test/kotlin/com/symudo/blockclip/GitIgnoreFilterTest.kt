@@ -681,4 +681,228 @@ class GitIgnoreFilterTest {
         assertFalse(filter.isIgnoredPath(oversizedLine, false))
         assertFalse(filter.isIgnoredPath("rule_${GitIgnoreFilter.MAX_RULES_PER_FILE + 50}.gen", false))
     }
+
+    @Test
+    fun testDirectoryNegationDoesNotLeakDescendants(@TempDir tempDir: File) {
+        // 1. Allowlist .gitignore: *, !src/, !src/keep.ts
+        val allowlistGi = File(tempDir, ".gitignore.allowlist")
+        allowlistGi.writeText(
+            """
+            *
+            !src/
+            !src/keep.ts
+            """.trimIndent()
+        )
+        val allowlistFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(allowlistFilter.loadGitIgnore(allowlistGi))
+
+        assertFalse(allowlistFilter.isIgnoredPath("src", true))
+        assertTrue(allowlistFilter.isIgnoredPath("src", false), "Directory-only negation !src/ must not un-ignore a regular file named src")
+        assertTrue(allowlistFilter.isIgnoredPath("src/secret.tmp", false))
+        assertFalse(allowlistFilter.isIgnoredPath("src/keep.ts", false))
+        assertTrue(allowlistFilter.isIgnoredPath("src/sub", true))
+        assertTrue(allowlistFilter.isIgnoredPath("src/sub/nested.ts", false))
+        assertTrue(allowlistFilter.isIgnoredPath("src/.env", false))
+
+        // 2. Allowlist missing !src/ keeps src/keep.ts ignored because parent directory src is ignored
+        val missingParentNegationGi = File(tempDir, ".gitignore.missing-parent")
+        missingParentNegationGi.writeText(
+            """
+            *
+            !src/keep.ts
+            """.trimIndent()
+        )
+        val missingParentFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(missingParentFilter.loadGitIgnore(missingParentNegationGi))
+
+        assertTrue(missingParentFilter.isIgnoredPath("src", true))
+        assertTrue(missingParentFilter.isIgnoredPath("src/keep.ts", false))
+
+        // 3. Extension ignore with directory-only negation: *.log + !logs/
+        val extDirNegGi = File(tempDir, ".gitignore.ext-dir")
+        extDirNegGi.writeText(
+            """
+            *.log
+            !logs/
+            """.trimIndent()
+        )
+        val extDirNegFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(extDirNegFilter.loadGitIgnore(extDirNegGi))
+
+        assertFalse(extDirNegFilter.isIgnoredPath("logs", true))
+        assertTrue(extDirNegFilter.isIgnoredPath("logs/debug.log", false))
+        assertFalse(extDirNegFilter.isIgnoredPath("logs/app.txt", false))
+
+        // 4. Extension ignore with non-directory negation: *.log + !logs
+        val extNonDirNegGi = File(tempDir, ".gitignore.ext-nondir")
+        extNonDirNegGi.writeText(
+            """
+            *.log
+            !logs
+            """.trimIndent()
+        )
+        val extNonDirNegFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(extNonDirNegFilter.loadGitIgnore(extNonDirNegGi))
+
+        assertFalse(extNonDirNegFilter.isIgnoredPath("logs", true))
+        assertFalse(extNonDirNegFilter.isIgnoredPath("logs", false))
+        assertTrue(extNonDirNegFilter.isIgnoredPath("logs/debug.log", false))
+        assertFalse(extNonDirNegFilter.isIgnoredPath("logs/app.txt", false))
+
+        // 5. Ignored parent directory without negation vs un-ignored parent directory
+        val ignoredDirGi = File(tempDir, ".gitignore.ignored-dir")
+        ignoredDirGi.writeText(
+            """
+            build/
+            !build/keep.txt
+            """.trimIndent()
+        )
+        val ignoredDirFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(ignoredDirFilter.loadGitIgnore(ignoredDirGi))
+        assertTrue(ignoredDirFilter.isIgnoredPath("build", true))
+        assertTrue(ignoredDirFilter.isIgnoredPath("build/keep.txt", false))
+
+        val reIncludedDirGi = File(tempDir, ".gitignore.reincluded-dir")
+        reIncludedDirGi.writeText(
+            """
+            build/
+            !build/
+            """.trimIndent()
+        )
+        val reIncludedDirFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(reIncludedDirFilter.loadGitIgnore(reIncludedDirGi))
+        assertFalse(reIncludedDirFilter.isIgnoredPath("build", true))
+        assertFalse(reIncludedDirFilter.isIgnoredPath("build/other.txt", false))
+    }
+
+    @Test
+    fun testRecursiveCollectionMatchesGitForNegationScenarios(@TempDir tempDir: File) {
+        // Scenario A: Allowlist repo (*, !src/, !src/keep.ts)
+        val allowlistRepo = File(tempDir, "allowlist").apply { mkdirs() }
+        File(allowlistRepo, ".gitignore").writeText("*\n!src/\n!src/keep.ts\n")
+        val srcDir = File(allowlistRepo, "src").apply { mkdirs() }
+        File(srcDir, "keep.ts").writeText("export const ok = true")
+        File(srcDir, "secret.tmp").writeText("do not leak")
+        File(srcDir, ".env").writeText("SECRET=1")
+        File(allowlistRepo, "root.txt").writeText("ignored root")
+
+        val allowlistCollected = GitIgnoreFilter.collectAllFiles(FsVirtualFile(allowlistRepo), allowlistRepo)
+            .map { it.path.removePrefix("${allowlistRepo.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(setOf("src/keep.ts"), allowlistCollected)
+
+        val allowlistFromTargets = GitIgnoreFilter.collectFilesFromTargets(listOf(FsVirtualFile(allowlistRepo)), allowlistRepo)
+            .map { it.path.removePrefix("${allowlistRepo.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(setOf("src/keep.ts"), allowlistFromTargets)
+
+        // Scenario B: Extension ignore + directory negation (*.log, !logs/) and non-directory negation (*.log, !notes)
+        val logsRepo = File(tempDir, "logs-repo").apply { mkdirs() }
+        File(logsRepo, ".gitignore").writeText("*.log\n!logs/\n!notes\n")
+        val logsDir = File(logsRepo, "logs").apply { mkdirs() }
+        File(logsDir, "debug.log").writeText("ignored log")
+        File(logsDir, "readme.txt").writeText("keep readme")
+        val notesDir = File(logsRepo, "notes").apply { mkdirs() }
+        File(notesDir, "trace.log").writeText("ignored trace")
+        File(notesDir, "todo.md").writeText("keep todo")
+
+        val logsCollected = GitIgnoreFilter.collectAllFiles(FsVirtualFile(logsRepo), logsRepo)
+            .map { it.path.removePrefix("${logsRepo.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(setOf(".gitignore", "logs/readme.txt", "notes/todo.md"), logsCollected)
+
+        // Scenario C: Nested .gitignore with directory negation must not un-ignore parent-ignored log files or sensitive files
+        val nestedRepo = File(tempDir, "nested-repo").apply { mkdirs() }
+        File(nestedRepo, ".gitignore").writeText("*.log\n")
+        val subDir = File(nestedRepo, "sub").apply { mkdirs() }
+        File(subDir, ".gitignore").writeText("!logs/\n!logs/important.log\n!logs/.env\n")
+        val subLogsDir = File(subDir, "logs").apply { mkdirs() }
+        File(subLogsDir, "debug.log").writeText("must stay ignored")
+        File(subLogsDir, "important.log").writeText("explicitly un-ignored")
+        File(subLogsDir, "info.txt").writeText("regular file")
+        File(subLogsDir, ".env").writeText("SECRET=1")
+
+        val nestedCollected = GitIgnoreFilter.collectAllFiles(FsVirtualFile(nestedRepo), nestedRepo)
+            .map { it.path.removePrefix("${nestedRepo.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(
+            setOf(".gitignore", "sub/.gitignore", "sub/logs/important.log", "sub/logs/info.txt"),
+            nestedCollected
+        )
+    }
+
+    @Test
+    fun testCrossLayerDirectoryNegationReIncludesDescendants(@TempDir tempDir: File) {
+        // Scenario A: Root ignores build/ and *.log; sub/.gitignore re-includes !build/
+        // Descendants inside sub/build/ must be collected while root *.log and sensitive .env stay blocked
+        val repoA = File(tempDir, "cross-layer-build").apply { mkdirs() }
+        File(repoA, ".gitignore").writeText("build/\n*.log\n")
+        val rootBuild = File(repoA, "build").apply { mkdirs() }
+        File(rootBuild, "drop.txt").writeText("ignored at root")
+        val subDir = File(repoA, "sub").apply { mkdirs() }
+        File(subDir, ".gitignore").writeText("!build/\n")
+        val subBuild = File(subDir, "build").apply { mkdirs() }
+        File(subBuild, "keep.txt").writeText("re-included via sub/.gitignore")
+        File(subBuild, "debug.log").writeText("still ignored by root *.log")
+        File(subBuild, ".env").writeText("SECRET=1")
+        val subBuildNested = File(subBuild, "nested").apply { mkdirs() }
+        File(subBuildNested, "deep.txt").writeText("deep re-included file")
+        File(subBuildNested, "trace.log").writeText("deep ignored log")
+
+        val collectedA = GitIgnoreFilter.collectAllFiles(FsVirtualFile(repoA), repoA)
+            .map { it.path.removePrefix("${repoA.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(
+            setOf(".gitignore", "sub/.gitignore", "sub/build/keep.txt", "sub/build/nested/deep.txt"),
+            collectedA
+        )
+
+        // Copying a subdirectory inside the cross-layer un-ignored directory must keep parent filters (so root *.log still applies)
+        val collectedNestedTarget = GitIgnoreFilter.collectAllFiles(FsVirtualFile(subBuildNested), repoA)
+            .map { it.path.removePrefix("${repoA.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(setOf("sub/build/nested/deep.txt"), collectedNestedTarget)
+
+        // Scenario B: Root default-ignored directory name (build) re-included by sub/.gitignore (!build/)
+        val repoB = File(tempDir, "cross-layer-default").apply { mkdirs() }
+        File(File(repoB, "build").apply { mkdirs() }, "root_drop.txt").writeText("default ignored")
+        val subB = File(repoB, "sub").apply { mkdirs() }
+        File(subB, ".gitignore").writeText("!build/\n")
+        val subBuildB = File(subB, "build").apply { mkdirs() }
+        File(subBuildB, "keep.txt").writeText("kept")
+        File(subBuildB, ".env").writeText("SECRET=1")
+
+        val collectedB = GitIgnoreFilter.collectAllFiles(FsVirtualFile(repoB), repoB)
+            .map { it.path.removePrefix("${repoB.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(setOf("sub/.gitignore", "sub/build/keep.txt"), collectedB)
+
+        // Scenario C: Cross-layer allowlist (root: *, !sub/; sub/.gitignore: !src/, !src/keep.ts)
+        val repoC = File(tempDir, "cross-layer-allowlist").apply { mkdirs() }
+        File(repoC, ".gitignore").writeText("*\n!sub/\n")
+        val subC = File(repoC, "sub").apply { mkdirs() }
+        File(subC, ".gitignore").writeText("!src/\n!src/keep.ts\n")
+        File(subC, "other.txt").writeText("ignored by root *")
+        val subSrcC = File(subC, "src").apply { mkdirs() }
+        File(subSrcC, "keep.ts").writeText("kept")
+        File(subSrcC, "drop.ts").writeText("ignored by root *")
+
+        val collectedC = GitIgnoreFilter.collectAllFiles(FsVirtualFile(repoC), repoC)
+            .map { it.path.removePrefix("${repoC.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(setOf("sub/src/keep.ts"), collectedC)
+
+        // Scenario D: Cross-layer file negation without un-ignoring ignored parent dir keeps file ignored
+        val repoD = File(tempDir, "cross-layer-no-parent-negation").apply { mkdirs() }
+        File(repoD, ".gitignore").writeText("build/\n")
+        val subD = File(repoD, "sub").apply { mkdirs() }
+        File(subD, ".gitignore").writeText("!build/keep.txt\n")
+        val subBuildD = File(subD, "build").apply { mkdirs() }
+        File(subBuildD, "keep.txt").writeText("parent build/ still ignored")
+
+        val collectedD = GitIgnoreFilter.collectAllFiles(FsVirtualFile(repoD), repoD)
+            .map { it.path.removePrefix("${repoD.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(setOf(".gitignore", "sub/.gitignore"), collectedD)
+    }
 }
