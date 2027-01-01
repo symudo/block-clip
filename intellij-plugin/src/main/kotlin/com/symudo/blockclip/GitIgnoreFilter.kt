@@ -32,24 +32,77 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         ".DS_Store"
     )
 
+    private val rawRoot: String = rootDir.path.replace('\\', '/').trimEnd('/')
+    internal val rootNorm: String = MarkdownFormatter.normalizePathKey(rawRoot)
+    private val rootNormPrefix: String = "$rootNorm/"
+
     private val patterns = mutableListOf<GitIgnoreRule>()
 
     private data class GitIgnoreRule(
-        val matcher: GlobMatcher,
+        val matcher: PathMatcher,
         val isDirectoryOnly: Boolean,
         val isNegation: Boolean
     )
+
+    internal class NfaScratch {
+        var current: BooleanArray = EMPTY_BOOLEANS
+        var next: BooleanArray = EMPTY_BOOLEANS
+        internal var bufferAllocations: Int = 0
+            private set
+
+        fun ensureCapacity(minSize: Int) {
+            if (current.size < minSize) {
+                val newSize = maxOf(minSize, current.size * 2)
+                current = BooleanArray(newSize)
+                next = BooleanArray(newSize)
+                bufferAllocations += 2
+            }
+        }
+    }
+
+    private interface PathMatcher {
+        fun matches(path: String, scratch: NfaScratch): Boolean
+    }
+
+    private class LiteralMatcher(
+        private val literal: String,
+        private val anchored: Boolean
+    ) : PathMatcher {
+        override fun matches(path: String, scratch: NfaScratch): Boolean {
+            val len = path.length
+            val litLen = literal.length
+            if (anchored) {
+                return len == litLen && path.regionMatches(0, literal, 0, litLen)
+            }
+            val segStart = path.lastIndexOf('/') + 1
+            return len - segStart == litLen && path.regionMatches(segStart, literal, 0, litLen)
+        }
+    }
+
+    private class SuffixMatcher(
+        private val suffix: String
+    ) : PathMatcher {
+        override fun matches(path: String, scratch: NfaScratch): Boolean {
+            val len = path.length
+            val sufLen = suffix.length
+            val segStart = path.lastIndexOf('/') + 1
+            return len - segStart >= sufLen && path.regionMatches(len - sufLen, suffix, 0, sufLen)
+        }
+    }
 
     private class GlobMatcher(
         private val ops: ByteArray,
         private val chars: CharArray,
         private val anchored: Boolean
-    ) {
-        fun matches(path: String): Boolean {
+    ) : PathMatcher {
+        override fun matches(path: String, scratch: NfaScratch): Boolean {
             val acceptState = ops.size
-            var current = BooleanArray(acceptState + 1)
-            var next = BooleanArray(acceptState + 1)
+            val stateCount = acceptState + 1
+            scratch.ensureCapacity(stateCount)
+            var current = scratch.current
+            var next = scratch.next
 
+            current.fill(false, 0, stateCount)
             current[0] = true
             applyEpsilonClosure(current)
 
@@ -57,7 +110,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             for (i in 0 until len) {
                 val c = path[i]
 
-                next.fill(false)
+                next.fill(false, 0, stateCount)
                 for (s in 0 until acceptState) {
                     if (!current[s]) continue
                     when (ops[s]) {
@@ -165,7 +218,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         return if (end == line.length) line else line.substring(0, end)
     }
 
-    private fun addRule(rawRule: String): Boolean {
+    private fun addRule(rawRule: String, allowFastPaths: Boolean = true): Boolean {
         if (rawRule.length > MAX_LINE_LENGTH) return false
         var pattern = rawRule
         val isNegation = pattern.startsWith("!")
@@ -178,12 +231,30 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         }
         if (pattern.isEmpty() || pattern.length > MAX_PATTERN_LENGTH) return false
 
-        val matcher = compileGlob(pattern) ?: return false
+        val matcher = compileGlob(pattern, allowFastPaths) ?: return false
         patterns.add(GitIgnoreRule(matcher, isDirectoryOnly, isNegation))
         return true
     }
 
-    private fun compileGlob(pattern: String): GlobMatcher? {
+    internal fun addRuleForTest(rawRule: String, forceNfa: Boolean = false): Boolean {
+        return addRule(rawRule, allowFastPaths = !forceNfa)
+    }
+
+    internal fun countMatchersForTest(): Triple<Int, Int, Int> {
+        var literals = 0
+        var suffixes = 0
+        var nfas = 0
+        for (rule in patterns) {
+            when (rule.matcher) {
+                is LiteralMatcher -> literals++
+                is SuffixMatcher -> suffixes++
+                is GlobMatcher -> nfas++
+            }
+        }
+        return Triple(literals, suffixes, nfas)
+    }
+
+    private fun compileGlob(pattern: String, allowFastPaths: Boolean = true): PathMatcher? {
         val startsWithSlash = pattern.startsWith("/")
         val cleanPattern = if (startsWithSlash) pattern.substring(1) else pattern
         if (cleanPattern.isEmpty()) return null
@@ -271,6 +342,21 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         }
         if (wildcardCount > MAX_WILDCARDS_PER_PATTERN) return null
 
+        if (allowFastPaths) {
+            if (wildcardCount == 0) {
+                val literalChars = CharArray(tokenOps.size) { tokenChars[it] }
+                if (anchored || literalChars.none { it == '/' }) {
+                    return LiteralMatcher(String(literalChars), anchored)
+                }
+            }
+            if (!anchored && wildcardCount == 1 && tokenOps.size >= 2 && tokenOps[0] == OP_SINGLE_STAR) {
+                val suffixChars = CharArray(tokenOps.size - 1) { tokenChars[it + 1] }
+                if (suffixChars.none { it == '/' }) {
+                    return SuffixMatcher(String(suffixChars))
+                }
+            }
+        }
+
         val ops = ByteArray(stateCount)
         val chars = CharArray(stateCount)
         var s = 0
@@ -292,7 +378,12 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         return GlobMatcher(ops, chars, anchored)
     }
 
-    fun evaluatePath(relativePath: String, isDirectory: Boolean, initialIgnored: Boolean = false): Boolean {
+    internal fun evaluatePathWithScratch(
+        relativePath: String,
+        isDirectory: Boolean,
+        initialIgnored: Boolean = false,
+        scratch: NfaScratch
+    ): Boolean {
         val normalized = relativePath.replace('\\', '/').trimStart('/').trimEnd('/')
         if (normalized.isEmpty()) return initialIgnored
         if (!isDirectory && MarkdownFormatter.isSensitiveFile(normalized)) {
@@ -305,55 +396,72 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         while (slashIdx != -1) {
             if (slashIdx > 0) {
                 val parentPath = normalized.substring(0, slashIdx)
-                if (evaluateExactPath(parentPath, isDirectory = true, initialIgnored = false)) {
+                if (matchExactPath(parentPath, isDirectory = true, scratch = scratch) == MATCH_IGNORED) {
                     return true
                 }
             }
             slashIdx = normalized.indexOf('/', slashIdx + 1)
         }
 
-        return evaluateExactPath(normalized, isDirectory, initialIgnored)
+        return when (matchExactPath(normalized, isDirectory, scratch)) {
+            MATCH_IGNORED -> true
+            MATCH_NOT_IGNORED -> false
+            else -> initialIgnored
+        }
     }
 
-    private fun evaluateExactPath(normalizedPath: String, isDirectory: Boolean, initialIgnored: Boolean): Boolean {
-        var ignored = initialIgnored
-        for (rule in patterns) {
+    fun evaluatePath(relativePath: String, isDirectory: Boolean, initialIgnored: Boolean = false): Boolean {
+        return evaluatePathWithScratch(relativePath, isDirectory, initialIgnored, NfaScratch())
+    }
+
+    private fun matchExactPath(normalizedPath: String, isDirectory: Boolean, scratch: NfaScratch): Int {
+        // 逆序匹配规则并在首个命中时短路返回（最后一条匹配规则决定最终忽略状态）
+        for (i in patterns.lastIndex downTo 0) {
+            val rule = patterns[i]
             if (rule.isDirectoryOnly && !isDirectory) continue
-            if (rule.matcher.matches(normalizedPath)) {
-                ignored = !rule.isNegation
+            if (rule.matcher.matches(normalizedPath, scratch)) {
+                return if (rule.isNegation) MATCH_NOT_IGNORED else MATCH_IGNORED
             }
         }
-        return ignored
+        return MATCH_NONE
     }
 
     fun isIgnoredPath(relativePath: String, isDirectory: Boolean): Boolean {
         return evaluatePath(relativePath, isDirectory, initialIgnored = false)
     }
 
-    private fun toRelativePath(rawFilePath: String): String? {
-        val rawRoot = rootDir.path.replace('\\', '/').trimEnd('/')
-        val rawFile = rawFilePath.replace('\\', '/')
-        val rootNorm = MarkdownFormatter.normalizePathKey(rawRoot)
-        val fileNorm = MarkdownFormatter.normalizePathKey(rawFile)
-        return if (fileNorm.startsWith("$rootNorm/") && rawFile.length > rawRoot.length) {
+    private fun toRelativePath(rawFile: String, fileNorm: String): String? {
+        return if (fileNorm.startsWith(rootNormPrefix) && rawFile.length > rawRoot.length) {
             rawFile.substring(rawRoot.length + 1)
         } else {
             null
         }
     }
 
-    private fun evaluateExact(rawFilePath: String, isDirectory: Boolean, initialIgnored: Boolean): Boolean {
-        val relativePath = toRelativePath(rawFilePath) ?: return initialIgnored
-        val normalized = relativePath.replace('\\', '/').trimStart('/').trimEnd('/')
-        if (normalized.isEmpty()) return initialIgnored
-        if (!isDirectory && MarkdownFormatter.isSensitiveFile(normalized)) {
-            return true
+    private fun matchNormalizedExact(
+        rawFile: String,
+        fileNorm: String,
+        isDirectory: Boolean,
+        checkSensitive: Boolean,
+        scratch: NfaScratch
+    ): Int {
+        val relativePath = toRelativePath(rawFile, fileNorm) ?: return MATCH_NONE
+        val normalized = if (relativePath.isNotEmpty() && (relativePath[0] == '/' || relativePath[relativePath.length - 1] == '/')) {
+            relativePath.trimStart('/').trimEnd('/')
+        } else {
+            relativePath
         }
-        return evaluateExactPath(normalized, isDirectory, initialIgnored)
+        if (normalized.isEmpty()) return MATCH_NONE
+        if (checkSensitive && !isDirectory && MarkdownFormatter.isSensitiveFile(normalized)) {
+            return MATCH_IGNORED
+        }
+        return matchExactPath(normalized, isDirectory, scratch)
     }
 
     fun evaluate(virtualFile: VirtualFile, initialIgnored: Boolean): Boolean {
-        val relativePath = toRelativePath(virtualFile.path) ?: return initialIgnored
+        val rawFile = virtualFile.path.replace('\\', '/')
+        val fileNorm = MarkdownFormatter.normalizePathKey(rawFile)
+        val relativePath = toRelativePath(rawFile, fileNorm) ?: return initialIgnored
         return evaluatePath(relativePath, virtualFile.isDirectory, initialIgnored)
     }
 
@@ -365,6 +473,12 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         private const val OP_SKIP_OR_ENTER: Byte = 4
         private const val OP_ANY_UNTIL_SLASH: Byte = 5
         private const val TOKEN_DOUBLE_STAR_SLASH: Byte = 6
+
+        private const val MATCH_NONE = 0
+        private const val MATCH_NOT_IGNORED = 1
+        private const val MATCH_IGNORED = 2
+
+        private val EMPTY_BOOLEANS = BooleanArray(0)
 
         internal const val MAX_LINE_LENGTH = 4096
         internal const val MAX_PATTERN_LENGTH = 1024
@@ -528,6 +642,8 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             val isUnderProjectBase = projectBaseDir != null && projectBaseDir.exists() && rootNorm != null &&
                 (folderNorm == rootNorm || folderNorm.startsWith("$rootNorm/"))
 
+            val scratch = NfaScratch()
+
             if (isUnderProjectBase) {
                 val rootFilter = GitIgnoreFilter(projectBaseDir!!, includeDefaults = true)
                 // Git 规范：.git/info/exclude 优先级高于仓库根 .gitignore，应后加载以允许覆盖
@@ -544,11 +660,17 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                     var folderIgnoredByParent = false
                     for (part in relParts) {
                         cur = File(cur, part)
+                        val rawCurPath = cur.path.replace('\\', '/')
+                        val curPathNorm = MarkdownFormatter.normalizePathKey(rawCurPath)
                         // 按由外到内逐段链式评估目录状态，使子目录 .gitignore 的 !dir/ 能正确反选外层被忽略的目录，
                         // 同时在任一祖先目录未被反选而保持忽略时正确回退为本地根过滤器
-                        val curIgnored = filters.fold(false) { ignored, filter ->
-                            filter.evaluateExact(cur.path, isDirectory = true, initialIgnored = ignored)
-                        }
+                        val curIgnored = evaluateLayers(
+                            activeFilters = filters,
+                            rawPath = rawCurPath,
+                            normalizedPathKey = curPathNorm,
+                            isDirectory = true,
+                            scratch = scratch
+                        )
                         if (curIgnored) {
                             folderIgnoredByParent = true
                             break
@@ -583,8 +705,34 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             val skipProjectExcluded = !isProjectExcluded(folder, project)
             val result = mutableListOf<VirtualFile>()
             val visitedDirs = mutableSetOf<String>()
-            traverse(folder, filters, result, visitedDirs, indicator, project, skipProjectExcluded, onFileFound)
+            traverse(folder, filters, result, visitedDirs, indicator, project, skipProjectExcluded, onFileFound, scratch)
             return result
+        }
+
+        private fun evaluateLayers(
+            activeFilters: List<GitIgnoreFilter>,
+            rawPath: String,
+            normalizedPathKey: String,
+            isDirectory: Boolean,
+            scratch: NfaScratch
+        ): Boolean {
+            // 从内层到外层做精确路径逆序评估（所有祖先目录已由自顶向下遍历逐层确认未被忽略）：
+            // 首个命中的层级直接决定结果，避免外层目录规则覆盖内层 !dir/ 跨层反选放行的后代文件
+            for (i in activeFilters.lastIndex downTo 0) {
+                when (
+                    activeFilters[i].matchNormalizedExact(
+                        rawFile = rawPath,
+                        fileNorm = normalizedPathKey,
+                        isDirectory = isDirectory,
+                        checkSensitive = false,
+                        scratch = scratch
+                    )
+                ) {
+                    MATCH_IGNORED -> return true
+                    MATCH_NOT_IGNORED -> return false
+                }
+            }
+            return false
         }
 
         private fun traverse(
@@ -595,7 +743,8 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             indicator: ProgressIndicator?,
             project: Project?,
             skipProjectExcluded: Boolean,
-            onFileFound: ((VirtualFile) -> Unit)?
+            onFileFound: ((VirtualFile) -> Unit)?,
+            scratch: NfaScratch
         ) {
             indicator?.checkCanceled()
             if (!dir.isValid) return
@@ -611,11 +760,14 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             // 动态加载子目录自身的 .gitignore
             val dirFile = File(dir.path)
             val localGi = File(dirFile, ".gitignore")
-            val activeFilters = if (localGi.exists() && localGi.isFile &&
-                filters.none { MarkdownFormatter.normalizePathKey(it.rootDir.path) == MarkdownFormatter.normalizePathKey(dirFile.path) }
-            ) {
-                val subFilter = GitIgnoreFilter(dirFile, includeDefaults = false)
-                if (subFilter.loadGitIgnore(localGi)) filters + subFilter else filters
+            val activeFilters = if (localGi.exists() && localGi.isFile) {
+                val dirNorm = MarkdownFormatter.normalizePathKey(dirFile.path.replace('\\', '/').trimEnd('/'))
+                if (filters.none { it.rootNorm == dirNorm }) {
+                    val subFilter = GitIgnoreFilter(dirFile, includeDefaults = false)
+                    if (subFilter.loadGitIgnore(localGi)) filters + subFilter else filters
+                } else {
+                    filters
+                }
             } else {
                 filters
             }
@@ -625,24 +777,22 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                 indicator?.checkCanceled()
                 if (!child.isValid) continue
                 if (isSymbolicLink(child)) continue
+                val isDirectory = child.isDirectory
                 // 敏感文件属于安全红线，不可被任何子目录 .gitignore 的 ! 规则反选放行
-                if (!child.isDirectory && MarkdownFormatter.isSensitiveFile(child.name)) {
+                if (!isDirectory && MarkdownFormatter.isSensitiveFile(child.name)) {
                     continue
                 }
                 // 尊重 IDE 目录树中的忽略与排除目录（例如插件生成并隐藏的数据/日志目录）
                 if (isHiddenOrExcludedInIde(child, project, skipProjectExcluded)) {
                     continue
                 }
-                // 从外到内链式评估多层 .gitignore；所有祖先目录已由自顶向下遍历逐层确认未被忽略，
-                // 因此此处仅做精确路径匹配，避免外层目录规则覆盖内层 !dir/ 跨层反选放行的后代文件
-                val isIgnored = activeFilters.fold(false) { ignored, filter ->
-                    filter.evaluateExact(child.path, isDirectory = child.isDirectory, initialIgnored = ignored)
-                }
-                if (isIgnored) {
+                val rawChildPath = child.path.replace('\\', '/')
+                val childNorm = MarkdownFormatter.normalizePathKey(rawChildPath)
+                if (evaluateLayers(activeFilters, rawChildPath, childNorm, isDirectory, scratch)) {
                     continue
                 }
-                if (child.isDirectory) {
-                    traverse(child, activeFilters, result, visitedDirs, indicator, project, skipProjectExcluded, onFileFound)
+                if (isDirectory) {
+                    traverse(child, activeFilters, result, visitedDirs, indicator, project, skipProjectExcluded, onFileFound, scratch)
                 } else {
                     result.add(child)
                     if (onFileFound != null) {

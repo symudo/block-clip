@@ -905,4 +905,328 @@ class GitIgnoreFilterTest {
             .toSet()
         assertEquals(setOf(".gitignore", "sub/.gitignore"), collectedD)
     }
+
+    @Test
+    fun testFastPathMatchersParityWithNfa(@TempDir tempDir: File) {
+        val rules = listOf(
+            ".git",
+            "node_modules",
+            "dist",
+            "build/",
+            "out",
+            "coverage",
+            ".idea",
+            ".vscode",
+            "package-lock.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+            "bun.lockb",
+            ".DS_Store",
+            "/root.log",
+            "src/generated",
+            "src/generated/",
+            "/a/b/c.txt",
+            "a//",
+            "temp",
+            "temp/",
+            "cache[1].dat",
+            "a+b(c)$^{1,2}.txt",
+            "\\#notes.txt",
+            "foo\\ ",
+            "a\\*b.txt",
+            "*.log",
+            "*.tmp",
+            "*.min.js",
+            "*.bak/",
+            "!important.log",
+            "!temp/keep.txt",
+            "!src/generated/keep.ts",
+            "!dir.bak/keep.txt",
+            "a/**/b",
+            "foo/**",
+            "**/snapshots/",
+            "file?.txt"
+        )
+
+        val fastFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        val nfaFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        for (rule in rules) {
+            assertTrue(fastFilter.addRuleForTest(rule, forceNfa = false), "Fast filter should accept rule: $rule")
+            assertTrue(nfaFilter.addRuleForTest(rule, forceNfa = true), "NFA filter should accept rule: $rule")
+        }
+
+        val (fastLiterals, fastSuffixes, fastNfas) = fastFilter.countMatchersForTest()
+        val (nfaLiterals, nfaSuffixes, nfaNfas) = nfaFilter.countMatchersForTest()
+        assertTrue(fastLiterals > 0, "Expected literal fast-path matchers")
+        assertTrue(fastSuffixes > 0, "Expected suffix fast-path matchers")
+        assertTrue(fastNfas > 0, "Expected NFA matchers for general globs")
+        assertEquals(rules.size, fastLiterals + fastSuffixes + fastNfas)
+        assertEquals(0, nfaLiterals)
+        assertEquals(0, nfaSuffixes)
+        assertEquals(rules.size, nfaNfas)
+
+        val paths = listOf(
+            "",
+            ".git",
+            ".git/config",
+            "sub/.git/HEAD",
+            "node_modules",
+            "packages/web/node_modules/pkg/index.js",
+            "dist",
+            "dist/bundle.js",
+            "packages/web/dist",
+            "build",
+            "build/output.jar",
+            "sub/build",
+            "sub/build/output.jar",
+            "root.log",
+            "sub/root.log",
+            "src/generated",
+            "src/generated/api.ts",
+            "src/generated/keep.ts",
+            "other/src/generated/api.ts",
+            "a/b/c.txt",
+            "a/b/c.txt/child",
+            "x/a/b/c.txt",
+            "a/",
+            "a/bar",
+            "a//bar",
+            "temp",
+            "temp/a.txt",
+            "temp/keep.txt",
+            "nested/temp",
+            "nested/temp/a.txt",
+            "cache[1].dat",
+            "sub/cache[1].dat",
+            "cache1.dat",
+            "a+b(c)$^{1,2}.txt",
+            "#notes.txt",
+            "sub/#notes.txt",
+            "foo ",
+            "sub/foo ",
+            "a*b.txt",
+            "aXb.txt",
+            "debug.log",
+            "logs/error.log",
+            ".log",
+            "a.log.bak",
+            "important.log",
+            "sub/important.log",
+            "bundle.min.js",
+            "assets/app.min.js",
+            "dir.bak",
+            "dir.bak/file.txt",
+            "dir.bak/keep.txt",
+            "sub/dir.bak",
+            "sub/dir.bak/file.txt",
+            "a/b",
+            "a/x/y/b",
+            "a/xb",
+            "foo",
+            "foo/a.txt",
+            "snapshots",
+            "packages/ui/snapshots/btn.snap",
+            "file1.txt",
+            "sub/fileA.txt",
+            "file12.txt",
+            "src/Main.kt",
+            ".env",
+            ".env.example"
+        )
+
+        for (path in paths) {
+            for (isDir in listOf(false, true)) {
+                for (initialIgnored in listOf(false, true)) {
+                    val fastResult = fastFilter.evaluatePath(path, isDir, initialIgnored)
+                    val nfaResult = nfaFilter.evaluatePath(path, isDir, initialIgnored)
+                    assertEquals(
+                        nfaResult,
+                        fastResult,
+                        "Parity mismatch for path='$path', isDirectory=$isDir, initialIgnored=$initialIgnored"
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun testScratchBufferReuseAndZeroPerEvaluationAllocation(@TempDir tempDir: File) {
+        val filter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(filter.addRuleForTest("a/**/b", forceNfa = false))
+        assertTrue(filter.addRuleForTest("**/generated/v?/out/*.kt", forceNfa = false))
+        assertTrue(filter.addRuleForTest("packages/*/dist/**/chunk-*.js", forceNfa = false))
+
+        val scratch = GitIgnoreFilter.NfaScratch()
+        assertFalse(filter.evaluatePathWithScratch("src/main/kotlin/App.kt", isDirectory = false, scratch = scratch))
+        val allocationsAfterWarmup = scratch.bufferAllocations
+        assertTrue(allocationsAfterWarmup > 0, "Expected initial scratch buffer allocation during warmup")
+
+        for (i in 0 until 2_000) {
+            val matching = i % 5 == 0
+            val path = if (matching) {
+                "packages/pkg$i/dist/sub/chunk-$i.js"
+            } else {
+                "packages/pkg$i/src/main/Service$i.kt"
+            }
+            assertEquals(matching, filter.evaluatePathWithScratch(path, isDirectory = false, scratch = scratch))
+        }
+
+        assertEquals(
+            allocationsAfterWarmup,
+            scratch.bufferAllocations,
+            "Scratch buffers should perform zero BooleanArray allocations after reaching peak pattern state size"
+        )
+    }
+
+    @Test
+    fun testConcurrentEvaluatePathThreadSafety(@TempDir tempDir: File) {
+        val filter = GitIgnoreFilter(tempDir, includeDefaults = true)
+        listOf(
+            "*.log",
+            "!important.log",
+            "src/**/generated/*.kt",
+            "packages/*/tmp/",
+            "file?.txt"
+        ).forEach { assertTrue(filter.addRuleForTest(it, forceNfa = false)) }
+
+        val samples = listOf(
+            "src/Main.kt" to false,
+            "logs/debug.log" to true,
+            "logs/important.log" to false,
+            "src/a/b/generated/Api.kt" to true,
+            "packages/core/tmp/cache.bin" to true,
+            "sub/file7.txt" to true,
+            "node_modules/pkg/index.js" to true
+        )
+
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val threads = (1..8).map { threadIdx ->
+            Thread {
+                try {
+                    repeat(200) { iter ->
+                        for ((path, expected) in samples) {
+                            val actual = filter.evaluatePath(path, isDirectory = false)
+                            if (actual != expected) {
+                                throw AssertionError("Thread $threadIdx iter $iter mismatch for $path: expected=$expected actual=$actual")
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    errors.add(t)
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+        assertTrue(errors.isEmpty(), "Concurrent evaluatePath encountered errors: ${errors.firstOrNull()}")
+    }
+
+    @Test
+    fun testSyntheticRepositoryPerformanceBenchmark(@TempDir tempDir: File) {
+        val rules = buildList {
+            addAll(
+                listOf(
+                    ".git", "node_modules", "dist", "build", "out", "coverage",
+                    ".idea", ".vscode", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+                    "bun.lockb", ".DS_Store", "target/", ".gradle/", ".next/", ".nuxt/",
+                    "vendor/", "__pycache__/", ".pytest_cache/", "tmp/", "temp/"
+                )
+            )
+            val extensions = listOf(
+                "log", "tmp", "bak", "swp", "swo", "orig", "rej", "class", "jar", "war",
+                "pyc", "pyo", "o", "obj", "so", "dll", "dylib", "exe", "map", "min.js",
+                "min.css", "tsbuildinfo", "cache", "pid", "seed", "lcov", "prof", "dump",
+                "hprof", "snap.bak"
+            )
+            for (ext in extensions) {
+                add("*.$ext")
+            }
+            for (i in 1..60) {
+                add("packages/pkg$i/generated/")
+            }
+            for (i in 1..50) {
+                add("/artifacts/report_$i.json")
+            }
+            for (i in 1..28) {
+                add("services/svc$i/**/cache/*.dat")
+            }
+            for (i in 1..10) {
+                add("!packages/pkg$i/generated/keep.kt")
+            }
+        }
+        assertEquals(200, rules.size)
+
+        val fastFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        val nfaFilter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        for (rule in rules) {
+            assertTrue(fastFilter.addRuleForTest(rule, forceNfa = false))
+            assertTrue(nfaFilter.addRuleForTest(rule, forceNfa = true))
+        }
+
+        val paths = ArrayList<String>(10_000)
+        for (i in 0 until 10_000) {
+            val path = when (i % 10) {
+                0 -> "packages/pkg${(i % 60) + 1}/src/main/kotlin/com/example/Service$i.kt"
+                1 -> "packages/pkg${(i % 60) + 1}/src/test/kotlin/com/example/Service${i}Test.kt"
+                2 -> "packages/pkg${(i % 60) + 1}/generated/Model$i.kt"
+                3 -> "packages/pkg${(i % 10) + 1}/generated/keep.kt"
+                4 -> "logs/app-$i.log"
+                5 -> "services/svc${(i % 28) + 1}/a/b/cache/item$i.dat"
+                6 -> "packages/pkg${(i % 60) + 1}/node_modules/dep/index.js"
+                7 -> "artifacts/report_${(i % 50) + 1}.json"
+                8 -> "web/assets/bundle-$i.min.js"
+                else -> "docs/guides/section${i % 20}/page$i.md"
+            }
+            paths.add(path)
+        }
+
+        val fastScratch = GitIgnoreFilter.NfaScratch()
+        val nfaScratch = GitIgnoreFilter.NfaScratch()
+
+        var fastIgnored = 0
+        var nfaIgnored = 0
+        for (path in paths) {
+            val f = fastFilter.evaluatePathWithScratch(path, isDirectory = false, scratch = fastScratch)
+            val n = nfaFilter.evaluatePathWithScratch(path, isDirectory = false, scratch = nfaScratch)
+            assertEquals(n, f, "Parity mismatch in 10k benchmark for $path")
+            if (f) fastIgnored++
+            if (n) nfaIgnored++
+        }
+        assertEquals(nfaIgnored, fastIgnored)
+
+        val scratchAllocsBeforeMeasured = fastScratch.bufferAllocations
+
+        val fastStart = System.nanoTime()
+        var fastCount = 0
+        for (path in paths) {
+            if (fastFilter.evaluatePathWithScratch(path, isDirectory = false, scratch = fastScratch)) {
+                fastCount++
+            }
+        }
+        val fastElapsedMs = (System.nanoTime() - fastStart) / 1_000_000.0
+
+        val nfaStart = System.nanoTime()
+        var nfaCount = 0
+        for (path in paths) {
+            if (nfaFilter.evaluatePathWithScratch(path, isDirectory = false, scratch = nfaScratch)) {
+                nfaCount++
+            }
+        }
+        val nfaElapsedMs = (System.nanoTime() - nfaStart) / 1_000_000.0
+
+        assertEquals(nfaCount, fastCount)
+        assertEquals(
+            scratchAllocsBeforeMeasured,
+            fastScratch.bufferAllocations,
+            "Zero scratch buffer allocations expected during measured 10k-file pass"
+        )
+        println(
+            "GitIgnoreFilter 10k files x 200 rules: fast=%.2fms, nfa=%.2fms, speedup=%.2fx, ignored=%d, scratchAllocs=%d"
+                .format(fastElapsedMs, nfaElapsedMs, nfaElapsedMs / fastElapsedMs.coerceAtLeast(0.01), fastCount, fastScratch.bufferAllocations)
+        )
+        assertTrue(
+            fastElapsedMs < 2_000.0,
+            "Fast-path + reverse-order evaluation of 10k files x 200 rules should stay well below 2000ms, took ${fastElapsedMs}ms"
+        )
+    }
 }
