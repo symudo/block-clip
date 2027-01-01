@@ -1,6 +1,7 @@
 package com.symudo.blockclip
 
 import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.progress.util.AbstractProgressIndicatorBase
 import com.intellij.openapi.vfs.VirtualFile
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -12,6 +13,47 @@ import java.io.InputStream
 import java.io.OutputStream
 
 class ClipStackTest {
+
+    private class RecordingProgressIndicator(
+        private val cancelOnCheckCall: Int? = null
+    ) : AbstractProgressIndicatorBase() {
+        var checkCanceledCalls = 0
+        val indeterminateChanges = mutableListOf<Boolean>()
+        val fractions = mutableListOf<Double>()
+        val text2Updates = mutableListOf<String?>()
+
+        override fun setIndeterminate(indeterminate: Boolean) {
+            super.setIndeterminate(indeterminate)
+            indeterminateChanges.add(indeterminate)
+        }
+
+        override fun setFraction(fraction: Double) {
+            super.setFraction(fraction)
+            fractions.add(fraction)
+        }
+
+        override fun setText2(text: String?) {
+            super.setText2(text)
+            text2Updates.add(text)
+        }
+
+        override fun checkCanceled() {
+            checkCanceledCalls++
+            if (cancelOnCheckCall != null && checkCanceledCalls >= cancelOnCheckCall) {
+                throw ProcessCanceledException()
+            }
+        }
+    }
+
+    private fun toFileClipItems(files: List<VirtualFile>): List<ClipItem> =
+        files.map { file ->
+            ClipItem(
+                file = file,
+                relativePath = file.name,
+                language = MarkdownFormatter.getLanguage(file),
+                isSnippet = false
+            )
+        }
 
     private class DummyVirtualFile(
         private val fileName: String,
@@ -240,6 +282,138 @@ class ClipStackTest {
         )
         assertThrows(ProcessCanceledException::class.java) {
             MarkdownFormatter.processFiles(listOf(pceOnHeaderFile), null, maxLength = 1024)
+        }
+    }
+
+    @Test
+    fun testProcessFilesAndProcessClipItemsParityForMissingFiles() {
+        val deletedFile = DummyVirtualFile("deleted.ts", valid = false)
+        val aliveFile = DummyVirtualFile("alive.ts", rawContent = "export const ok = 1;")
+        val files = listOf(deletedFile, aliveFile)
+
+        val filesRes = MarkdownFormatter.processFiles(files, null)
+        val itemsRes = MarkdownFormatter.processClipItems(toFileClipItems(files), null)
+
+        assertEquals(filesRes, itemsRes)
+        assertEquals(1, filesRes.processedCount)
+        assertEquals(1, filesRes.skippedMissingCount)
+        assertEquals("alive.ts", filesRes.firstProcessedFileName)
+        assertFalse(filesRes.stoppedEarly)
+    }
+
+    @Test
+    fun testProcessFilesAndProcessClipItemsParityForBinaryHeaders() {
+        val knownBinary = DummyVirtualFile("logo.png", failOnRead = true)
+        val unknownNulBinary = DummyVirtualFile("cache_data", rawContent = "SQLite\u0000binary")
+        val hugeHeaderBinary = DummyVirtualFile(
+            fileName = "huge_cache",
+            fakeLength = 80L * 1024 * 1024,
+            failOnRead = true,
+            headerBytes = byteArrayOf(0x53, 0x51, 0x4C, 0x00, 0x01)
+        )
+        val textFile = DummyVirtualFile("Main.kt", rawContent = "fun main() = Unit")
+        val files = listOf(knownBinary, unknownNulBinary, hugeHeaderBinary, textFile)
+
+        val filesRes = MarkdownFormatter.processFiles(files, null, maxLength = 1024)
+        val itemsRes = MarkdownFormatter.processClipItems(toFileClipItems(files), null, maxLength = 1024)
+
+        assertEquals(filesRes, itemsRes)
+        assertEquals(4, filesRes.processedCount)
+        assertFalse(filesRes.stoppedEarly)
+        assertEquals("logo.png", filesRes.firstProcessedFileName)
+        assertTrue(filesRes.content.contains("File: logo.png\n"))
+        assertTrue(filesRes.content.contains("File: cache_data\n"))
+        assertTrue(filesRes.content.contains("File: huge_cache\n"))
+        assertTrue(filesRes.content.contains("fun main() = Unit"))
+    }
+
+    @Test
+    fun testProcessFilesAndProcessClipItemsParityForBlockSeparatorBoundaries() {
+        val file1 = DummyVirtualFile("A.ts", rawContent = "export const a = 1;")
+        val file2 = DummyVirtualFile("B.ts", rawContent = "export const b = 2;")
+        val files = listOf(file1, file2)
+        val items = toFileClipItems(files)
+
+        val block1Len = MarkdownFormatter.processFiles(listOf(file1), null).content.length.toLong()
+        val block2Len = MarkdownFormatter.processFiles(listOf(file2), null).content.length.toLong()
+
+        val exactWithoutSep = block1Len + block2Len
+        val filesTruncated = MarkdownFormatter.processFiles(files, null, maxLength = exactWithoutSep)
+        val itemsTruncated = MarkdownFormatter.processClipItems(items, null, maxLength = exactWithoutSep)
+        assertEquals(filesTruncated, itemsTruncated)
+        assertEquals(1, filesTruncated.processedCount)
+        assertTrue(filesTruncated.stoppedEarly)
+
+        val exactWithSep = exactWithoutSep + MarkdownFormatter.BLOCK_SEPARATOR.length.toLong()
+        val filesFit = MarkdownFormatter.processFiles(files, null, maxLength = exactWithSep)
+        val itemsFit = MarkdownFormatter.processClipItems(items, null, maxLength = exactWithSep)
+        assertEquals(filesFit, itemsFit)
+        assertEquals(2, filesFit.processedCount)
+        assertFalse(filesFit.stoppedEarly)
+        assertEquals(exactWithSep, filesFit.content.length.toLong())
+
+        // 验证首块恰好填满预算时，第二项在进入内容读取前即因 remaining <= 0 中止
+        val unreadSecond = DummyVirtualFile("Unread.ts", rawContent = "x", failOnRead = true)
+        val exactFirstOnlyFiles = listOf(file1, unreadSecond)
+        val filesExactFirst = MarkdownFormatter.processFiles(exactFirstOnlyFiles, null, maxLength = block1Len)
+        val itemsExactFirst = MarkdownFormatter.processClipItems(toFileClipItems(exactFirstOnlyFiles), null, maxLength = block1Len)
+        assertEquals(filesExactFirst, itemsExactFirst)
+        assertEquals(1, filesExactFirst.processedCount)
+        assertTrue(filesExactFirst.stoppedEarly)
+    }
+
+    @Test
+    fun testProcessFilesAndProcessClipItemsParityForProgressIndicator() {
+        val file1 = DummyVirtualFile("First.kt", rawContent = "val a = 1")
+        val file2 = DummyVirtualFile("Second.kt", rawContent = "val b = 2")
+        val files = listOf(file1, file2)
+
+        val filesIndicator = RecordingProgressIndicator()
+        val itemsIndicator = RecordingProgressIndicator()
+
+        val filesRes = MarkdownFormatter.processFiles(files, null, indicator = filesIndicator)
+        val itemsRes = MarkdownFormatter.processClipItems(toFileClipItems(files), null, indicator = itemsIndicator)
+
+        assertEquals(filesRes, itemsRes)
+        assertEquals(listOf(false), filesIndicator.indeterminateChanges)
+        assertEquals(filesIndicator.indeterminateChanges, itemsIndicator.indeterminateChanges)
+        assertEquals(listOf(0.5, 1.0), filesIndicator.fractions)
+        assertEquals(filesIndicator.fractions, itemsIndicator.fractions)
+        assertEquals(listOf("(1/2) First.kt", "(2/2) Second.kt"), filesIndicator.text2Updates)
+        assertEquals(filesIndicator.text2Updates, itemsIndicator.text2Updates)
+    }
+
+    @Test
+    fun testProcessFilesAndProcessClipItemsParityForProcessCanceledException() {
+        val file1 = DummyVirtualFile("First.kt", rawContent = "val a = 1")
+        val unreadSecond = DummyVirtualFile("Second.kt", rawContent = "val b = 2", failOnRead = true)
+        val files = listOf(file1, unreadSecond)
+        val items = toFileClipItems(files)
+
+        val filesIndicator = RecordingProgressIndicator(cancelOnCheckCall = 2)
+        val itemsIndicator = RecordingProgressIndicator(cancelOnCheckCall = 2)
+
+        assertThrows(ProcessCanceledException::class.java) {
+            MarkdownFormatter.processFiles(files, null, indicator = filesIndicator)
+        }
+        assertThrows(ProcessCanceledException::class.java) {
+            MarkdownFormatter.processClipItems(items, null, indicator = itemsIndicator)
+        }
+        assertEquals(listOf("(1/2) First.kt"), filesIndicator.text2Updates)
+        assertEquals(filesIndicator.text2Updates, itemsIndicator.text2Updates)
+
+        val pceOnReadFile = DummyVirtualFile("CancelRead.kt", rawContent = "fun a() {}", throwPceOnRead = true)
+        assertThrows(ProcessCanceledException::class.java) {
+            MarkdownFormatter.processClipItems(toFileClipItems(listOf(pceOnReadFile)), null)
+        }
+
+        val pceOnHeaderFile = DummyVirtualFile(
+            fileName = "CancelHeader.bin_unknown",
+            fakeLength = 2L * 1024 * 1024,
+            throwPceOnHeaderStream = true
+        )
+        assertThrows(ProcessCanceledException::class.java) {
+            MarkdownFormatter.processClipItems(toFileClipItems(listOf(pceOnHeaderFile)), null, maxLength = 1024)
         }
     }
 }
