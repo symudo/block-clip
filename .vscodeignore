@@ -15,6 +15,7 @@ yarn.lock
 webpack.config.js
 esbuild.config.js
 tsconfig.json
+tsconfig.userscript.json
 .eslintrc.json
 .eslintignore
 biome.json
