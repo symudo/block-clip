@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BlockClip to ZIP for ChatGPT (丝滑无闪烁 Pro)
 // @namespace    https://github.com/symudo/block-clip
-// @version      1.1.6
+// @version      1.1.7
 // @description  专为 ChatGPT 网页版（chatgpt.com / chat.openai.com）定制的代码还原与原生流式压缩打包助手：将 BlockClip 复制的代码还原为目录层级并打包为 ZIP（或单文件 Markdown 附件），内置零 CDN 流式 DEFLATE 压缩引擎，融合【Shadow DOM 对话框外框磁吸秒传】+【全程可视化进度 HUD】+【粘贴/原生上传/拖放三通道自动兜底】+【聊天框自动转附件】+【四边半隐藏自由吸附】+【双脚本并排协同防卡顿】，100% 兼容 Chrome/Edge/Firefox 与 Trusted Types
 // @author       六月的雨
 // @license      MIT
@@ -28,7 +28,7 @@
   if (document.getElementById(HOST_ID)) return
 
   const STORAGE_KEY = 'blockclip_to_zip_chatgpt_prefs_v1'
-  const SCRIPT_VERSION = 'v1.1.6'
+  const SCRIPT_VERSION = 'v1.1.7'
   const DOCK_SYNC_EVENT = 'blockclip-chatgpt-dock-sync'
   const LARGE_TEXT_THRESHOLD = 250 * 1024
   const SINGLE_FILE_INTERCEPT_MIN_CHARS = 4096

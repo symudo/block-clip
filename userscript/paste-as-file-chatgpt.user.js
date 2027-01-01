@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         剪贴板/长文本转文件粘贴助手 (ChatGPT 网页版 Pro)
 // @namespace    https://chatgpt.com/userscripts
-// @version      1.2.6
+// @version      1.2.7
 // @description  把剪贴板或长文本一键变成文件附件塞进 ChatGPT 输入框：Shadow DOM 对话框外框磁吸秒传 + 四边半隐藏悬浮面板 + 原生超长粘贴自动转附件 + 双脚本并排协同防卡顿。纯原生 DOM 构建，兼容 Trusted Types / 严格 CSP；支持 粘贴 / 拖拽 / 文件框 / 自动兜底 四种投递模式。
 // @author       Serdar Vural / 六月的雨
 // @license      MIT
@@ -1572,7 +1572,7 @@
       },
       [
         'ChatGPT 转文件助手',
-        h('small', { text: 'v1.2.6', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
+        h('small', { text: 'v1.2.7', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
       ]
     )
 
