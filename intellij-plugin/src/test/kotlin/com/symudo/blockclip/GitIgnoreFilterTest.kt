@@ -830,4 +830,79 @@ class GitIgnoreFilterTest {
             nestedCollected
         )
     }
+
+    @Test
+    fun testCrossLayerDirectoryNegationReIncludesDescendants(@TempDir tempDir: File) {
+        // Scenario A: Root ignores build/ and *.log; sub/.gitignore re-includes !build/
+        // Descendants inside sub/build/ must be collected while root *.log and sensitive .env stay blocked
+        val repoA = File(tempDir, "cross-layer-build").apply { mkdirs() }
+        File(repoA, ".gitignore").writeText("build/\n*.log\n")
+        val rootBuild = File(repoA, "build").apply { mkdirs() }
+        File(rootBuild, "drop.txt").writeText("ignored at root")
+        val subDir = File(repoA, "sub").apply { mkdirs() }
+        File(subDir, ".gitignore").writeText("!build/\n")
+        val subBuild = File(subDir, "build").apply { mkdirs() }
+        File(subBuild, "keep.txt").writeText("re-included via sub/.gitignore")
+        File(subBuild, "debug.log").writeText("still ignored by root *.log")
+        File(subBuild, ".env").writeText("SECRET=1")
+        val subBuildNested = File(subBuild, "nested").apply { mkdirs() }
+        File(subBuildNested, "deep.txt").writeText("deep re-included file")
+        File(subBuildNested, "trace.log").writeText("deep ignored log")
+
+        val collectedA = GitIgnoreFilter.collectAllFiles(FsVirtualFile(repoA), repoA)
+            .map { it.path.removePrefix("${repoA.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(
+            setOf(".gitignore", "sub/.gitignore", "sub/build/keep.txt", "sub/build/nested/deep.txt"),
+            collectedA
+        )
+
+        // Copying a subdirectory inside the cross-layer un-ignored directory must keep parent filters (so root *.log still applies)
+        val collectedNestedTarget = GitIgnoreFilter.collectAllFiles(FsVirtualFile(subBuildNested), repoA)
+            .map { it.path.removePrefix("${repoA.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(setOf("sub/build/nested/deep.txt"), collectedNestedTarget)
+
+        // Scenario B: Root default-ignored directory name (build) re-included by sub/.gitignore (!build/)
+        val repoB = File(tempDir, "cross-layer-default").apply { mkdirs() }
+        File(File(repoB, "build").apply { mkdirs() }, "root_drop.txt").writeText("default ignored")
+        val subB = File(repoB, "sub").apply { mkdirs() }
+        File(subB, ".gitignore").writeText("!build/\n")
+        val subBuildB = File(subB, "build").apply { mkdirs() }
+        File(subBuildB, "keep.txt").writeText("kept")
+        File(subBuildB, ".env").writeText("SECRET=1")
+
+        val collectedB = GitIgnoreFilter.collectAllFiles(FsVirtualFile(repoB), repoB)
+            .map { it.path.removePrefix("${repoB.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(setOf("sub/.gitignore", "sub/build/keep.txt"), collectedB)
+
+        // Scenario C: Cross-layer allowlist (root: *, !sub/; sub/.gitignore: !src/, !src/keep.ts)
+        val repoC = File(tempDir, "cross-layer-allowlist").apply { mkdirs() }
+        File(repoC, ".gitignore").writeText("*\n!sub/\n")
+        val subC = File(repoC, "sub").apply { mkdirs() }
+        File(subC, ".gitignore").writeText("!src/\n!src/keep.ts\n")
+        File(subC, "other.txt").writeText("ignored by root *")
+        val subSrcC = File(subC, "src").apply { mkdirs() }
+        File(subSrcC, "keep.ts").writeText("kept")
+        File(subSrcC, "drop.ts").writeText("ignored by root *")
+
+        val collectedC = GitIgnoreFilter.collectAllFiles(FsVirtualFile(repoC), repoC)
+            .map { it.path.removePrefix("${repoC.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(setOf("sub/src/keep.ts"), collectedC)
+
+        // Scenario D: Cross-layer file negation without un-ignoring ignored parent dir keeps file ignored
+        val repoD = File(tempDir, "cross-layer-no-parent-negation").apply { mkdirs() }
+        File(repoD, ".gitignore").writeText("build/\n")
+        val subD = File(repoD, "sub").apply { mkdirs() }
+        File(subD, ".gitignore").writeText("!build/keep.txt\n")
+        val subBuildD = File(subD, "build").apply { mkdirs() }
+        File(subBuildD, "keep.txt").writeText("parent build/ still ignored")
+
+        val collectedD = GitIgnoreFilter.collectAllFiles(FsVirtualFile(repoD), repoD)
+            .map { it.path.removePrefix("${repoD.absolutePath.replace('\\', '/')}/") }
+            .toSet()
+        assertEquals(setOf(".gitignore", "sub/.gitignore"), collectedD)
+    }
 }
