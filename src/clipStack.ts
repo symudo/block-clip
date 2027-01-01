@@ -1,7 +1,7 @@
 import * as vscode from 'vscode'
 import { ClipStackStore, type FormatAllOptions, type FormatAllResult, type StackEntry } from './clipStackStore'
 import { formatTokenCount } from './formatter'
-import { readVscodeFileWithBudget } from './vscodeFileReader'
+import { createOpenDocumentIndex, readVscodeFileWithBudget } from './vscodeFileReader'
 
 export interface ClipItem extends StackEntry {
   uri: vscode.Uri
@@ -122,8 +122,9 @@ export class ClipStackManager {
   }
 
   public async formatAll(maxLength?: number, options?: FormatAllOptions<ClipItem>): Promise<FormatAllResult> {
+    const openDocIndex = createOpenDocumentIndex()
     return this.store.formatAll(
-      (item, remainingBudget) => readVscodeFileWithBudget(item.uri, remainingBudget),
+      (item, remainingBudget) => readVscodeFileWithBudget(item.uri, remainingBudget, openDocIndex),
       maxLength,
       options
     )

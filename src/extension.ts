@@ -27,7 +27,7 @@ import {
 } from './formatter'
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
-import { findOpenDocument, readVscodeFileWithBudget } from './vscodeFileReader'
+import { createOpenDocumentIndex, findOpenDocument, readVscodeFileWithBudget } from './vscodeFileReader'
 
 type ProgressReporter = vscode.Progress<{ message?: string; increment?: number }>
 
@@ -495,6 +495,7 @@ async function processUris(
   token?: vscode.CancellationToken
 ): Promise<ProcessItemsResult> {
   const reportItem = progress ? createItemProgressCallback(progress) : undefined
+  const openDocIndex = createOpenDocumentIndex()
 
   return processItemsWithBoundedConcurrency(uris, {
     maxLength,
@@ -509,13 +510,13 @@ async function processUris(
     canResolveSync: (uri) =>
       (uri.scheme !== 'untitled' && isBinaryFile(uri.fsPath)) ||
       uri.scheme === 'untitled' ||
-      findOpenDocument(uri) !== undefined,
+      findOpenDocument(uri, openDocIndex) !== undefined,
     resolveSync: (uri, remainingBudget) => {
       const relativePath = getRelativePath(uri)
       if (uri.scheme !== 'untitled' && isBinaryFile(uri.fsPath)) {
         return { status: 'block', block: `File: ${relativePath}\n` }
       }
-      const openDoc = findOpenDocument(uri)
+      const openDoc = findOpenDocument(uri, openDocIndex)
       if (openDoc) {
         const fileContent = openDoc.getText()
         if (Buffer.byteLength(fileContent, 'utf8') > remainingBudget) {
@@ -531,7 +532,7 @@ async function processUris(
     },
     readAsync: async (uri, remainingBudget) => {
       const relativePath = getRelativePath(uri)
-      const readResult = await readVscodeFileWithBudget(uri, remainingBudget)
+      const readResult = await readVscodeFileWithBudget(uri, remainingBudget, openDocIndex)
       return mapFileReadResultToItemResolution(readResult, relativePath, (content, languageId) => {
         const language = getLanguage(uri.fsPath, languageId)
         return formatFileBlock(relativePath, language, content)
@@ -972,11 +973,12 @@ export function activate(context: vscode.ExtensionContext) {
       const wholeFilePreview = vscode.l10n.t('Whole file content')
       const MAX_OPEN_DOC_TOKEN_SAMPLE_CHARS = 256 * 1024
       const statLimiter = createConcurrencyLimiter(DEFAULT_FILE_READ_CONCURRENCY)
+      const openDocIndex = createOpenDocumentIndex()
       const itemsToAdd = await Promise.all(
         fileUris.map((uri) =>
           statLimiter.run(async () => {
             const relPath = getRelativePath(uri)
-            const openDoc = findOpenDocument(uri)
+            const openDoc = findOpenDocument(uri, openDocIndex)
             const lang = getLanguage(uri.fsPath, openDoc?.languageId)
             let estimatedTokens = 0
             if (isBinaryFile(uri.fsPath)) {
