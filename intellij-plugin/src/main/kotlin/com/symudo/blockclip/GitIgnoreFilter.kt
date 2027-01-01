@@ -45,8 +45,8 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
     )
 
     internal class NfaScratch {
-        var current: BooleanArray = BooleanArray(0)
-        var next: BooleanArray = BooleanArray(0)
+        var current: BooleanArray = EMPTY_BOOLEANS
+        var next: BooleanArray = EMPTY_BOOLEANS
         internal var bufferAllocations: Int = 0
             private set
 
@@ -345,7 +345,8 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
 
         if (allowFastPaths) {
             if (wildcardCount == 0) {
-                return LiteralMatcher(cleanPattern, anchored)
+                val literalChars = CharArray(tokenOps.size) { tokenChars[it] }
+                return LiteralMatcher(String(literalChars), anchored)
             }
             if (!anchored && wildcardCount == 1 && tokenOps.size >= 2 && tokenOps[0] == OP_SINGLE_STAR) {
                 val suffixChars = CharArray(tokenOps.size - 1) { tokenChars[it + 1] }
@@ -425,7 +426,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
     }
 
     fun evaluatePath(relativePath: String, isDirectory: Boolean, initialIgnored: Boolean = false): Boolean {
-        return evaluatePathWithScratch(relativePath, isDirectory, initialIgnored, threadLocalScratch.get())
+        return evaluatePathWithScratch(relativePath, isDirectory, initialIgnored, NfaScratch())
     }
 
     fun isIgnoredPath(relativePath: String, isDirectory: Boolean): Boolean {
@@ -441,7 +442,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                 fileNorm = fileNorm,
                 isDirectory = virtualFile.isDirectory,
                 checkSensitive = true,
-                scratch = threadLocalScratch.get()
+                scratch = NfaScratch()
             )
         ) {
             MATCH_IGNORED -> true
@@ -463,7 +464,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         private const val MATCH_NOT_IGNORED = 1
         private const val MATCH_IGNORED = 2
 
-        private val threadLocalScratch: ThreadLocal<NfaScratch> = ThreadLocal.withInitial { NfaScratch() }
+        private val EMPTY_BOOLEANS = BooleanArray(0)
 
         internal const val MAX_LINE_LENGTH = 4096
         internal const val MAX_PATTERN_LENGTH = 1024
