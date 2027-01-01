@@ -1,0 +1,367 @@
+{
+  "version": 1,
+  "blockSeparator": "\n\n---\n\n",
+  "formatCases": [
+    {
+      "id": "multi-file-mixed",
+      "description": "Multi-file BlockClip payload combining TypeScript code, extensionless Dockerfile, and a binary placeholder",
+      "blocks": [
+        {
+          "relativePath": "src/app.ts",
+          "isBinary": false,
+          "content": "export function greet(name: string): string {\n  return `Hello, ${name}!`\n}"
+        },
+        {
+          "relativePath": "Dockerfile",
+          "isBinary": false,
+          "content": "FROM node:20-alpine\nWORKDIR /app"
+        },
+        {
+          "relativePath": "assets/logo.png",
+          "isBinary": true
+        }
+      ],
+      "expectedFormatted": "File: src/app.ts\n\n```typescript\nexport function greet(name: string): string {\n  return `Hello, ${name}!`\n}\n```\n\n\n---\n\nFile: Dockerfile\n\n```dockerfile\nFROM node:20-alpine\nWORKDIR /app\n```\n\n\n---\n\nFile: assets/logo.png\n",
+      "expectedParsed": [
+        {
+          "relativePath": "src/app.ts",
+          "language": "typescript",
+          "content": "export function greet(name: string): string {\n  return `Hello, ${name}!`\n}",
+          "isBinary": false
+        },
+        {
+          "relativePath": "Dockerfile",
+          "language": "dockerfile",
+          "content": "FROM node:20-alpine\nWORKDIR /app",
+          "isBinary": false
+        },
+        {
+          "relativePath": "assets/logo.png",
+          "language": "plaintext",
+          "content": "",
+          "isBinary": true
+        }
+      ],
+      "expectedZipEntries": [
+        {
+          "relativePath": "assets/logo.png",
+          "content": "",
+          "isBinary": true,
+          "isSensitive": false
+        },
+        {
+          "relativePath": "src/app.ts",
+          "content": "export function greet(name: string): string {\n  return `Hello, ${name}!`\n}",
+          "isBinary": false,
+          "isSensitive": false
+        },
+        {
+          "relativePath": "Dockerfile",
+          "content": "FROM node:20-alpine\nWORKDIR /app",
+          "isBinary": false,
+          "isSensitive": false
+        }
+      ]
+    },
+    {
+      "id": "dynamic-backtick-fences",
+      "description": "Dynamic 4-backtick and 5-backtick fences preserving nested code blocks and inner File: lines",
+      "blocks": [
+        {
+          "relativePath": "docs/guide.md",
+          "isBinary": false,
+          "content": "# Example\n\n```ts\nFile: fake/inner.ts\nexport const x = 42\n```"
+        },
+        {
+          "relativePath": "docs/nested.md",
+          "isBinary": false,
+          "content": "Outer doc:\n````markdown\n```js\nconsole.log('nested')\n```\n````"
+        }
+      ],
+      "expectedFormatted": "File: docs/guide.md\n\n````markdown\n# Example\n\n```ts\nFile: fake/inner.ts\nexport const x = 42\n```\n````\n\n\n---\n\nFile: docs/nested.md\n\n`````markdown\nOuter doc:\n````markdown\n```js\nconsole.log('nested')\n```\n````\n`````\n",
+      "expectedParsed": [
+        {
+          "relativePath": "docs/guide.md",
+          "language": "markdown",
+          "content": "# Example\n\n```ts\nFile: fake/inner.ts\nexport const x = 42\n```",
+          "isBinary": false
+        },
+        {
+          "relativePath": "docs/nested.md",
+          "language": "markdown",
+          "content": "Outer doc:\n````markdown\n```js\nconsole.log('nested')\n```\n````",
+          "isBinary": false
+        }
+      ],
+      "expectedZipEntries": [
+        {
+          "relativePath": "docs/guide.md",
+          "content": "# Example\n\n```ts\nFile: fake/inner.ts\nexport const x = 42\n```",
+          "isBinary": false,
+          "isSensitive": false
+        },
+        {
+          "relativePath": "docs/nested.md",
+          "content": "Outer doc:\n````markdown\n```js\nconsole.log('nested')\n```\n````",
+          "isBinary": false,
+          "isSensitive": false
+        }
+      ]
+    },
+    {
+      "id": "line-range-headers",
+      "description": "Single-line, multi-line, and trailing-newline off-by-one line range headers including same-file snippet merging",
+      "blocks": [
+        {
+          "relativePath": "src/math.ts",
+          "isBinary": false,
+          "content": "export const PI = 3.14159",
+          "lineRangeInput": {
+            "startLineZeroBased": 0,
+            "endLineZeroBased": 0,
+            "endColumn": 25
+          }
+        },
+        {
+          "relativePath": "src/math.ts",
+          "isBinary": false,
+          "content": "export function add(a: number, b: number): number {\n  return a + b\n}",
+          "lineRangeInput": {
+            "startLineZeroBased": 9,
+            "endLineZeroBased": 15,
+            "endColumn": 0
+          }
+        },
+        {
+          "relativePath": "scripts/run.py",
+          "isBinary": false,
+          "content": "print('hello')",
+          "lineRangeInput": {
+            "startLineZeroBased": 4,
+            "endLineZeroBased": 6,
+            "endColumn": 14
+          }
+        }
+      ],
+      "expectedFormatted": "File: src/math.ts (line 1)\n\n```typescript\nexport const PI = 3.14159\n```\n\n\n---\n\nFile: src/math.ts (lines 10-15)\n\n```typescript\nexport function add(a: number, b: number): number {\n  return a + b\n}\n```\n\n\n---\n\nFile: scripts/run.py (lines 5-7)\n\n```python\nprint('hello')\n```\n",
+      "expectedParsed": [
+        {
+          "relativePath": "src/math.ts",
+          "lineRange": "line 1",
+          "language": "typescript",
+          "content": "export const PI = 3.14159",
+          "isBinary": false
+        },
+        {
+          "relativePath": "src/math.ts",
+          "lineRange": "lines 10-15",
+          "language": "typescript",
+          "content": "export function add(a: number, b: number): number {\n  return a + b\n}",
+          "isBinary": false
+        },
+        {
+          "relativePath": "scripts/run.py",
+          "lineRange": "lines 5-7",
+          "language": "python",
+          "content": "print('hello')",
+          "isBinary": false
+        }
+      ],
+      "expectedZipEntries": [
+        {
+          "relativePath": "scripts/run.py",
+          "content": "# ==================== BlockClip Snippet (lines 5-7) ====================\nprint('hello')",
+          "isBinary": false,
+          "isSensitive": false
+        },
+        {
+          "relativePath": "src/math.ts",
+          "content": "// ==================== BlockClip Snippet (line 1) ====================\nexport const PI = 3.14159\n\n// ==================== BlockClip Snippet (lines 10-15) ====================\nexport function add(a: number, b: number): number {\n  return a + b\n}",
+          "isBinary": false,
+          "isSensitive": false
+        }
+      ]
+    },
+    {
+      "id": "utf8-and-sensitive",
+      "description": "UTF-8 filenames/content combined with sensitive and safe env files",
+      "blocks": [
+        {
+          "relativePath": "src/你好.ts",
+          "isBinary": false,
+          "content": "export const msg = '你好世界 🚀'\nexport const repeated = 'blockclip-round-trip-payload-'.repeat(4)"
+        },
+        {
+          "relativePath": "config/.env.local",
+          "isBinary": false,
+          "language": "plaintext",
+          "content": "API_TOKEN=super-secret-value"
+        },
+        {
+          "relativePath": "config/.env.example",
+          "isBinary": false,
+          "language": "plaintext",
+          "content": "API_TOKEN=replace-me"
+        }
+      ],
+      "expectedFormatted": "File: src/你好.ts\n\n```typescript\nexport const msg = '你好世界 🚀'\nexport const repeated = 'blockclip-round-trip-payload-'.repeat(4)\n```\n\n\n---\n\nFile: config/.env.local\n\n```plaintext\nAPI_TOKEN=super-secret-value\n```\n\n\n---\n\nFile: config/.env.example\n\n```plaintext\nAPI_TOKEN=replace-me\n```\n",
+      "expectedParsed": [
+        {
+          "relativePath": "src/你好.ts",
+          "language": "typescript",
+          "content": "export const msg = '你好世界 🚀'\nexport const repeated = 'blockclip-round-trip-payload-'.repeat(4)",
+          "isBinary": false
+        },
+        {
+          "relativePath": "config/.env.local",
+          "language": "plaintext",
+          "content": "API_TOKEN=super-secret-value",
+          "isBinary": false
+        },
+        {
+          "relativePath": "config/.env.example",
+          "language": "plaintext",
+          "content": "API_TOKEN=replace-me",
+          "isBinary": false
+        }
+      ],
+      "expectedZipEntries": [
+        {
+          "relativePath": "config/.env.example",
+          "content": "API_TOKEN=replace-me",
+          "isBinary": false,
+          "isSensitive": false
+        },
+        {
+          "relativePath": "config/.env.local",
+          "content": "API_TOKEN=super-secret-value",
+          "isBinary": false,
+          "isSensitive": true
+        },
+        {
+          "relativePath": "src/你好.ts",
+          "content": "export const msg = '你好世界 🚀'\nexport const repeated = 'blockclip-round-trip-payload-'.repeat(4)",
+          "isBinary": false,
+          "isSensitive": false
+        }
+      ]
+    }
+  ],
+  "parserEdgeCases": [
+    {
+      "id": "binary-placeholder-with-intervening-prose-and-stray-fence",
+      "description": "Non-empty prose between a File: header and a later code fence finalizes the pending entry as a binary placeholder and ignores the stray fence",
+      "input": "File: assets/logo.png\n\nHere is explanatory prose before an unrelated snippet:\n\n```ts\nconst unrelated = true\n```\n",
+      "expectedEstimateMatch": false,
+      "expectedParsed": [
+        {
+          "relativePath": "assets/logo.png",
+          "language": "plaintext",
+          "content": "",
+          "isBinary": true
+        }
+      ],
+      "expectedZipEntries": [
+        {
+          "relativePath": "assets/logo.png",
+          "content": "",
+          "isBinary": true,
+          "isSensitive": false
+        }
+      ]
+    },
+    {
+      "id": "binary-placeholder-with-intervening-prose-before-next-file",
+      "description": "Binary placeholder followed by prose, stray fence, and a subsequent real File: block",
+      "input": "File: assets/icon.png\n\nBinary image omitted from prompt.\n\n```bash\necho stray\n```\n\nFile: src/index.ts\n\n```typescript\nexport const ready = true\n```\n",
+      "expectedEstimateMatch": true,
+      "expectedParsed": [
+        {
+          "relativePath": "assets/icon.png",
+          "language": "plaintext",
+          "content": "",
+          "isBinary": true
+        },
+        {
+          "relativePath": "src/index.ts",
+          "language": "typescript",
+          "content": "export const ready = true",
+          "isBinary": false
+        }
+      ],
+      "expectedZipEntries": [
+        {
+          "relativePath": "assets/icon.png",
+          "content": "",
+          "isBinary": true,
+          "isSensitive": false
+        },
+        {
+          "relativePath": "src/index.ts",
+          "content": "export const ready = true",
+          "isBinary": false,
+          "isSensitive": false
+        }
+      ]
+    },
+    {
+      "id": "header-with-hr-before-fence",
+      "description": "Horizontal rule immediately preceding a code fence stays associated with the pending File: header",
+      "input": "File: src/hr.ts\n---\n```typescript\nexport const kept = 1\n```\n",
+      "expectedParsed": [
+        {
+          "relativePath": "src/hr.ts",
+          "language": "typescript",
+          "content": "export const kept = 1",
+          "isBinary": false
+        }
+      ],
+      "expectedZipEntries": [
+        {
+          "relativePath": "src/hr.ts",
+          "content": "export const kept = 1",
+          "isBinary": false,
+          "isSensitive": false
+        }
+      ]
+    }
+  ],
+  "sensitiveFileCases": [
+    { "path": ".env", "expected": true, "reason": "bare .env file" },
+    { "path": ".env.local", "expected": true, "reason": "local env file" },
+    { "path": "config/.env.production", "expected": true, "reason": "nested production env file" },
+    { "path": "C:\\repo\\config\\.env.local", "expected": true, "reason": "Windows backslash path to env file" },
+    { "path": ".env.example", "expected": false, "reason": "safe .example template suffix" },
+    { "path": ".env.sample", "expected": false, "reason": "safe .sample template suffix" },
+    { "path": ".env.template", "expected": false, "reason": "safe .template template suffix" },
+    { "path": ".env.dist", "expected": false, "reason": "safe .dist template suffix" },
+    { "path": "certs/server.pem", "expected": true, "reason": "PEM certificate/key extension" },
+    { "path": "private.key", "expected": true, "reason": "private key extension" },
+    { "path": "tls/client.p12", "expected": true, "reason": "PKCS#12 bundle extension" },
+    { "path": "tls/cert.pfx", "expected": true, "reason": "PFX certificate extension" },
+    { "path": "security/trust.jks", "expected": true, "reason": "Java KeyStore extension" },
+    { "path": "security/app.keystore", "expected": true, "reason": "keystore extension" },
+    { "path": "vault/passwords.kdbx", "expected": true, "reason": "KeePass database extension" },
+    { "path": "/home/user/.ssh/id_rsa", "expected": true, "reason": "SSH RSA private key" },
+    { "path": ".ssh/id_dsa", "expected": true, "reason": "SSH DSA private key" },
+    { "path": ".ssh/id_ecdsa", "expected": true, "reason": "SSH ECDSA private key" },
+    { "path": ".ssh/id_ed25519", "expected": true, "reason": "SSH Ed25519 private key" },
+    { "path": ".npmrc", "expected": true, "reason": "npm auth config" },
+    { "path": ".pypirc", "expected": true, "reason": "PyPI auth config" },
+    { "path": ".netrc", "expected": true, "reason": "netrc credentials file" },
+    { "path": "auth/.htpasswd", "expected": true, "reason": "Apache htpasswd file" },
+    { "path": "dist/secret.env", "expected": false, "reason": "non-dotfile .env suffix is not a .env* file" },
+    {
+      "path": "config/credentials.json",
+      "expected": false,
+      "reason": "generic JSON config without sensitive extension"
+    },
+    { "path": "deploy/secrets.yaml", "expected": false, "reason": "generic YAML config without sensitive extension" },
+    { "path": "src/secretManager.ts", "expected": false, "reason": "TypeScript source file with secret in name" },
+    { "path": "src/CredentialService.kt", "expected": false, "reason": "Kotlin source file with credential in name" },
+    { "path": "docs/secrets.md", "expected": false, "reason": "Markdown documentation file" },
+    { "path": "src/env.ts", "expected": false, "reason": "normal TypeScript file" },
+    { "path": "src/App.kt", "expected": false, "reason": "normal Kotlin file" },
+    { "path": "README.md", "expected": false, "reason": "normal README file" }
+  ]
+}

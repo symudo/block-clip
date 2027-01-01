@@ -577,15 +577,20 @@
         continue
       }
 
-      if (hasPendingHeader && line.trim() === '---') {
-        let upcoming = null
-        for (let j = i + 1; j < lines.length; j++) {
-          if (lines[j].trim() !== '') {
-            upcoming = lines[j]
-            break
+      if (hasPendingHeader) {
+        const trimmed = line.trim()
+        if (trimmed === '') continue
+        if (trimmed === '---') {
+          let upcoming = null
+          for (let j = i + 1; j < lines.length; j++) {
+            if (lines[j].trim() !== '') {
+              upcoming = lines[j]
+              break
+            }
           }
+          if (matchFenceStart(upcoming)) continue
         }
-        if (!matchFenceStart(upcoming)) hasPendingHeader = false
+        hasPendingHeader = false
       }
     }
 
@@ -681,12 +686,14 @@
           codeLines = []
           continue
         }
-        if (line.trim() === '---') {
+        const trimmed = line.trim()
+        if (trimmed === '') continue
+        if (trimmed === '---') {
           const upcoming = nextNonEmptyLine(i + 1)
           if (matchFenceStart(upcoming)) continue
-          currentFile.isBinary = true
-          finalizeCurrentFile()
         }
+        currentFile.isBinary = true
+        finalizeCurrentFile()
       } else {
         const strayFence = matchFenceStart(line)
         if (strayFence) {
@@ -771,61 +778,13 @@
     return `// ==================== ${commentText} ====================`
   }
 
-  const CODE_SOURCE_EXTS = new Set([
-    'ts',
-    'tsx',
-    'js',
-    'jsx',
-    'mjs',
-    'cjs',
-    'py',
-    'pyi',
-    'java',
-    'kt',
-    'kts',
-    'go',
-    'rs',
-    'c',
-    'cc',
-    'cpp',
-    'cxx',
-    'h',
-    'hh',
-    'hpp',
-    'cs',
-    'php',
-    'rb',
-    'swift',
-    'scala',
-    'dart',
-    'vue',
-    'svelte',
-    'astro',
-    'css',
-    'scss',
-    'sass',
-    'less',
-    'html',
-    'htm',
-    'md',
-    'markdown',
-    'sql'
-  ])
-
   function isSensitiveFile(relativePath) {
     const lower = relativePath.toLowerCase()
-    const base = lower.split('/').pop() || ''
+    const base = lower.split(/[\\/]/).pop() || ''
+    if (!base) return false
     if (/^\.env(\..+)?$/.test(base)) return !/\.(example|sample|template|dist)$/.test(base)
     if (/\.(pem|key|p12|pfx|jks|keystore|kdbx)$/.test(base)) return true
     if (/^(id_rsa|id_ed25519|id_ecdsa|id_dsa|\.npmrc|\.pypirc|\.netrc|\.htpasswd)$/.test(base)) return true
-    if (
-      /(secret|credential|private[_-]?key)/.test(base) &&
-      !/(\.example|\.sample|\.template|\.mock|\.test\.|\.spec\.)/.test(base)
-    ) {
-      const dotIdx = base.lastIndexOf('.')
-      const ext = dotIdx > 0 ? base.slice(dotIdx + 1) : ''
-      if (!ext || !CODE_SOURCE_EXTS.has(ext)) return true
-    }
     return false
   }
 
