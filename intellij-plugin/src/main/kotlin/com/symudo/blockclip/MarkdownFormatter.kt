@@ -17,9 +17,10 @@ object MarkdownFormatter {
     const val DEFAULT_MAX_CONTENT_SIZE_MB = 50
     const val MAX_CONTENT_LENGTH: Long = DEFAULT_MAX_CONTENT_SIZE_MB.toLong() * 1024L * 1024L
     const val BLOCK_SEPARATOR = "\n\n---\n\n"
+    private val BLOCK_SEPARATOR_BYTE_LENGTH: Long = utf8ByteLength(BLOCK_SEPARATOR)
 
     /**
-     * 将用户配置的 MB 上限换算为最大字符/字节数（使用 Long 避免大数值 Int 溢出）。
+     * 将用户配置的 MB 上限换算为最大 UTF-8 字节数（使用 Long 避免大数值 Int 溢出）。
      * <= 0 表示无限制（Long.MAX_VALUE）。
      */
     fun resolveMaxContentLength(sizeMB: Int): Long {
@@ -324,27 +325,33 @@ object MarkdownFormatter {
         object TooLarge : FileReadResult()
     }
 
-    private fun readFileContentSafely(file: VirtualFile, remainingBudget: Long): FileReadResult {
+    private fun getCachedDocumentText(file: VirtualFile): String? {
+        ApplicationManager.getApplication() ?: return null
+        return ReadAction.compute<String?, Throwable> {
+            if (!file.isValid) return@compute null
+            val fdm = FileDocumentManager.getInstance()
+            val doc = fdm.getCachedDocument(file) ?: return@compute null
+            if (fdm.isPartialPreviewOfALargeFile(doc)) null else doc.text
+        }
+    }
+
+    internal fun readFileContentSafely(
+        file: VirtualFile,
+        remainingBudget: Long,
+        cachedDocumentTextProvider: (VirtualFile) -> String? = ::getCachedDocumentText
+    ): FileReadResult {
         if (!file.isValid) {
             return FileReadResult.Missing
         }
 
         // 优先在 ReadAction 中仅读取已缓存/已打开的 Document（绝不用 getDocument 强行加载未打开文件，
         // 避免绕过前 8KB 二进制探测与物理大小预检，同时排除超大文件的截断预览文档）
-        val app = ApplicationManager.getApplication()
-        if (app != null) {
-            val docText = ReadAction.compute<String?, Throwable> {
-                if (!file.isValid) return@compute null
-                val fdm = FileDocumentManager.getInstance()
-                val doc = fdm.getCachedDocument(file) ?: return@compute null
-                if (fdm.isPartialPreviewOfALargeFile(doc)) null else doc.text
-            }
-            if (docText != null) {
-                return if (docText.length.toLong() > remainingBudget) {
-                    FileReadResult.TooLarge
-                } else {
-                    FileReadResult.Ok(docText)
-                }
+        val docText = cachedDocumentTextProvider(file)
+        if (docText != null) {
+            return if (utf8ByteLength(docText) > remainingBudget) {
+                FileReadResult.TooLarge
+            } else {
+                FileReadResult.Ok(docText)
             }
         }
 
@@ -363,7 +370,7 @@ object MarkdownFormatter {
                 return FileReadResult.Binary
             }
             val text = String(bytes, Charsets.UTF_8)
-            if (text.length.toLong() > remainingBudget) {
+            if (utf8ByteLength(text) > remainingBudget) {
                 FileReadResult.TooLarge
             } else {
                 FileReadResult.Ok(text)
@@ -456,7 +463,7 @@ object MarkdownFormatter {
                 indicator.text2 = "(${index + 1}/$total) ${fileNameOf(item)}"
             }
 
-            val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR.length.toLong()
+            val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR_BYTE_LENGTH
             val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
             if (remaining <= 0L) {
                 stoppedEarly = true
@@ -475,7 +482,8 @@ object MarkdownFormatter {
                 is BatchEntryResult.Block -> entry.content
             }
 
-            if (block.length.toLong() > remaining) {
+            val blockByteLength = utf8ByteLength(block)
+            if (blockByteLength > remaining) {
                 stoppedEarly = true
                 break
             }
@@ -483,7 +491,7 @@ object MarkdownFormatter {
                 firstProcessedFileName = fileNameOf(item)
             }
             formattedContents.add(block)
-            currentLength += separatorLen + block.length.toLong()
+            currentLength += separatorLen + blockByteLength
         }
 
         val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
