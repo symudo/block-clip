@@ -11,13 +11,15 @@ class RemoveFromStackAction : AnAction(), DumbAware {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
 
     override fun update(e: AnActionEvent) {
-        val targets = ActionHelpers.getTargetEntries(e, requireValid = false)
-        e.presentation.isEnabledAndVisible = targets.isNotEmpty()
+        val count = ActionHelpers.getStackCount(e.project)
+        val targets = if (count > 0) ActionHelpers.getTargetEntries(e, requireValid = false) else emptyList()
+        e.presentation.isEnabledAndVisible = shouldEnableAndShow(targets.isNotEmpty(), count)
         e.presentation.text = BlockClipBundle.message("action.RemoveFromStack.text")
     }
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
+        if (project.isDisposed) return
         val targets = ActionHelpers.getTargetEntries(e, requireValid = false)
         if (targets.isEmpty()) return
 
@@ -43,6 +45,12 @@ class RemoveFromStackAction : AnAction(), DumbAware {
                 BlockClipBundle.message("notification.stack.no.match"),
                 NotificationType.WARNING
             )
+        }
+    }
+
+    companion object {
+        internal fun shouldEnableAndShow(hasTargets: Boolean, stackCount: Int): Boolean {
+            return hasTargets && stackCount > 0
         }
     }
 }
