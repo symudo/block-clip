@@ -11,6 +11,7 @@ import com.intellij.openapi.wm.WindowManager
 class ClipStackService(private val project: Project) {
 
     private val items = mutableListOf<ClipItem>()
+    private var lastClearedSnapshot: List<ClipItem>? = null
 
     private fun updateStatusBar() {
         val app = ApplicationManager.getApplication() ?: return
@@ -26,6 +27,7 @@ class ClipStackService(private val project: Project) {
 
     @Synchronized
     fun addItem(item: ClipItem) {
+        lastClearedSnapshot = null
         if (!item.isSnippet) {
             val targetKey = MarkdownFormatter.normalizePathKey(item.file.path)
             val existingIndex = items.indexOfFirst {
@@ -48,6 +50,7 @@ class ClipStackService(private val project: Project) {
     fun addItems(newItems: List<ClipItem>): Int {
         if (newItems.isEmpty()) return 0
 
+        lastClearedSnapshot = null
         val wholeFileIndexMap = HashMap<String, Int>(items.size + newItems.size)
         items.forEachIndexed { idx, existing ->
             if (!existing.isSnippet) {
@@ -86,6 +89,7 @@ class ClipStackService(private val project: Project) {
     @Synchronized
     fun popItem(): ClipItem? {
         return if (items.isNotEmpty()) {
+            lastClearedSnapshot = null
             val popped = items.removeAt(items.size - 1)
             updateStatusBar()
             popped
@@ -99,7 +103,10 @@ class ClipStackService(private val project: Project) {
         val prevSize = items.size
         items.removeAll { it.id == id }
         val removed = items.size < prevSize
-        if (removed) updateStatusBar()
+        if (removed) {
+            lastClearedSnapshot = null
+            updateStatusBar()
+        }
         return removed
     }
 
@@ -109,7 +116,10 @@ class ClipStackService(private val project: Project) {
         val prevSize = items.size
         items.removeAll { MarkdownFormatter.normalizePathKey(it.file.path) == targetKey }
         val removed = prevSize - items.size
-        if (removed > 0) updateStatusBar()
+        if (removed > 0) {
+            lastClearedSnapshot = null
+            updateStatusBar()
+        }
         return removed
     }
 
@@ -120,14 +130,32 @@ class ClipStackService(private val project: Project) {
             MarkdownFormatter.isPathUnderDirectory(item.file.path, dir.path)
         }
         val removed = prevSize - items.size
-        if (removed > 0) updateStatusBar()
+        if (removed > 0) {
+            lastClearedSnapshot = null
+            updateStatusBar()
+        }
         return removed
     }
 
     @Synchronized
-    fun clear() {
+    fun clear(): Int {
+        if (items.isEmpty()) return 0
+        lastClearedSnapshot = items.toList()
+        val clearedCount = items.size
         items.clear()
         updateStatusBar()
+        return clearedCount
+    }
+
+    @Synchronized
+    fun restoreLastCleared(): Int {
+        if (project.isDisposed) return 0
+        val snapshot = lastClearedSnapshot
+        if (snapshot.isNullOrEmpty() || items.isNotEmpty()) return 0
+        items.addAll(snapshot)
+        lastClearedSnapshot = null
+        updateStatusBar()
+        return snapshot.size
     }
 
     @Synchronized

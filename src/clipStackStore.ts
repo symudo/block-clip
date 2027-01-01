@@ -36,8 +36,10 @@ export interface FormatAllOptions<T> {
 
 export class ClipStackStore<T extends StackEntry = StackEntry> {
   private items: T[] = []
+  private lastClearedSnapshot: T[] | null = null
 
   public addItem(item: T): void {
+    this.lastClearedSnapshot = null
     if (!item.isSnippet) {
       const targetKey = normalizePathKey(item.fsPath)
       const existingIdx = this.items.findIndex((i) => !i.isSnippet && normalizePathKey(i.fsPath) === targetKey)
@@ -56,6 +58,7 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
     if (newItems.length === 0) {
       return 0
     }
+    this.lastClearedSnapshot = null
     const wholeFileIndexMap = new Map<string, number>()
     this.items.forEach((existing, idx) => {
       if (!existing.isSnippet) {
@@ -89,31 +92,62 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
   }
 
   public popItem(): T | undefined {
-    return this.items.pop()
+    const popped = this.items.pop()
+    if (popped !== undefined) {
+      this.lastClearedSnapshot = null
+    }
+    return popped
   }
 
   public removeById(id: string): boolean {
     const prevLength = this.items.length
     this.items = this.items.filter((i) => i.id !== id)
-    return this.items.length < prevLength
+    const removed = this.items.length < prevLength
+    if (removed) {
+      this.lastClearedSnapshot = null
+    }
+    return removed
   }
 
   public removeByPath(fsPath: string): number {
     const targetKey = normalizePathKey(fsPath)
     const prevLength = this.items.length
     this.items = this.items.filter((i) => normalizePathKey(i.fsPath) !== targetKey)
-    return prevLength - this.items.length
+    const removed = prevLength - this.items.length
+    if (removed > 0) {
+      this.lastClearedSnapshot = null
+    }
+    return removed
   }
 
   public removeByDirectory(dirPath: string): number {
     const dirPrefix = `${normalizePathKey(dirPath).replace(/\/+$/, '')}/`
     const prevLength = this.items.length
     this.items = this.items.filter((i) => !normalizePathKey(i.fsPath).startsWith(dirPrefix))
-    return prevLength - this.items.length
+    const removed = prevLength - this.items.length
+    if (removed > 0) {
+      this.lastClearedSnapshot = null
+    }
+    return removed
   }
 
-  public clear(): void {
+  public clear(): number {
+    if (this.items.length === 0) {
+      return 0
+    }
+    this.lastClearedSnapshot = [...this.items]
+    const clearedCount = this.items.length
     this.items = []
+    return clearedCount
+  }
+
+  public restoreLastCleared(): number {
+    if (!this.lastClearedSnapshot || this.lastClearedSnapshot.length === 0 || this.items.length > 0) {
+      return 0
+    }
+    this.items = [...this.lastClearedSnapshot]
+    this.lastClearedSnapshot = null
+    return this.items.length
   }
 
   public getItems(): T[] {

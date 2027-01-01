@@ -77,9 +77,18 @@ export class ClipStackManager {
     return count
   }
 
-  public clear(): void {
-    this.store.clear()
+  public clear(): number {
+    const clearedCount = this.store.clear()
     this.updateStatusBar()
+    return clearedCount
+  }
+
+  public restoreLastCleared(): number {
+    const restoredCount = this.store.restoreLastCleared()
+    if (restoredCount > 0) {
+      this.updateStatusBar()
+    }
+    return restoredCount
   }
 
   public getItems(): ClipItem[] {
