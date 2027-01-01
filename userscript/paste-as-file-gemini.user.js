@@ -2354,6 +2354,12 @@
     return false
   }
 
+  // 仅当 BlockClip 宿主存在且明确开启了「聊天框粘贴自动转附件」时，才将 BlockClip 文本交由其自动接管
+  function isBlockClipAutoInterceptEnabled() {
+    const bcHost = document.getElementById(BLOCKCLIP_HOST_ID)
+    return Boolean(bcHost && bcHost.dataset.bcAutoIntercept === '1')
+  }
+
   // ------------------------------------------------------------------
   // 统一启动入口（容错隔离，保证任一模块异常不牵连核心功能）
   // ------------------------------------------------------------------
@@ -2633,12 +2639,6 @@
       return isNode(e.target) && host.contains(e.target)
     }
 
-    // 仅当 BlockClip 宿主存在且明确开启了「聊天框粘贴自动转附件」时，才将 BlockClip 文本交由其自动接管
-    function isBlockClipAutoInterceptEnabled() {
-      const bcHost = document.getElementById(BLOCKCLIP_HOST_ID)
-      return Boolean(bcHost && bcHost.dataset.bcAutoIntercept === '1')
-    }
-
     function isEditableElement(el) {
       if (!isElement(el)) return false
       const tag = el.tagName
@@ -2839,6 +2839,14 @@
       },
       true
     )
+  }
+
+  if (typeof globalThis.__BLOCKCLIP_TEST_HOOK__ === 'function') {
+    globalThis.__BLOCKCLIP_TEST_HOOK__({
+      BLOCKCLIP_HOST_ID,
+      isBlockClipAutoInterceptEnabled,
+      looksLikeBlockClipText
+    })
   }
 
   if (document.body) {

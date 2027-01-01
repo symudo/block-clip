@@ -2431,6 +2431,131 @@
     })
   }
 
+  // 仅当 BlockClip 宿主存在且明确开启了「聊天框粘贴自动转附件」时，才将 BlockClip 文本交由其自动接管
+  function isBlockClipAutoInterceptEnabled() {
+    const bcHost = document.getElementById(BLOCKCLIP_HOST_ID)
+    return Boolean(bcHost && bcHost.dataset.bcAutoIntercept === '1')
+  }
+
+  const BLOCKCLIP_FILE_HEADER_RE = /^File:\s*(.+?)(?:\s*\((lines?\s*[\d\s,-]+)\))?\s*$/i
+  const BLOCKCLIP_FENCE_START_RE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/
+  const BLOCKCLIP_SINGLE_FILE_MIN_CHARS = 4096
+
+  function matchBlockClipFenceStart(line) {
+    if (!line) return null
+    const m = line.match(BLOCKCLIP_FENCE_START_RE)
+    if (!m) return null
+    const fenceStr = m[1]
+    const infoStr = (m[2] || '').trim()
+    if (fenceStr[0] === '`' && infoStr.includes('`')) return null
+    return { fenceChar: fenceStr[0], fenceLen: fenceStr.length }
+  }
+
+  function normalizeBlockClipPath(filePath) {
+    if (!filePath) return ''
+    let normalized = String(filePath).trim()
+    if (
+      normalized.length >= 2 &&
+      normalized[0] === normalized[normalized.length - 1] &&
+      (normalized[0] === '`' || normalized[0] === '"' || normalized[0] === "'")
+    ) {
+      normalized = normalized.slice(1, -1).trim()
+    }
+    normalized = normalized.replace(/\\/g, '/').replace(/^[a-zA-Z]:\/+/, '')
+    const segments = []
+    for (const rawSeg of normalized.split('/')) {
+      const seg = rawSeg.trim()
+      if (!seg || seg === '.') continue
+      if (seg === '..') {
+        if (segments.length > 0) segments.pop()
+        continue
+      }
+      const cleaned = seg.replace(/[\p{Cc}<>:"|?*]/gu, '_')
+      if (cleaned && cleaned !== '.' && cleaned !== '..') segments.push(cleaned)
+    }
+    return segments.join('/')
+  }
+
+  // 与 BlockClip ChatGPT 版的 estimateBlockClipForChat 保持同源的 64KB 围栏感知判定，
+  // 确保双脚本粘贴分工零裂缝（不会出现双方同时放行或同时拦截）
+  function looksLikeBlockClipText(text) {
+    if (!text || text.length < 24) return false
+    const sample = text.length > 65536 ? text.slice(0, 65536) : text
+    if (!/file:/i.test(sample)) return false
+    const clean = (sample.charCodeAt(0) === 0xfeff ? sample.slice(1) : sample).replace(/\r\n?/g, '\n')
+    if (!/^ {0,3}(`{3,}|~{3,})/m.test(clean)) return false
+
+    const lines = clean.split('\n')
+    const uniquePaths = new Set()
+    let headerCount = 0
+    let fencedHeaderCount = 0
+    let hasPendingHeader = false
+    let inFence = false
+    let fenceEndRe = null
+    let firstNonEmptyLine = null
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      if (firstNonEmptyLine === null && line.trim() !== '') firstNonEmptyLine = line
+
+      if (inFence) {
+        if (fenceEndRe?.test(line)) {
+          inFence = false
+          fenceEndRe = null
+        }
+        continue
+      }
+
+      const fileMatch = line.match(BLOCKCLIP_FILE_HEADER_RE)
+      if (fileMatch) {
+        headerCount++
+        hasPendingHeader = true
+        const p = normalizeBlockClipPath(fileMatch[1])
+        if (p) uniquePaths.add(p)
+        continue
+      }
+
+      const fence = matchBlockClipFenceStart(line)
+      if (fence) {
+        if (hasPendingHeader) {
+          fencedHeaderCount++
+          hasPendingHeader = false
+        }
+        inFence = true
+        fenceEndRe = new RegExp(`^ {0,3}${fence.fenceChar}{${fence.fenceLen},}\\s*$`)
+        continue
+      }
+
+      if (hasPendingHeader && line.trim() === '---') {
+        let upcoming = null
+        for (let j = i + 1; j < lines.length; j++) {
+          if (lines[j].trim() !== '') {
+            upcoming = lines[j]
+            break
+          }
+        }
+        if (!matchBlockClipFenceStart(upcoming)) hasPendingHeader = false
+      }
+    }
+
+    if (headerCount >= 2 && uniquePaths.size >= 1 && fencedHeaderCount >= 1) {
+      return true
+    }
+
+    if (
+      headerCount === 1 &&
+      uniquePaths.size === 1 &&
+      fencedHeaderCount === 1 &&
+      text.length >= BLOCKCLIP_SINGLE_FILE_MIN_CHARS &&
+      firstNonEmptyLine &&
+      BLOCKCLIP_FILE_HEADER_RE.test(firstNonEmptyLine)
+    ) {
+      return true
+    }
+
+    return false
+  }
+
   // ------------------------------------------------------------------
   // 启动（[FIX-47] 短窗按需监听 + ResizeObserver + 后台暂停，杜绝长对话/双脚本卡顿）
   // ------------------------------------------------------------------
@@ -2713,131 +2838,6 @@
       return isNode(e.target) && host.contains(e.target)
     }
 
-    // 仅当 BlockClip 宿主存在且明确开启了「聊天框粘贴自动转附件」时，才将 BlockClip 文本交由其自动接管
-    function isBlockClipAutoInterceptEnabled() {
-      const bcHost = document.getElementById(BLOCKCLIP_HOST_ID)
-      return Boolean(bcHost && bcHost.dataset.bcAutoIntercept === '1')
-    }
-
-    const BLOCKCLIP_FILE_HEADER_RE = /^File:\s*(.+?)(?:\s*\((lines?\s*[\d\s,-]+)\))?\s*$/i
-    const BLOCKCLIP_FENCE_START_RE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/
-    const BLOCKCLIP_SINGLE_FILE_MIN_CHARS = 4096
-
-    function matchBlockClipFenceStart(line) {
-      if (!line) return null
-      const m = line.match(BLOCKCLIP_FENCE_START_RE)
-      if (!m) return null
-      const fenceStr = m[1]
-      const infoStr = (m[2] || '').trim()
-      if (fenceStr[0] === '`' && infoStr.includes('`')) return null
-      return { fenceChar: fenceStr[0], fenceLen: fenceStr.length }
-    }
-
-    function normalizeBlockClipPath(filePath) {
-      if (!filePath) return ''
-      let normalized = String(filePath).trim()
-      if (
-        normalized.length >= 2 &&
-        normalized[0] === normalized[normalized.length - 1] &&
-        (normalized[0] === '`' || normalized[0] === '"' || normalized[0] === "'")
-      ) {
-        normalized = normalized.slice(1, -1).trim()
-      }
-      normalized = normalized.replace(/\\/g, '/').replace(/^[a-zA-Z]:\/+/, '')
-      const segments = []
-      for (const rawSeg of normalized.split('/')) {
-        const seg = rawSeg.trim()
-        if (!seg || seg === '.') continue
-        if (seg === '..') {
-          if (segments.length > 0) segments.pop()
-          continue
-        }
-        const cleaned = seg.replace(/[\p{Cc}<>:"|?*]/gu, '_')
-        if (cleaned && cleaned !== '.' && cleaned !== '..') segments.push(cleaned)
-      }
-      return segments.join('/')
-    }
-
-    // 与 BlockClip ChatGPT 版的 estimateBlockClipForChat 保持同源的 64KB 围栏感知判定，
-    // 确保双脚本粘贴分工零裂缝（不会出现双方同时放行或同时拦截）
-    function looksLikeBlockClipText(text) {
-      if (!text || text.length < 24) return false
-      const sample = text.length > 65536 ? text.slice(0, 65536) : text
-      if (!/file:/i.test(sample)) return false
-      const clean = (sample.charCodeAt(0) === 0xfeff ? sample.slice(1) : sample).replace(/\r\n?/g, '\n')
-      if (!/^ {0,3}(`{3,}|~{3,})/m.test(clean)) return false
-
-      const lines = clean.split('\n')
-      const uniquePaths = new Set()
-      let headerCount = 0
-      let fencedHeaderCount = 0
-      let hasPendingHeader = false
-      let inFence = false
-      let fenceEndRe = null
-      let firstNonEmptyLine = null
-
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i]
-        if (firstNonEmptyLine === null && line.trim() !== '') firstNonEmptyLine = line
-
-        if (inFence) {
-          if (fenceEndRe?.test(line)) {
-            inFence = false
-            fenceEndRe = null
-          }
-          continue
-        }
-
-        const fileMatch = line.match(BLOCKCLIP_FILE_HEADER_RE)
-        if (fileMatch) {
-          headerCount++
-          hasPendingHeader = true
-          const p = normalizeBlockClipPath(fileMatch[1])
-          if (p) uniquePaths.add(p)
-          continue
-        }
-
-        const fence = matchBlockClipFenceStart(line)
-        if (fence) {
-          if (hasPendingHeader) {
-            fencedHeaderCount++
-            hasPendingHeader = false
-          }
-          inFence = true
-          fenceEndRe = new RegExp(`^ {0,3}${fence.fenceChar}{${fence.fenceLen},}\\s*$`)
-          continue
-        }
-
-        if (hasPendingHeader && line.trim() === '---') {
-          let upcoming = null
-          for (let j = i + 1; j < lines.length; j++) {
-            if (lines[j].trim() !== '') {
-              upcoming = lines[j]
-              break
-            }
-          }
-          if (!matchBlockClipFenceStart(upcoming)) hasPendingHeader = false
-        }
-      }
-
-      if (headerCount >= 2 && uniquePaths.size >= 1 && fencedHeaderCount >= 1) {
-        return true
-      }
-
-      if (
-        headerCount === 1 &&
-        uniquePaths.size === 1 &&
-        fencedHeaderCount === 1 &&
-        text.length >= BLOCKCLIP_SINGLE_FILE_MIN_CHARS &&
-        firstNonEmptyLine &&
-        BLOCKCLIP_FILE_HEADER_RE.test(firstNonEmptyLine)
-      ) {
-        return true
-      }
-
-      return false
-    }
-
     function isEditableElement(el) {
       if (!isElement(el)) return false
       const tag = el.tagName
@@ -3044,6 +3044,14 @@
       },
       true
     )
+  }
+
+  if (typeof globalThis.__BLOCKCLIP_TEST_HOOK__ === 'function') {
+    globalThis.__BLOCKCLIP_TEST_HOOK__({
+      BLOCKCLIP_HOST_ID,
+      isBlockClipAutoInterceptEnabled,
+      looksLikeBlockClipText
+    })
   }
 
   if (document.body) {

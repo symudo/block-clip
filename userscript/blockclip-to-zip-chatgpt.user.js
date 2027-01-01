@@ -4072,6 +4072,20 @@
     requestAnimationFrame(syncAllPositions)
   }
 
+  if (typeof globalThis.__BLOCKCLIP_TEST_HOOK__ === 'function') {
+    globalThis.__BLOCKCLIP_TEST_HOOK__({
+      matchFenceStart,
+      buildFenceEndRegex,
+      normalizePath,
+      estimateBlockClipForChat,
+      parseBlockClipText,
+      mergeParsedFiles,
+      computeCrc32,
+      tryDeflateRaw,
+      createNativeZipBlob
+    })
+  }
+
   if (document.body) boot()
   else document.addEventListener('DOMContentLoaded', boot, { once: true })
 })()

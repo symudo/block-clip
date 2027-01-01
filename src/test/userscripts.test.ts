@@ -1,0 +1,510 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { describe, it } from 'node:test'
+import vm from 'node:vm'
+import zlib from 'node:zlib'
+
+interface FenceMatch {
+  fenceChar: string
+  fenceLen: number
+  infoStr: string
+}
+
+interface ParsedBlockClipFile {
+  relativePath: string
+  lineRange?: string
+  language: string
+  content: string
+  isBinary: boolean
+}
+
+interface MergedBlockClipFile {
+  relativePath: string
+  language: string
+  content: string
+  byteSize: number
+  isBinary: boolean
+  isSensitive: boolean
+  snippetsCount: number
+  selected: boolean
+}
+
+interface NativeZipResult {
+  blob: Blob
+  engine: string
+}
+
+interface BlockClipZipExports {
+  matchFenceStart: (line: string | null | undefined) => FenceMatch | null
+  buildFenceEndRegex: (fenceChar: string, fenceLen: number) => RegExp
+  normalizePath: (filePath: string) => string
+  estimateBlockClipForChat: (text: string) => { match: boolean; estimatedFiles: number }
+  parseBlockClipText: (rawText: string) => ParsedBlockClipFile[]
+  mergeParsedFiles: (files: ParsedBlockClipFile[]) => MergedBlockClipFile[]
+  computeCrc32: (bytes: Uint8Array) => number
+  tryDeflateRaw: (bytes: Uint8Array) => Promise<Uint8Array | null>
+  createNativeZipBlob: (
+    items: Array<{ relativePath: string; content: string; isBinary?: boolean }>,
+    onProgress?: (pct: number, filePath: string) => void,
+    shouldAbort?: () => boolean
+  ) => Promise<NativeZipResult | null>
+}
+
+interface PasteAsFileExports {
+  BLOCKCLIP_HOST_ID: string
+  isBlockClipAutoInterceptEnabled: () => boolean
+  looksLikeBlockClipText: (text: string) => boolean
+}
+
+interface StubHostElement {
+  dataset: Record<string, string | undefined>
+}
+
+const USERSCRIPT_DIR = path.resolve(__dirname, '..', '..', 'userscript')
+
+function referenceCrc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff
+  for (let i = 0; i < bytes.length; i++) {
+    crc ^= bytes[i]
+    for (let j = 0; j < 8; j++) {
+      crc = crc & 1 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+function createUserscriptSandbox<T>(
+  scriptFileName: string,
+  hostname: string
+): {
+  exports: T
+  domContentLoadedListeners: number
+  setFixedDate: (date: Date | null) => void
+  setElementById: (id: string, el: StubHostElement | null) => void
+} {
+  const scriptPath = path.join(USERSCRIPT_DIR, scriptFileName)
+  const source = fs.readFileSync(scriptPath, 'utf8')
+
+  let exported: T | null = null
+  let domContentLoadedListeners = 0
+  let fixedDate: Date | null = null
+  const elementsById = new Map<string, StubHostElement>()
+
+  const RealDate = Date
+  class SandboxDate extends RealDate {
+    constructor(value?: string | number | Date) {
+      if (value === undefined) {
+        super(fixedDate !== null ? fixedDate.getTime() : RealDate.now())
+      } else {
+        super(value)
+      }
+    }
+
+    static override now(): number {
+      return fixedDate !== null ? fixedDate.getTime() : RealDate.now()
+    }
+  }
+
+  const documentStub = {
+    body: null,
+    documentElement: { clientHeight: 800 },
+    getElementById(id: string): StubHostElement | null {
+      return elementsById.get(id) ?? null
+    },
+    addEventListener(event: string): void {
+      if (event === 'DOMContentLoaded') {
+        domContentLoadedListeners += 1
+      }
+    }
+  }
+
+  const windowStub: Record<string, unknown> = {
+    innerHeight: 800,
+    addEventListener: () => {}
+  }
+  windowStub.top = windowStub
+  windowStub.self = windowStub
+
+  const sandbox: Record<string, unknown> = {
+    window: windowStub,
+    document: documentStub,
+    location: { hostname, href: `https://${hostname}/` },
+    navigator: { userAgent: 'Mozilla/5.0 Chrome/120.0.0.0', platform: 'Linux x86_64' },
+    localStorage: {
+      getItem: () => null,
+      setItem: () => {}
+    },
+    TextEncoder,
+    Blob,
+    DataView,
+    Uint8Array,
+    Uint32Array,
+    CompressionStream: (globalThis as Record<string, unknown>).CompressionStream,
+    Response,
+    performance,
+    requestAnimationFrame: (cb: (ts: number) => void) => {
+      cb(performance.now())
+      return 1
+    },
+    Date: SandboxDate,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    __BLOCKCLIP_TEST_HOOK__: (api: T) => {
+      exported = api
+    }
+  }
+
+  const context = vm.createContext(sandbox)
+  vm.runInContext(source, context, { filename: scriptPath })
+
+  if (exported === null) {
+    throw new Error(`Userscript ${scriptFileName} did not invoke __BLOCKCLIP_TEST_HOOK__`)
+  }
+
+  return {
+    exports: exported,
+    domContentLoadedListeners,
+    setFixedDate: (date: Date | null) => {
+      fixedDate = date
+    },
+    setElementById: (id: string, el: StubHostElement | null) => {
+      if (el === null) {
+        elementsById.delete(id)
+      } else {
+        elementsById.set(id, el)
+      }
+    }
+  }
+}
+
+interface ParsedSingleZipEntry {
+  localSignature: number
+  localFlag: number
+  localMethod: number
+  localDosDate: number
+  localCrc32: number
+  localCompressedSize: number
+  localUncompressedSize: number
+  localFileName: string
+  payload: Uint8Array
+  centralSignature: number
+  centralFlag: number
+  centralMethod: number
+  centralDosDate: number
+  centralCrc32: number
+  centralFileName: string
+  eocdSignature: number
+  eocdEntries: number
+}
+
+function parseSingleEntryZip(bytes: Uint8Array): ParsedSingleZipEntry {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const decoder = new TextDecoder('utf-8')
+
+  const localSignature = view.getUint32(0, true)
+  const localFlag = view.getUint16(6, true)
+  const localMethod = view.getUint16(8, true)
+  const localDosDate = view.getUint16(12, true)
+  const localCrc32 = view.getUint32(14, true)
+  const localCompressedSize = view.getUint32(18, true)
+  const localUncompressedSize = view.getUint32(22, true)
+  const localNameLen = view.getUint16(26, true)
+  const localExtraLen = view.getUint16(28, true)
+
+  const localNameStart = 30
+  const localNameEnd = localNameStart + localNameLen
+  const localFileName = decoder.decode(bytes.subarray(localNameStart, localNameEnd))
+
+  const payloadStart = localNameEnd + localExtraLen
+  const payloadEnd = payloadStart + localCompressedSize
+  const payload = bytes.subarray(payloadStart, payloadEnd)
+
+  const cdStart = payloadEnd
+  const centralSignature = view.getUint32(cdStart, true)
+  const centralFlag = view.getUint16(cdStart + 8, true)
+  const centralMethod = view.getUint16(cdStart + 10, true)
+  const centralDosDate = view.getUint16(cdStart + 14, true)
+  const centralCrc32 = view.getUint32(cdStart + 16, true)
+  const centralNameLen = view.getUint16(cdStart + 28, true)
+  const centralExtraLen = view.getUint16(cdStart + 30, true)
+  const centralCommentLen = view.getUint16(cdStart + 32, true)
+  const centralFileName = decoder.decode(bytes.subarray(cdStart + 46, cdStart + 46 + centralNameLen))
+
+  const eocdStart = cdStart + 46 + centralNameLen + centralExtraLen + centralCommentLen
+  assert.strictEqual(bytes.length - eocdStart, 22, 'EOCD record must occupy the final 22 bytes')
+  const eocdSignature = view.getUint32(eocdStart, true)
+  const eocdEntries = view.getUint16(eocdStart + 10, true)
+
+  return {
+    localSignature,
+    localFlag,
+    localMethod,
+    localDosDate,
+    localCrc32,
+    localCompressedSize,
+    localUncompressedSize,
+    localFileName,
+    payload,
+    centralSignature,
+    centralFlag,
+    centralMethod,
+    centralDosDate,
+    centralCrc32,
+    centralFileName,
+    eocdSignature,
+    eocdEntries
+  }
+}
+
+const BLOCKCLIP_ZIP_SCRIPTS: ReadonlyArray<{ name: string; hostname: string }> = [
+  { name: 'blockclip-to-zip.user.js', hostname: 'gemini.google.com' },
+  { name: 'blockclip-to-zip-chatgpt.user.js', hostname: 'chatgpt.com' }
+]
+
+const PASTE_AS_FILE_SCRIPTS: ReadonlyArray<{ name: string; hostname: string; expectedHostId: string }> = [
+  { name: 'paste-as-file-gemini.user.js', hostname: 'gemini.google.com', expectedHostId: 'blockclip-to-zip-root' },
+  {
+    name: 'paste-as-file-chatgpt.user.js',
+    hostname: 'chatgpt.com',
+    expectedHostId: 'blockclip-to-zip-chatgpt-root'
+  }
+]
+
+describe('Userscript vm regression tests', () => {
+  for (const script of BLOCKCLIP_ZIP_SCRIPTS) {
+    describe(script.name, () => {
+      it('defers UI boot when document.body is null and exposes pure helpers', () => {
+        const harness = createUserscriptSandbox<BlockClipZipExports>(script.name, script.hostname)
+        assert.strictEqual(harness.domContentLoadedListeners, 1)
+        assert.strictEqual(typeof harness.exports.matchFenceStart, 'function')
+        assert.strictEqual(typeof harness.exports.buildFenceEndRegex, 'function')
+        assert.strictEqual(typeof harness.exports.normalizePath, 'function')
+        assert.strictEqual(typeof harness.exports.estimateBlockClipForChat, 'function')
+        assert.strictEqual(typeof harness.exports.parseBlockClipText, 'function')
+        assert.strictEqual(typeof harness.exports.mergeParsedFiles, 'function')
+        assert.strictEqual(typeof harness.exports.computeCrc32, 'function')
+        assert.strictEqual(typeof harness.exports.createNativeZipBlob, 'function')
+      })
+
+      it('ignores fenced example File: lines in estimateBlockClipForChat and parseBlockClipText (commit 7313159)', () => {
+        const { exports: api } = createUserscriptSandbox<BlockClipZipExports>(script.name, script.hostname)
+
+        const fenceMatch = api.matchFenceStart('````markdown')
+        assert.ok(fenceMatch)
+        assert.deepStrictEqual(
+          { ...fenceMatch },
+          {
+            fenceChar: '`',
+            fenceLen: 4,
+            infoStr: 'markdown'
+          }
+        )
+        assert.strictEqual(api.matchFenceStart('```js `inline`'), null)
+        assert.strictEqual(api.buildFenceEndRegex('`', 4).test('```'), false)
+        assert.strictEqual(api.buildFenceEndRegex('`', 4).test('````'), true)
+
+        const fencedExamples = [
+          'Here is an example of BlockClip format:',
+          '',
+          '```markdown',
+          'File: fake/a.ts',
+          '',
+          'const a = 1',
+          '',
+          'File: fake/b.ts',
+          '',
+          'const b = 2',
+          '```'
+        ].join('\n')
+
+        assert.strictEqual(api.estimateBlockClipForChat(fencedExamples).match, false)
+        assert.deepStrictEqual(Array.from(api.parseBlockClipText(fencedExamples)), [])
+      })
+
+      it('preserves nested triple backticks and File: lines inside 4-backtick fenced blocks (commit 7313159)', () => {
+        const { exports: api } = createUserscriptSandbox<BlockClipZipExports>(script.name, script.hostname)
+
+        const nestedInput = [
+          'File: README.md',
+          '',
+          '````markdown',
+          '# Example',
+          '',
+          '```ts',
+          'File: inner.ts',
+          'export const x = 42',
+          '```',
+          '````'
+        ].join('\n')
+
+        const parsed = api.parseBlockClipText(nestedInput)
+        assert.strictEqual(parsed.length, 1)
+        assert.strictEqual(parsed[0].relativePath, 'README.md')
+        assert.strictEqual(parsed[0].language, 'markdown')
+        assert.strictEqual(parsed[0].isBinary, false)
+        assert.ok(parsed[0].content.includes('File: inner.ts'))
+        assert.ok(parsed[0].content.includes('```ts'))
+      })
+
+      it('deduplicates duplicate paths combining real code and empty binary placeholders (commit 7313159)', () => {
+        const { exports: api } = createUserscriptSandbox<BlockClipZipExports>(script.name, script.hostname)
+
+        const realEntry: ParsedBlockClipFile = {
+          relativePath: 'src/app.ts',
+          language: 'typescript',
+          content: 'export const ok = true',
+          isBinary: false
+        }
+        const emptyPlaceholder: ParsedBlockClipFile = {
+          relativePath: 'src/app.ts',
+          language: 'plaintext',
+          content: '',
+          isBinary: true
+        }
+
+        const realFirst = api.mergeParsedFiles([realEntry, emptyPlaceholder])
+        assert.strictEqual(realFirst.length, 1)
+        assert.strictEqual(realFirst[0].content, 'export const ok = true')
+        assert.strictEqual(realFirst[0].isBinary, false)
+
+        const placeholderFirst = api.mergeParsedFiles([emptyPlaceholder, realEntry])
+        assert.strictEqual(placeholderFirst.length, 1)
+        assert.strictEqual(placeholderFirst[0].content, 'export const ok = true')
+        assert.strictEqual(placeholderFirst[0].isBinary, false)
+        assert.strictEqual(placeholderFirst[0].language, 'typescript')
+      })
+
+      it('clamps 7-bit DOS year field to [0, 127] for years 1970 and 2150 (commit 7313159)', async () => {
+        const harness = createUserscriptSandbox<BlockClipZipExports>(script.name, script.hostname)
+
+        harness.setFixedDate(new Date(1970, 0, 15, 12, 30, 0))
+        const zip1970 = await harness.exports.createNativeZipBlob([{ relativePath: 'a.txt', content: 'hello' }])
+        assert.ok(zip1970)
+        const parsed1970 = parseSingleEntryZip(new Uint8Array(await zip1970.blob.arrayBuffer()))
+        assert.strictEqual((parsed1970.localDosDate >> 9) & 0x7f, 0)
+        assert.strictEqual((parsed1970.centralDosDate >> 9) & 0x7f, 0)
+
+        harness.setFixedDate(new Date(2150, 5, 20, 8, 15, 0))
+        const zip2150 = await harness.exports.createNativeZipBlob([{ relativePath: 'a.txt', content: 'hello' }])
+        assert.ok(zip2150)
+        const parsed2150 = parseSingleEntryZip(new Uint8Array(await zip2150.blob.arrayBuffer()))
+        assert.strictEqual((parsed2150.localDosDate >> 9) & 0x7f, 127)
+        assert.strictEqual((parsed2150.centralDosDate >> 9) & 0x7f, 127)
+      })
+
+      it('sanitizes traversal segments, drive prefixes, and backtick wrappers in normalizePath (commit 50911d2)', () => {
+        const { exports: api } = createUserscriptSandbox<BlockClipZipExports>(script.name, script.hostname)
+
+        assert.strictEqual(api.normalizePath('C:\\repo\\..\\..\\etc\\passwd'), 'etc/passwd')
+        assert.strictEqual(api.normalizePath('src/./app/..\\index.ts'), 'src/index.ts')
+        assert.strictEqual(api.normalizePath('`src/a.ts`'), 'src/a.ts')
+      })
+
+      it('builds valid UTF-8 PKZIP with IEEE 802.3 CRC32 and lossless DEFLATE decompression (commit 50911d2)', async () => {
+        const { exports: api } = createUserscriptSandbox<BlockClipZipExports>(script.name, script.hostname)
+        const encoder = new TextEncoder()
+
+        assert.strictEqual(api.computeCrc32(new Uint8Array(0)), 0x00000000)
+        assert.strictEqual(api.computeCrc32(encoder.encode('123456789')), 0xcbf43926)
+
+        const utf8Path = 'src/你好.ts'
+        const content = 'export const greeting = "你好世界";\n'.repeat(40)
+        const rawBytes = encoder.encode(content)
+        const expectedCrc = referenceCrc32(rawBytes)
+        assert.strictEqual(api.computeCrc32(rawBytes), expectedCrc)
+
+        const result = await api.createNativeZipBlob([{ relativePath: utf8Path, content }])
+        assert.ok(result)
+        assert.strictEqual(result.engine, 'Native DEFLATE')
+
+        const bytes = new Uint8Array(await result.blob.arrayBuffer())
+        // Local header starts with 0x50 0x4b 0x03 0x04
+        assert.deepStrictEqual(Array.from(bytes.subarray(0, 4)), [0x50, 0x4b, 0x03, 0x04])
+        // EOCD at the end starts with 0x50 0x4b 0x05 0x06
+        assert.deepStrictEqual(
+          Array.from(bytes.subarray(bytes.length - 22, bytes.length - 18)),
+          [0x50, 0x4b, 0x05, 0x06]
+        )
+
+        const entry = parseSingleEntryZip(bytes)
+        assert.strictEqual(entry.localSignature, 0x04034b50)
+        assert.strictEqual(entry.centralSignature, 0x02014b50)
+        assert.strictEqual(entry.eocdSignature, 0x06054b50)
+        assert.strictEqual(entry.eocdEntries, 1)
+
+        // UTF-8 general purpose bit 11 (0x0800)
+        assert.strictEqual(entry.localFlag & 0x0800, 0x0800)
+        assert.strictEqual(entry.centralFlag & 0x0800, 0x0800)
+
+        // Filename and CRC32
+        assert.strictEqual(entry.localFileName, utf8Path)
+        assert.strictEqual(entry.centralFileName, utf8Path)
+        assert.strictEqual(entry.localCrc32, expectedCrc)
+        assert.strictEqual(entry.centralCrc32, expectedCrc)
+        assert.strictEqual(entry.localUncompressedSize, rawBytes.length)
+
+        // Lossless decompression via node:zlib
+        assert.strictEqual(entry.localMethod, 8)
+        assert.strictEqual(entry.centralMethod, 8)
+        const inflated = zlib.inflateRawSync(entry.payload)
+        assert.strictEqual(inflated.toString('utf8'), content)
+      })
+    })
+  }
+
+  for (const script of PASTE_AS_FILE_SCRIPTS) {
+    describe(script.name, () => {
+      it('coordinates data-bc-auto-intercept handoff between paste-as-file and blockclip-to-zip (commit c8f845c)', () => {
+        const harness = createUserscriptSandbox<PasteAsFileExports>(script.name, script.hostname)
+        assert.strictEqual(harness.domContentLoadedListeners, 1)
+        assert.strictEqual(harness.exports.BLOCKCLIP_HOST_ID, script.expectedHostId)
+
+        // Build a ~20 KB BlockClip multi-file payload
+        const bigBody = 'export const line = "blockclip payload content";\n'.repeat(420)
+        const payload = [
+          'File: src/alpha.ts',
+          '',
+          '```ts',
+          bigBody,
+          '```',
+          '',
+          'File: src/beta.ts',
+          '',
+          '```ts',
+          'export const beta = true',
+          '```'
+        ].join('\n')
+        assert.ok(payload.length > 20 * 1024, 'payload should exceed 20 KB')
+
+        // Host absent -> paste-as-file does not yield
+        assert.strictEqual(harness.exports.isBlockClipAutoInterceptEnabled(), false)
+
+        // Host present with dataset.bcAutoIntercept = '0' -> paste-as-file handles the 20 KB BlockClip paste
+        const hostEl: StubHostElement = { dataset: { bcAutoIntercept: '0' } }
+        harness.setElementById(script.expectedHostId, hostEl)
+        assert.strictEqual(harness.exports.isBlockClipAutoInterceptEnabled(), false)
+        assert.strictEqual(harness.exports.looksLikeBlockClipText(payload), true)
+        assert.strictEqual(
+          harness.exports.isBlockClipAutoInterceptEnabled() && harness.exports.looksLikeBlockClipText(payload),
+          false
+        )
+
+        // Flip dataset.bcAutoIntercept = '1' -> paste-as-file yields to blockclip-to-zip
+        hostEl.dataset.bcAutoIntercept = '1'
+        assert.strictEqual(harness.exports.isBlockClipAutoInterceptEnabled(), true)
+        assert.strictEqual(
+          harness.exports.isBlockClipAutoInterceptEnabled() && harness.exports.looksLikeBlockClipText(payload),
+          true
+        )
+
+        // Fenced example File: lines must not be misclassified as BlockClip payload
+        const fencedExample = ['```md', 'File: fake/a.ts', 'File: fake/b.ts', '```'].join('\n')
+        assert.strictEqual(harness.exports.looksLikeBlockClipText(fencedExample), false)
+      })
+    })
+  }
+})
