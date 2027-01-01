@@ -8,8 +8,18 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.util.concurrency.AppExecutorUtil
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.ceil
 import kotlin.math.max
 
@@ -18,6 +28,10 @@ object MarkdownFormatter {
     const val MAX_CONTENT_LENGTH: Long = DEFAULT_MAX_CONTENT_SIZE_MB.toLong() * 1024L * 1024L
     const val BLOCK_SEPARATOR = "\n\n---\n\n"
     private val BLOCK_SEPARATOR_BYTE_LENGTH: Long = utf8ByteLength(BLOCK_SEPARATOR)
+    const val DEFAULT_FILE_READ_CONCURRENCY = 16
+    private const val LARGE_FILE_HEADER_PROBE_THRESHOLD = 1024L * 1024L
+    private const val MAX_PREFETCH_RESERVED_BYTES = 64L * 1024L * 1024L
+    private const val CANCEL_POLL_INTERVAL_MS = 50L
 
     /**
      * 将用户配置的 MB 上限换算为最大 UTF-8 字节数（使用 Long 避免大数值 Int 溢出）。
@@ -121,9 +135,13 @@ object MarkdownFormatter {
         return normalizePathKey(filePath, caseInsensitive).startsWith(dirPrefix)
     }
 
-    fun isBinaryFile(file: VirtualFile): Boolean {
+    private fun hasBinaryExtension(file: VirtualFile): Boolean {
         val extension = file.extension?.lowercase(Locale.ROOT)
-        if (extension != null && binaryExtensions.contains(extension)) {
+        return extension != null && binaryExtensions.contains(extension)
+    }
+
+    fun isBinaryFile(file: VirtualFile): Boolean {
+        if (hasBinaryExtension(file)) {
             return true
         }
         // 在真实 IDE 环境下于 ReadAction 中借助 IntelliJ 自身文件类型系统判定已知二进制文件；
@@ -318,11 +336,112 @@ object MarkdownFormatter {
         return file.name
     }
 
+    internal sealed class FileMetadataProbe {
+        object Binary : FileMetadataProbe()
+        object Missing : FileMetadataProbe()
+        data class CachedDocument(val text: String) : FileMetadataProbe()
+        object NeedsVfsRead : FileMetadataProbe()
+    }
+
     sealed class FileReadResult {
         data class Ok(val content: String) : FileReadResult()
         object Binary : FileReadResult()
         object Missing : FileReadResult()
         object TooLarge : FileReadResult()
+    }
+
+    internal sealed class ItemResolution {
+        data class Block(val block: String) : ItemResolution()
+        object Missing : ItemResolution()
+        object TooLarge : ItemResolution()
+    }
+
+    internal sealed class PreparedItem {
+        data class Ready(val resolution: ItemResolution) : PreparedItem()
+        data class CachedText(val text: String, val relativePath: String) : PreparedItem()
+        data class UncachedVfs(val file: VirtualFile, val relativePath: String) : PreparedItem()
+    }
+
+    private sealed class WindowEntry {
+        data class Resolved(val resolution: ItemResolution) : WindowEntry()
+        data class CachedText(val text: String, val relativePath: String) : WindowEntry()
+        data class Pending(val future: Future<ItemResolution>, val reservedBytes: Long) : WindowEntry()
+    }
+
+    /**
+     * 将二进制文件类型判定与已打开/已缓存 Document 读取合并至单次 ReadAction.compute，
+     * 避免每个非二进制后缀文件获取两次读锁；绝不在 ReadAction 内执行 VFS 磁盘 I/O。
+     */
+    internal fun inspectFileMetadata(file: VirtualFile): FileMetadataProbe {
+        if (hasBinaryExtension(file)) {
+            return FileMetadataProbe.Binary
+        }
+        if (ApplicationManager.getApplication() != null) {
+            return ReadAction.compute<FileMetadataProbe, Throwable> {
+                if (!file.isValid) return@compute FileMetadataProbe.Missing
+                val isKnownBinary = try {
+                    val fileType = file.fileType
+                    fileType !== UnknownFileType.INSTANCE && fileType.isBinary
+                } catch (ex: Exception) {
+                    if (ex is ProcessCanceledException) throw ex
+                    false
+                }
+                if (isKnownBinary) {
+                    return@compute FileMetadataProbe.Binary
+                }
+                val fdm = FileDocumentManager.getInstance()
+                val doc = fdm.getCachedDocument(file) ?: return@compute FileMetadataProbe.NeedsVfsRead
+                if (fdm.isPartialPreviewOfALargeFile(doc)) {
+                    FileMetadataProbe.NeedsVfsRead
+                } else {
+                    FileMetadataProbe.CachedDocument(doc.text)
+                }
+            }
+        }
+        return if (!file.isValid) FileMetadataProbe.Missing else FileMetadataProbe.NeedsVfsRead
+    }
+
+    private fun readUncachedVfsContent(
+        file: VirtualFile,
+        remainingBudget: Long,
+        isAborted: () -> Boolean = { false }
+    ): FileReadResult {
+        if (isAborted()) {
+            throw ProcessCanceledException()
+        }
+        if (!file.isValid) {
+            return FileReadResult.Missing
+        }
+
+        // 超出剩余预算时先流式读取前 8KB 探测二进制，避免未知二进制文件误报 TooLarge 中断后续复制；
+        // 对大于 1MB 的未超限大文件也先做前 8KB 头探测，防止无限制模式下将超大未知二进制整份读入内存
+        val length = file.length
+        if (length > remainingBudget) {
+            return if (isFileHeaderBinary(file)) FileReadResult.Binary else FileReadResult.TooLarge
+        }
+        if (length > LARGE_FILE_HEADER_PROBE_THRESHOLD && isFileHeaderBinary(file)) {
+            return FileReadResult.Binary
+        }
+
+        if (isAborted()) {
+            throw ProcessCanceledException()
+        }
+
+        return try {
+            val bytes = file.contentsToByteArray()
+            if (isBinaryBytes(bytes)) {
+                return FileReadResult.Binary
+            }
+            val text = String(bytes, Charsets.UTF_8)
+            if (utf8ByteLength(text) > remainingBudget) {
+                FileReadResult.TooLarge
+            } else {
+                FileReadResult.Ok(text)
+            }
+        } catch (ex: Exception) {
+            if (ex is ProcessCanceledException) throw ex
+            FileReadResult.Missing
+        }
     }
 
     private fun getCachedDocumentText(file: VirtualFile): String? {
@@ -343,9 +462,6 @@ object MarkdownFormatter {
         if (!file.isValid) {
             return FileReadResult.Missing
         }
-
-        // 优先在 ReadAction 中仅读取已缓存/已打开的 Document（绝不用 getDocument 强行加载未打开文件，
-        // 避免绕过前 8KB 二进制探测与物理大小预检，同时排除超大文件的截断预览文档）
         val docText = cachedDocumentTextProvider(file)
         if (docText != null) {
             return if (utf8ByteLength(docText) > remainingBudget) {
@@ -354,31 +470,7 @@ object MarkdownFormatter {
                 FileReadResult.Ok(docText)
             }
         }
-
-        // 超出剩余预算时先流式读取前 8KB 探测二进制，避免未知二进制文件误报 TooLarge 中断后续复制；
-        // 对大于 1MB 的未超限大文件也先做前 8KB 头探测，防止无限制模式下将超大未知二进制整份读入内存
-        if (file.length > remainingBudget) {
-            return if (isFileHeaderBinary(file)) FileReadResult.Binary else FileReadResult.TooLarge
-        }
-        if (file.length > 1024L * 1024L && isFileHeaderBinary(file)) {
-            return FileReadResult.Binary
-        }
-
-        return try {
-            val bytes = file.contentsToByteArray()
-            if (isBinaryBytes(bytes)) {
-                return FileReadResult.Binary
-            }
-            val text = String(bytes, Charsets.UTF_8)
-            if (utf8ByteLength(text) > remainingBudget) {
-                FileReadResult.TooLarge
-            } else {
-                FileReadResult.Ok(text)
-            }
-        } catch (ex: Exception) {
-            if (ex is ProcessCanceledException) throw ex
-            FileReadResult.Missing
-        }
+        return readUncachedVfsContent(file, remainingBudget)
     }
 
     private fun isFileHeaderBinary(file: VirtualFile, sampleSize: Int = 8192): Boolean {
@@ -415,35 +507,35 @@ object MarkdownFormatter {
         return "$header\n\n$fence$language\n$content\n$fence\n"
     }
 
-    private sealed class BatchEntryResult {
-        data class Block(val content: String) : BatchEntryResult()
-        object SkipMissing : BatchEntryResult()
-        object StopTooLarge : BatchEntryResult()
-    }
-
-    private fun formatFileEntry(
+    private fun prepareFileItem(
         file: VirtualFile,
         relativePath: String,
-        language: String,
-        remainingBudget: Long
-    ): BatchEntryResult {
-        if (isBinaryFile(file)) {
-            return BatchEntryResult.Block("File: $relativePath\n")
-        }
-        return when (val read = readFileContentSafely(file, remainingBudget)) {
-            is FileReadResult.Missing -> BatchEntryResult.SkipMissing
-            is FileReadResult.TooLarge -> BatchEntryResult.StopTooLarge
-            is FileReadResult.Binary -> BatchEntryResult.Block("File: $relativePath\n")
-            is FileReadResult.Ok -> BatchEntryResult.Block(formatFileBlock(relativePath, language, read.content))
+        metadataProbeProvider: (VirtualFile) -> FileMetadataProbe
+    ): PreparedItem {
+        return when (val probe = metadataProbeProvider(file)) {
+            is FileMetadataProbe.Binary -> PreparedItem.Ready(ItemResolution.Block("File: $relativePath\n"))
+            is FileMetadataProbe.Missing -> PreparedItem.Ready(ItemResolution.Missing)
+            is FileMetadataProbe.CachedDocument -> PreparedItem.CachedText(probe.text, relativePath)
+            is FileMetadataProbe.NeedsVfsRead -> PreparedItem.UncachedVfs(file, relativePath)
         }
     }
 
-    private fun <T> processBatch(
+    /**
+     * 有界并发滑动窗口处理器：
+     * - 调用方已持有 ReadAction 时自动退化为串行执行，避免等待工作线程造成死锁；
+     * - 同时受 concurrency 数量与预留字节上限约束，避免大文件窗口并发放大内存占用；
+     * - 严格按原始下标顺序提交结果、报告进度、计算 UTF-8 字节预算与 BLOCK_SEPARATOR。
+     */
+    internal fun <T> processItemsWithBoundedConcurrency(
         items: List<T>,
         maxLength: Long,
         indicator: ProgressIndicator?,
+        concurrency: Int = DEFAULT_FILE_READ_CONCURRENCY,
+        executor: ExecutorService = AppExecutorUtil.getAppExecutorService(),
+        readAccessHeld: Boolean = ApplicationManager.getApplication()?.isReadAccessAllowed == true,
         fileNameOf: (T) -> String,
-        formatEntry: (item: T, remainingBudget: Long) -> BatchEntryResult
+        prepareItem: (T) -> PreparedItem,
+        formatTextBlock: (item: T, relativePath: String, content: String) -> String
     ): ProcessResult {
         val formattedContents = mutableListOf<String>()
         var currentLength = 0L
@@ -456,42 +548,202 @@ object MarkdownFormatter {
             indicator.isIndeterminate = false
         }
 
-        for ((index, item) in items.withIndex()) {
-            indicator?.checkCanceled()
-            if (indicator != null && total > 0) {
-                indicator.fraction = (index + 1).toDouble() / total.toDouble()
-                indicator.text2 = "(${index + 1}/$total) ${fileNameOf(item)}"
-            }
+        val effectiveConcurrency = max(1, concurrency)
+        val useAsyncPrefetch = total > 1 && effectiveConcurrency > 1 && !readAccessHeld
+        val aborted = AtomicBoolean(false)
+        val window = HashMap<Int, WindowEntry>(minOf(total, effectiveConcurrency) + 1)
+        var inFlightCount = 0
+        var inFlightReservedBytes = 0L
+        var nextToSchedule = 0
 
-            val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR_BYTE_LENGTH
-            val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
-            if (remaining <= 0L) {
-                stoppedEarly = true
-                break
-            }
+        fun computeBudget(): Long {
+            val sep = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR_BYTE_LENGTH
+            return if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - sep
+        }
 
-            val block = when (val entry = formatEntry(item, remaining)) {
-                is BatchEntryResult.SkipMissing -> {
-                    skippedMissing++
-                    continue
+        fun resolveUncachedSync(item: T, uncached: PreparedItem.UncachedVfs, budget: Long): ItemResolution {
+            val read = readUncachedVfsContent(uncached.file, budget) { aborted.get() || indicator?.isCanceled == true }
+            return when (read) {
+                is FileReadResult.Missing -> ItemResolution.Missing
+                is FileReadResult.TooLarge -> ItemResolution.TooLarge
+                is FileReadResult.Binary -> ItemResolution.Block("File: ${uncached.relativePath}\n")
+                is FileReadResult.Ok -> ItemResolution.Block(formatTextBlock(item, uncached.relativePath, read.content))
+            }
+        }
+
+        fun resolveCached(item: T, text: String, relativePath: String, remaining: Long): ItemResolution {
+            return if (utf8ByteLength(text) > remaining) {
+                ItemResolution.TooLarge
+            } else {
+                ItemResolution.Block(formatTextBlock(item, relativePath, text))
+            }
+        }
+
+        fun addReservedBytes(current: Long, delta: Long): Long {
+            val safeDelta = delta.coerceAtLeast(0L)
+            return if (Long.MAX_VALUE - current < safeDelta) Long.MAX_VALUE else current + safeDelta
+        }
+
+        fun fillWindow(commitIndex: Int) {
+            if (!useAsyncPrefetch || aborted.get() || indicator?.isCanceled == true) {
+                return
+            }
+            val budget = computeBudget()
+            if (budget <= 0L) {
+                return
+            }
+            if (nextToSchedule < commitIndex) {
+                nextToSchedule = commitIndex
+            }
+            while (
+                nextToSchedule < total &&
+                inFlightCount < effectiveConcurrency &&
+                nextToSchedule - commitIndex < effectiveConcurrency
+            ) {
+                if (aborted.get() || indicator?.isCanceled == true) {
+                    return
                 }
-                is BatchEntryResult.StopTooLarge -> {
+                if (inFlightCount > 0 && (inFlightReservedBytes >= budget || inFlightReservedBytes >= MAX_PREFETCH_RESERVED_BYTES)) {
+                    return
+                }
+                val idx = nextToSchedule
+                val item = items[idx]
+                when (val prepared = prepareItem(item)) {
+                    is PreparedItem.Ready -> {
+                        nextToSchedule++
+                        window[idx] = WindowEntry.Resolved(prepared.resolution)
+                    }
+                    is PreparedItem.CachedText -> {
+                        nextToSchedule++
+                        window[idx] = WindowEntry.CachedText(prepared.text, prepared.relativePath)
+                    }
+                    is PreparedItem.UncachedVfs -> {
+                        val reservedBytes = if (prepared.file.isValid) prepared.file.length.coerceAtLeast(0L) else 0L
+                        val projected = addReservedBytes(inFlightReservedBytes, reservedBytes)
+                        if (inFlightCount > 0 && (projected > budget || projected > MAX_PREFETCH_RESERVED_BYTES)) {
+                            return
+                        }
+                        nextToSchedule++
+                        val remainingTaskBudget = if (budget == Long.MAX_VALUE) Long.MAX_VALUE else budget
+                        try {
+                            val future = executor.submit(Callable {
+                                resolveUncachedSync(item, prepared, remainingTaskBudget)
+                            })
+                            window[idx] = WindowEntry.Pending(future, reservedBytes)
+                            inFlightCount++
+                            inFlightReservedBytes = projected
+                        } catch (_: RejectedExecutionException) {
+                            window[idx] = WindowEntry.Resolved(resolveUncachedSync(item, prepared, remainingTaskBudget))
+                        }
+                    }
+                }
+            }
+        }
+
+        fun awaitFuture(future: Future<ItemResolution>): ItemResolution {
+            while (true) {
+                try {
+                    return if (indicator != null) {
+                        future.get(CANCEL_POLL_INTERVAL_MS, TimeUnit.MILLISECONDS)
+                    } else {
+                        future.get()
+                    }
+                } catch (_: TimeoutException) {
+                    indicator?.checkCanceled()
+                } catch (ex: ExecutionException) {
+                    when (val cause = ex.cause) {
+                        is ProcessCanceledException -> throw cause
+                        is Error -> throw cause
+                        is RuntimeException -> throw cause
+                        else -> throw RuntimeException(cause ?: ex)
+                    }
+                } catch (_: CancellationException) {
+                    indicator?.checkCanceled()
+                    throw ProcessCanceledException()
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    indicator?.checkCanceled()
+                    throw ProcessCanceledException()
+                }
+            }
+        }
+
+        try {
+            for ((index, item) in items.withIndex()) {
+                indicator?.checkCanceled()
+                if (indicator != null && total > 0) {
+                    indicator.fraction = (index + 1).toDouble() / total.toDouble()
+                    indicator.text2 = "(${index + 1}/$total) ${fileNameOf(item)}"
+                }
+
+                val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR_BYTE_LENGTH
+                val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
+                if (remaining <= 0L) {
                     stoppedEarly = true
                     break
                 }
-                is BatchEntryResult.Block -> entry.content
-            }
 
-            val blockByteLength = utf8ByteLength(block)
-            if (blockByteLength > remaining) {
-                stoppedEarly = true
-                break
+                if (useAsyncPrefetch) {
+                    fillWindow(index)
+                }
+
+                val entry = window.remove(index)
+                val resolution = when (entry) {
+                    is WindowEntry.Pending -> {
+                        inFlightCount--
+                        inFlightReservedBytes = (inFlightReservedBytes - entry.reservedBytes).coerceAtLeast(0L)
+                        awaitFuture(entry.future)
+                    }
+                    is WindowEntry.Resolved -> entry.resolution
+                    is WindowEntry.CachedText -> resolveCached(item, entry.text, entry.relativePath, remaining)
+                    null -> {
+                        when (val prepared = prepareItem(item)) {
+                            is PreparedItem.Ready -> prepared.resolution
+                            is PreparedItem.CachedText -> resolveCached(item, prepared.text, prepared.relativePath, remaining)
+                            is PreparedItem.UncachedVfs -> resolveUncachedSync(item, prepared, remaining)
+                        }
+                    }
+                }
+
+                indicator?.checkCanceled()
+
+                when (resolution) {
+                    is ItemResolution.Missing -> {
+                        skippedMissing++
+                        if (useAsyncPrefetch && inFlightCount > 0) {
+                            fillWindow(index + 1)
+                        }
+                        continue
+                    }
+                    is ItemResolution.TooLarge -> {
+                        stoppedEarly = true
+                        break
+                    }
+                    is ItemResolution.Block -> {
+                        val blockByteLength = utf8ByteLength(resolution.block)
+                        if (blockByteLength > remaining) {
+                            stoppedEarly = true
+                            break
+                        }
+                        if (firstProcessedFileName == null) {
+                            firstProcessedFileName = fileNameOf(item)
+                        }
+                        formattedContents.add(resolution.block)
+                        currentLength += separatorLen + blockByteLength
+                        if (useAsyncPrefetch && inFlightCount > 0) {
+                            fillWindow(index + 1)
+                        }
+                    }
+                }
             }
-            if (firstProcessedFileName == null) {
-                firstProcessedFileName = fileNameOf(item)
+        } finally {
+            aborted.set(true)
+            for (entry in window.values) {
+                if (entry is WindowEntry.Pending) {
+                    entry.future.cancel(true)
+                }
             }
-            formattedContents.add(block)
-            currentLength += separatorLen + blockByteLength
+            window.clear()
         }
 
         val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
@@ -522,24 +774,35 @@ object MarkdownFormatter {
         maxLength: Long = BlockClipSettings.getCurrentMaxLength(),
         indicator: ProgressIndicator? = null
     ): ProcessResult {
-        return processBatch(files, maxLength, indicator, { it.name }) { file, remaining ->
-            formatFileEntry(file, getRelativePath(file, project), getLanguage(file), remaining)
-        }
+        return processItemsWithBoundedConcurrency(
+            items = files,
+            maxLength = maxLength,
+            indicator = indicator,
+            fileNameOf = { it.name },
+            prepareItem = { file ->
+                prepareFileItem(file, getRelativePath(file, project), ::inspectFileMetadata)
+            },
+            formatTextBlock = { file, relativePath, content ->
+                formatFileBlock(relativePath, getLanguage(file), content)
+            }
+        )
     }
 
     fun formatClipItem(item: ClipItem, project: Project?): String {
         val relativePath = item.relativePath.ifEmpty { getRelativePath(item.file, project) }
-        if (!item.isSnippet && isBinaryFile(item.file)) {
-            return "File: $relativePath\n"
-        }
-
         val fileContent = if (item.isSnippet) {
             item.snippetContent ?: ""
         } else {
-            when (val read = readFileContentSafely(item.file, BlockClipSettings.getCurrentMaxLength())) {
-                is FileReadResult.Binary -> return "File: $relativePath\n"
-                is FileReadResult.Ok -> read.content
-                else -> ""
+            val maxLength = BlockClipSettings.getCurrentMaxLength()
+            when (val probe = inspectFileMetadata(item.file)) {
+                is FileMetadataProbe.Binary -> return "File: $relativePath\n"
+                is FileMetadataProbe.Missing -> ""
+                is FileMetadataProbe.CachedDocument -> if (utf8ByteLength(probe.text) > maxLength) "" else probe.text
+                is FileMetadataProbe.NeedsVfsRead -> when (val read = readUncachedVfsContent(item.file, maxLength)) {
+                    is FileReadResult.Binary -> return "File: $relativePath\n"
+                    is FileReadResult.Ok -> read.content
+                    else -> ""
+                }
             }
         }
 
@@ -552,13 +815,26 @@ object MarkdownFormatter {
         maxLength: Long = BlockClipSettings.getCurrentMaxLength(),
         indicator: ProgressIndicator? = null
     ): ProcessResult {
-        return processBatch(items, maxLength, indicator, { it.file.name }) { item, remaining ->
-            val relativePath = item.relativePath.ifEmpty { getRelativePath(item.file, project) }
-            if (item.isSnippet) {
-                BatchEntryResult.Block(formatFileBlock(relativePath, item.language, item.snippetContent ?: "", item.lineRange))
-            } else {
-                formatFileEntry(item.file, relativePath, item.language, remaining)
+        return processItemsWithBoundedConcurrency(
+            items = items,
+            maxLength = maxLength,
+            indicator = indicator,
+            fileNameOf = { it.file.name },
+            prepareItem = { item ->
+                val relativePath = item.relativePath.ifEmpty { getRelativePath(item.file, project) }
+                if (item.isSnippet) {
+                    PreparedItem.Ready(
+                        ItemResolution.Block(
+                            formatFileBlock(relativePath, item.language, item.snippetContent ?: "", item.lineRange)
+                        )
+                    )
+                } else {
+                    prepareFileItem(item.file, relativePath, ::inspectFileMetadata)
+                }
+            },
+            formatTextBlock = { item, relativePath, content ->
+                formatFileBlock(relativePath, item.language, content)
             }
-        }
+        )
     }
 }
