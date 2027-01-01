@@ -1,4 +1,9 @@
-import { processItemsWithBoundedConcurrency } from './fileReader'
+import {
+  mapFileReadResultToItemResolution,
+  type ProcessItemsResult,
+  processItemsWithBoundedConcurrency,
+  type SharedFileReadResult
+} from './fileReader'
 import { formatFileBlock, isBinaryFile, MAX_CONTENT_LENGTH, normalizePathKey } from './formatter'
 
 export interface StackEntry {
@@ -13,20 +18,9 @@ export interface StackEntry {
   addedAt: number
 }
 
-export type FileReadResult =
-  | { status: 'ok'; content: string }
-  | { status: 'binary' }
-  | { status: 'missing' }
-  | { status: 'too_large' }
+export type FileReadResult = SharedFileReadResult
 
-export interface FormatAllResult {
-  content: string
-  processedCount: number
-  stoppedEarly: boolean
-  skippedMissingCount: number
-  firstProcessedPath?: string
-  cancelled?: boolean
-}
+export type FormatAllResult = ProcessItemsResult
 
 export interface FormatAllOptions<T> {
   isCancelled?: () => boolean
@@ -187,17 +181,9 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
       },
       readAsync: async (item, remainingBudget) => {
         const readResult = await readFileContent(item, remainingBudget)
-        if (readResult.status === 'missing') {
-          return { status: 'missing' }
-        }
-        if (readResult.status === 'too_large') {
-          return { status: 'too_large' }
-        }
-        const block =
-          readResult.status === 'binary'
-            ? `File: ${item.relativePath}\n`
-            : formatFileBlock(item.relativePath, item.language, readResult.content, item.lineRange)
-        return { status: 'block', block }
+        return mapFileReadResultToItemResolution(readResult, item.relativePath, (content) =>
+          formatFileBlock(item.relativePath, item.language, content, item.lineRange)
+        )
       }
     })
   }

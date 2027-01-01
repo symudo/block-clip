@@ -29,6 +29,23 @@ export interface FileReadAdapter<TFile> {
 
 export type ItemResolution = { status: 'block'; block: string } | { status: 'missing' } | { status: 'too_large' }
 
+export function mapFileReadResultToItemResolution(
+  readResult: SharedFileReadResult,
+  relativePath: string,
+  formatTextBlock: (content: string, languageId?: string) => string
+): ItemResolution {
+  if (readResult.status === 'missing') {
+    return { status: 'missing' }
+  }
+  if (readResult.status === 'too_large') {
+    return { status: 'too_large' }
+  }
+  if (readResult.status === 'binary') {
+    return { status: 'block', block: `File: ${relativePath}\n` }
+  }
+  return { status: 'block', block: formatTextBlock(readResult.content, readResult.languageId) }
+}
+
 export interface ProcessItemsResult {
   content: string
   processedCount: number
@@ -210,6 +227,16 @@ export async function processItemsWithBoundedConcurrency<T>(
     }
   }
 
+  const resolveAsyncWithWindow = async (index: number, item: T, remaining: number): Promise<ItemResolution> => {
+    fillWindow(index)
+    const pending = inFlight.get(index)
+    if (pending) {
+      inFlight.delete(index)
+      return pending
+    }
+    return readAsync(item, remaining)
+  }
+
   for (let i = 0; i < total; i++) {
     if (isCancelled?.()) {
       return cancelledResult()
@@ -236,27 +263,13 @@ export async function processItemsWithBoundedConcurrency<T>(
     } else if (resolveSync) {
       resolution = resolveSync(item, remaining)
       if (resolution === undefined) {
-        fillWindow(i)
-        const pending = inFlight.get(i)
-        if (pending) {
-          inFlight.delete(i)
-          resolution = await pending
-        } else {
-          resolution = await readAsync(item, remaining)
-        }
+        resolution = await resolveAsyncWithWindow(i, item, remaining)
         if (isCancelled?.()) {
           return cancelledResult()
         }
       }
     } else {
-      fillWindow(i)
-      const pending = inFlight.get(i)
-      if (pending) {
-        inFlight.delete(i)
-        resolution = await pending
-      } else {
-        resolution = await readAsync(item, remaining)
-      }
+      resolution = await resolveAsyncWithWindow(i, item, remaining)
       if (isCancelled?.()) {
         return cancelledResult()
       }
