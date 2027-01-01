@@ -589,4 +589,104 @@ describe('ClipStackStore', () => {
       ['new-1']
     )
   })
+
+  it('tracks totalEstimatedTokens across add, deduplicate-replace, pop, remove, and clear', () => {
+    const store = new ClipStackStore()
+    assert.strictEqual(store.totalEstimatedTokens(), 0)
+
+    store.addItem({
+      id: '/proj/a.ts',
+      fsPath: '/proj/a.ts',
+      relativePath: 'a.ts',
+      language: 'typescript',
+      isSnippet: false,
+      previewText: 'Whole file',
+      addedAt: 1,
+      estimatedTokens: 120
+    })
+    assert.strictEqual(store.totalEstimatedTokens(), 120)
+
+    store.addItem({
+      id: '/proj/a.ts',
+      fsPath: '/proj/a.ts',
+      relativePath: 'a.ts',
+      language: 'typescript',
+      isSnippet: false,
+      previewText: 'Whole file updated',
+      addedAt: 2,
+      estimatedTokens: 250
+    })
+    assert.strictEqual(store.count(), 1)
+    assert.strictEqual(store.totalEstimatedTokens(), 250)
+
+    store.addItem({
+      id: '/proj/legacy.ts',
+      fsPath: '/proj/legacy.ts',
+      relativePath: 'legacy.ts',
+      language: 'typescript',
+      isSnippet: false,
+      previewText: 'Whole file',
+      addedAt: 3
+    })
+    assert.strictEqual(store.totalEstimatedTokens(), 250)
+
+    store.addItems([
+      {
+        id: '/proj/b.ts',
+        fsPath: '/proj/dir/b.ts',
+        relativePath: 'dir/b.ts',
+        language: 'typescript',
+        isSnippet: false,
+        previewText: 'Whole file',
+        addedAt: 4,
+        estimatedTokens: 300
+      },
+      {
+        id: '/proj/b.ts-updated',
+        fsPath: '/proj/dir/b.ts',
+        relativePath: 'dir/b.ts',
+        language: 'typescript',
+        isSnippet: false,
+        previewText: 'Whole file',
+        addedAt: 5,
+        estimatedTokens: 400
+      },
+      {
+        id: 'snippet-1',
+        fsPath: '/proj/a.ts',
+        relativePath: 'a.ts',
+        language: 'typescript',
+        isSnippet: true,
+        lineRange: 'lines 1-5',
+        snippetContent: 'const x = 1;',
+        previewText: 'const x = 1;',
+        addedAt: 6,
+        estimatedTokens: 50
+      }
+    ])
+    assert.strictEqual(store.totalEstimatedTokens(), 700)
+
+    store.popItem()
+    assert.strictEqual(store.totalEstimatedTokens(), 650)
+
+    store.removeByDirectory('/proj/dir')
+    assert.strictEqual(store.totalEstimatedTokens(), 250)
+
+    store.removeById('/proj/a.ts')
+    assert.strictEqual(store.totalEstimatedTokens(), 0)
+
+    store.addItem({
+      id: 'c',
+      fsPath: '/proj/c.ts',
+      relativePath: 'c.ts',
+      language: 'typescript',
+      isSnippet: false,
+      previewText: 'c',
+      addedAt: 7,
+      estimatedTokens: 999
+    })
+    assert.strictEqual(store.totalEstimatedTokens(), 999)
+    store.clear()
+    assert.strictEqual(store.totalEstimatedTokens(), 0)
+  })
 })

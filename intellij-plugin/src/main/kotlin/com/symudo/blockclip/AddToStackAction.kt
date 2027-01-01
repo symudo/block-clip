@@ -4,6 +4,10 @@ import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.fileTypes.UnknownFileType
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
@@ -49,7 +53,7 @@ class AddToStackAction : AnAction(), DumbAware {
         }
 
         val hasDirectory = targets.any { it.isDirectory }
-        if (hasDirectory) {
+        if (hasDirectory || targets.size > 1) {
             ProgressManager.getInstance().run(object : Task.Backgroundable(
                 project,
                 BlockClipBundle.message("progress.adding.to.stack"),
@@ -59,7 +63,11 @@ class AddToStackAction : AnAction(), DumbAware {
                     indicator.isIndeterminate = true
                     try {
                         val projectBaseDir = project.basePath?.let { File(it) }
-                        val collected = GitIgnoreFilter.collectFilesFromTargets(targets, projectBaseDir, indicator, project)
+                        val collected = if (hasDirectory) {
+                            GitIgnoreFilter.collectFilesFromTargets(targets, projectBaseDir, indicator, project)
+                        } else {
+                            GitIgnoreFilter.deduplicateFiles(targets.filter { !it.isDirectory && it.isValid })
+                        }
                         indicator.checkCanceled()
                         if (project.isDisposed) return
                         addFilesToStack(project, stackService, collected)
@@ -90,13 +98,16 @@ class AddToStackAction : AnAction(), DumbAware {
         }
 
         val wholeFileLabel = BlockClipBundle.message("label.whole.file")
-        val itemsToAdd = files.map { file ->
+        val relativePaths = files.map { MarkdownFormatter.getRelativePath(it, project) }
+        val estimatedCounts = estimateWholeFileTokensBatch(files, relativePaths)
+        val itemsToAdd = files.mapIndexed { idx, file ->
             ClipItem(
                 file = file,
-                relativePath = MarkdownFormatter.getRelativePath(file, project),
+                relativePath = relativePaths[idx],
                 language = MarkdownFormatter.getLanguage(file),
                 isSnippet = false,
-                previewText = wholeFileLabel
+                previewText = wholeFileLabel,
+                estimatedTokens = estimatedCounts[idx]
             )
         }
         val addedUniqueCount = stackService.addItems(itemsToAdd)
@@ -106,5 +117,78 @@ class AddToStackAction : AnAction(), DumbAware {
             BlockClipBundle.message("notification.stack.added.files", addedUniqueCount, stackService.count()),
             NotificationType.INFORMATION
         )
+    }
+
+    private fun estimateWholeFileTokensBatch(files: List<VirtualFile>, relativePaths: List<String>): IntArray {
+        val result = IntArray(files.size)
+        val needsProbeIndices = ArrayList<Int>(files.size)
+        for (i in files.indices) {
+            val file = files[i]
+            if (!file.isValid) {
+                result[i] = 0
+                continue
+            }
+            if (MarkdownFormatter.hasBinaryExtension(file)) {
+                result[i] = MarkdownFormatter.estimateTokens("File: ${relativePaths[i]}\n")
+            } else {
+                needsProbeIndices.add(i)
+            }
+        }
+        if (needsProbeIndices.isEmpty()) {
+            return result
+        }
+
+        val app = ApplicationManager.getApplication()
+        val needsFileLengthIndices = ArrayList<Int>()
+        if (app != null) {
+            try {
+                ReadAction.compute<Unit, Throwable> {
+                    val fdm = FileDocumentManager.getInstance()
+                    for (idx in needsProbeIndices) {
+                        val file = files[idx]
+                        if (!file.isValid) {
+                            result[idx] = 0
+                            continue
+                        }
+                        val fileType = file.fileType
+                        if (fileType !== UnknownFileType.INSTANCE && fileType.isBinary) {
+                            result[idx] = MarkdownFormatter.estimateTokens("File: ${relativePaths[idx]}\n")
+                            continue
+                        }
+                        val doc = fdm.getCachedDocument(file)
+                        if (doc != null && !fdm.isPartialPreviewOfALargeFile(doc)) {
+                            val textLen = doc.textLength
+                            result[idx] = if (textLen <= MAX_CACHED_DOC_TOKEN_SAMPLE_CHARS) {
+                                MarkdownFormatter.estimateTokens(doc.text)
+                            } else {
+                                MarkdownFormatter.estimateTokensFromBytes(textLen.toLong())
+                            }
+                        } else {
+                            needsFileLengthIndices.add(idx)
+                        }
+                    }
+                }
+            } catch (ex: Exception) {
+                if (ex is ProcessCanceledException) throw ex
+                needsFileLengthIndices.addAll(needsProbeIndices.filter { result[it] == 0 })
+            }
+        } else {
+            needsFileLengthIndices.addAll(needsProbeIndices)
+        }
+
+        for (idx in needsFileLengthIndices) {
+            val file = files[idx]
+            result[idx] = try {
+                if (!file.isValid) 0 else MarkdownFormatter.estimateTokensFromBytes(file.length)
+            } catch (ex: Exception) {
+                if (ex is ProcessCanceledException) throw ex
+                0
+            }
+        }
+        return result
+    }
+
+    companion object {
+        private const val MAX_CACHED_DOC_TOKEN_SAMPLE_CHARS = 256 * 1024
     }
 }

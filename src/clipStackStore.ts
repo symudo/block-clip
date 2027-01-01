@@ -16,6 +16,7 @@ export interface StackEntry {
   snippetContent?: string
   previewText: string
   addedAt: number
+  estimatedTokens?: number
 }
 
 export type FileReadResult = SharedFileReadResult
@@ -150,6 +151,20 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
 
   public count(): number {
     return this.items.length
+  }
+
+  public totalEstimatedTokens(): number {
+    let total = 0
+    for (const item of this.items) {
+      if (
+        typeof item.estimatedTokens === 'number' &&
+        Number.isFinite(item.estimatedTokens) &&
+        item.estimatedTokens > 0
+      ) {
+        total += item.estimatedTokens
+      }
+    }
+    return total
   }
 
   public async formatAll(

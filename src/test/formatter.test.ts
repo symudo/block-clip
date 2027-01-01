@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import {
   DEFAULT_MAX_CONTENT_SIZE_MB,
   estimateTokens,
+  estimateTokensFromBytes,
   formatBytes,
   formatFileBlock,
   formatLineRange,
@@ -92,6 +93,15 @@ describe('Formatter & Helpers', () => {
     assert.ok(estimateTokens('你好世界测试代码') >= 5)
 
     assert.strictEqual(formatBytes(512), '512 B')
+    assert.strictEqual(estimateTokensFromBytes(0), 0)
+    assert.strictEqual(estimateTokensFromBytes(-10), 0)
+    assert.strictEqual(estimateTokensFromBytes(Number.NaN), 0)
+    assert.strictEqual(estimateTokensFromBytes(Number.POSITIVE_INFINITY), 0)
+    assert.strictEqual(estimateTokensFromBytes(1), 1)
+    assert.strictEqual(estimateTokensFromBytes(4), 1)
+    assert.strictEqual(estimateTokensFromBytes(5), 2)
+    assert.strictEqual(estimateTokensFromBytes(400), 100)
+    assert.strictEqual(estimateTokensFromBytes(4001), 1001)
     assert.strictEqual(formatBytes(2048), '2.0 KB')
     assert.strictEqual(formatBytes(2 * 1024 * 1024), '2.00 MB')
 

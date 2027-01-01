@@ -578,4 +578,64 @@ class ClipStackTest {
         assertNull(step.getSeparatorAbove(entries[2]))
         assertNotNull(step.getSeparatorAbove(entries[3]))
     }
+
+    @Test
+    fun testClipStackServiceTotalEstimatedTokensLifecycle() {
+        val service = ClipStackService(createDummyProject())
+        assertEquals(0, service.totalEstimatedTokens())
+
+        val fileA = DummyVirtualFile("A.kt")
+        val fileB = DummyVirtualFile("B.kt")
+        val fileC = DummyVirtualFile("C.kt")
+
+        service.addItem(
+            ClipItem(id = "a1", file = fileA, relativePath = "A.kt", language = "kotlin", isSnippet = false, estimatedTokens = 120)
+        )
+        assertEquals(120, service.totalEstimatedTokens())
+
+        service.addItem(
+            ClipItem(id = "a2", file = fileA, relativePath = "A.kt", language = "kotlin", isSnippet = false, estimatedTokens = 250)
+        )
+        assertEquals(1, service.count())
+        assertEquals(250, service.totalEstimatedTokens())
+
+        service.addItems(
+            listOf(
+                ClipItem(id = "b1", file = fileB, relativePath = "B.kt", language = "kotlin", isSnippet = false, estimatedTokens = 300),
+                ClipItem(id = "b2", file = fileB, relativePath = "B.kt", language = "kotlin", isSnippet = false, estimatedTokens = 400),
+                ClipItem(id = "c-default", file = fileC, relativePath = "C.kt", language = "kotlin", isSnippet = false),
+                ClipItem(
+                    id = "s1",
+                    file = fileA,
+                    relativePath = "A.kt",
+                    language = "kotlin",
+                    isSnippet = true,
+                    lineRange = "lines 1-5",
+                    snippetContent = "val x = 1",
+                    estimatedTokens = 50
+                )
+            )
+        )
+        assertEquals(700, service.totalEstimatedTokens())
+
+        service.popItem()
+        assertEquals(650, service.totalEstimatedTokens())
+
+        assertTrue(service.removeById("a2"))
+        assertEquals(400, service.totalEstimatedTokens())
+
+        assertEquals(1, service.removeByFile(fileB))
+        assertEquals(0, service.totalEstimatedTokens())
+
+        service.addItem(
+            ClipItem(id = "max1", file = fileA, relativePath = "A.kt", language = "kotlin", isSnippet = true, estimatedTokens = Int.MAX_VALUE - 10)
+        )
+        service.addItem(
+            ClipItem(id = "max2", file = fileB, relativePath = "B.kt", language = "kotlin", isSnippet = true, estimatedTokens = 100)
+        )
+        assertEquals(Int.MAX_VALUE, service.totalEstimatedTokens())
+
+        service.clear()
+        assertEquals(0, service.totalEstimatedTokens())
+    }
 }

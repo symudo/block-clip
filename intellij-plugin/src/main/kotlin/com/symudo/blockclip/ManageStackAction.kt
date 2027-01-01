@@ -62,7 +62,9 @@ class ManageStackAction : AnAction(), DumbAware {
 
             items.forEachIndexed { index, item ->
                 val tag = if (item.isSnippet) "(${item.lineRange})" else "(${BlockClipBundle.message("label.whole.file")})"
-                entries.add(PopupEntry("${index + 1}. ${item.relativePath} $tag - ${item.previewText}", item))
+                val itemTokenLabel = MarkdownFormatter.formatTokenCount(item.estimatedTokens)
+                val desc = if (item.previewText.isNotBlank()) "$itemTokenLabel · ${item.previewText}" else itemTokenLabel
+                entries.add(PopupEntry("${index + 1}. ${item.relativePath} $tag · $desc", item))
             }
 
             entries.add(PopupEntry(BlockClipBundle.message("action.ClearStack.text"), null, "clear"))
@@ -76,9 +78,10 @@ class ManageStackAction : AnAction(), DumbAware {
         ): BaseListPopupStep<PopupEntry> {
             val entries = buildPopupEntries(items)
             val firstItemEntry = entries.firstOrNull { it.item != null }
+            val totalTokensLabel = MarkdownFormatter.formatTokenCount(stackService.totalEstimatedTokens())
 
             return object : BaseListPopupStep<PopupEntry>(
-                BlockClipBundle.message("title.manage.stack", items.size),
+                BlockClipBundle.message("title.manage.stack", items.size, totalTokensLabel),
                 entries
             ) {
                 override fun getTextFor(value: PopupEntry): String = value.title

@@ -135,7 +135,7 @@ object MarkdownFormatter {
         return normalizePathKey(filePath, caseInsensitive).startsWith(dirPrefix)
     }
 
-    private fun hasBinaryExtension(file: VirtualFile): Boolean {
+    internal fun hasBinaryExtension(file: VirtualFile): Boolean {
         val extension = file.extension?.lowercase(Locale.ROOT)
         return extension != null && binaryExtensions.contains(extension)
     }
@@ -272,6 +272,16 @@ object MarkdownFormatter {
             }
         }
         return max(1, ceil(asciiCount / 4.0 + nonAsciiCount / 1.5).toInt())
+    }
+
+    /**
+     * 基于文件字节数的轻量级 Token 粗略估算（不读取文件内容）：
+     * 非正字节数返回 0，正字节数按 ceil(bytes / 4) 估算且最小为 1，上限钳位至 Int.MAX_VALUE。
+     */
+    fun estimateTokensFromBytes(bytes: Long): Int {
+        if (bytes <= 0L) return 0
+        val estimated = (bytes - 1L) / 4L + 1L
+        return estimated.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }
 
     fun formatBytes(bytes: Long): String {

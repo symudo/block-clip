@@ -12,9 +12,12 @@ import {
 } from './fileReader'
 import {
   DEFAULT_MAX_CONTENT_SIZE_MB,
+  estimateTokens,
+  estimateTokensFromBytes,
   formatFileBlock,
   formatLineRange,
   formatStats,
+  formatTokenCount,
   getLanguage,
   isBinaryFile,
   isSensitiveFile,
@@ -915,7 +918,8 @@ export function activate(context: vscode.ExtensionContext) {
         lineRange,
         snippetContent: snippetText,
         previewText: preview,
-        addedAt: Date.now()
+        addedAt: Date.now(),
+        estimatedTokens: estimateTokens(snippetText)
       })
 
       vscode.window.showInformationMessage(
@@ -966,21 +970,46 @@ export function activate(context: vscode.ExtensionContext) {
 
       const now = Date.now()
       const wholeFilePreview = vscode.l10n.t('Whole file content')
-      const itemsToAdd = fileUris.map((uri) => {
-        const relPath = getRelativePath(uri)
-        const openDoc = findOpenDocument(uri)
-        const lang = getLanguage(uri.fsPath, openDoc?.languageId)
-        return {
-          id: normalizePathKey(uri.fsPath),
-          uri,
-          fsPath: uri.fsPath,
-          relativePath: relPath,
-          language: lang,
-          isSnippet: false,
-          previewText: wholeFilePreview,
-          addedAt: now
-        }
-      })
+      const MAX_OPEN_DOC_TOKEN_SAMPLE_CHARS = 256 * 1024
+      const statLimiter = createConcurrencyLimiter(DEFAULT_FILE_READ_CONCURRENCY)
+      const itemsToAdd = await Promise.all(
+        fileUris.map((uri) =>
+          statLimiter.run(async () => {
+            const relPath = getRelativePath(uri)
+            const openDoc = findOpenDocument(uri)
+            const lang = getLanguage(uri.fsPath, openDoc?.languageId)
+            let estimatedTokens = 0
+            if (isBinaryFile(uri.fsPath)) {
+              estimatedTokens = estimateTokens(`File: ${relPath}\n`)
+            } else if (openDoc) {
+              const approxEndOffset = openDoc.offsetAt(openDoc.lineAt(Math.max(0, openDoc.lineCount - 1)).range.end)
+              if (approxEndOffset <= MAX_OPEN_DOC_TOKEN_SAMPLE_CHARS) {
+                estimatedTokens = estimateTokens(openDoc.getText())
+              } else {
+                estimatedTokens = estimateTokensFromBytes(approxEndOffset)
+              }
+            } else if (uri.scheme !== 'untitled') {
+              try {
+                const stat = await vscode.workspace.fs.stat(uri)
+                estimatedTokens = estimateTokensFromBytes(stat.size)
+              } catch {
+                estimatedTokens = 0
+              }
+            }
+            return {
+              id: normalizePathKey(uri.fsPath),
+              uri,
+              fsPath: uri.fsPath,
+              relativePath: relPath,
+              language: lang,
+              isSnippet: false,
+              previewText: wholeFilePreview,
+              addedAt: now,
+              estimatedTokens
+            }
+          })
+        )
+      )
       const addedUniqueCount = stackManager.addItems(itemsToAdd)
 
       vscode.window.showInformationMessage(
@@ -1202,10 +1231,11 @@ export function activate(context: vscode.ExtensionContext) {
       action?: 'copy' | 'clear'
     }
 
+    const totalTokensLabel = formatTokenCount(stackManager.totalEstimatedTokens())
     const qpItems: StackQuickPickItem[] = [
       {
         label: `$(copy) ${vscode.l10n.t('Copy All Stack Content to Clipboard')}`,
-        description: vscode.l10n.t('{0} item(s) in stack', items.length),
+        description: vscode.l10n.t('{0} item(s) in stack · {1}', items.length, totalTokensLabel),
         action: 'copy'
       },
       {
@@ -1216,9 +1246,10 @@ export function activate(context: vscode.ExtensionContext) {
 
     items.forEach((item, index) => {
       const tag = item.isSnippet ? `(${item.lineRange})` : `(${vscode.l10n.t('Whole file')})`
+      const itemTokenLabel = formatTokenCount(item.estimatedTokens ?? 0)
       qpItems.push({
         label: `${index + 1}. $(file-code) ${item.relativePath} ${tag}`,
-        description: item.previewText,
+        description: item.previewText ? `${itemTokenLabel} · ${item.previewText}` : itemTokenLabel,
         clipId: item.id,
         buttons: [
           {
@@ -1241,7 +1272,7 @@ export function activate(context: vscode.ExtensionContext) {
     )
 
     const qp = vscode.window.createQuickPick<StackQuickPickItem>()
-    qp.title = vscode.l10n.t('Clip Stack Manager ({0} items)', items.length)
+    qp.title = vscode.l10n.t('Clip Stack Manager ({0} items, {1})', items.length, totalTokensLabel)
     qp.placeholder = vscode.l10n.t('Select an item to view, or click the trash button to delete it')
     qp.items = qpItems
 

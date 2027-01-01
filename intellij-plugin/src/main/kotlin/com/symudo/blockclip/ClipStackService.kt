@@ -168,6 +168,18 @@ class ClipStackService(private val project: Project) {
         return items.size
     }
 
+    @Synchronized
+    fun totalEstimatedTokens(): Int {
+        var sum = 0L
+        for (item in items) {
+            sum += item.estimatedTokens.coerceAtLeast(0).toLong()
+            if (sum >= Int.MAX_VALUE.toLong()) {
+                return Int.MAX_VALUE
+            }
+        }
+        return sum.toInt()
+    }
+
     fun formatAll(
         maxLength: Long = BlockClipSettings.getCurrentMaxLength(),
         indicator: ProgressIndicator? = null
