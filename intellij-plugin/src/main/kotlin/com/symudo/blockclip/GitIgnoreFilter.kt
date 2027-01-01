@@ -134,7 +134,8 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                     val rawLine = reader.readLine() ?: break
                     linesRead++
                     if (rawLine.length > MAX_LINE_LENGTH) continue
-                    val line = rawLine.trimStart('\uFEFF').trim()
+                    val withoutBom = if (linesRead == 1) rawLine.removePrefix("\uFEFF") else rawLine
+                    val line = stripUnescapedTrailingSpaces(withoutBom)
                     if (line.isNotEmpty() && !line.startsWith("#")) {
                         if (addRule(line)) {
                             rulesLoaded++
@@ -149,14 +150,32 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         return loadedAny
     }
 
+    private fun isEscapedAt(text: String, index: Int): Boolean {
+        var backslashes = 0
+        var idx = index - 1
+        while (idx >= 0 && text[idx] == '\\') {
+            backslashes++
+            idx--
+        }
+        return backslashes % 2 == 1
+    }
+
+    private fun stripUnescapedTrailingSpaces(line: String): String {
+        var end = line.length
+        while (end > 0 && line[end - 1] == ' ' && !isEscapedAt(line, end - 1)) {
+            end--
+        }
+        return if (end == line.length) line else line.substring(0, end)
+    }
+
     private fun addRule(rawRule: String): Boolean {
         if (rawRule.length > MAX_LINE_LENGTH) return false
-        var pattern = rawRule.replace('\\', '/')
+        var pattern = rawRule
         val isNegation = pattern.startsWith("!")
         if (isNegation) {
-            pattern = pattern.substring(1).trim()
+            pattern = pattern.substring(1)
         }
-        val isDirectoryOnly = pattern.endsWith("/")
+        val isDirectoryOnly = pattern.endsWith("/") && !isEscapedAt(pattern, pattern.lastIndex)
         if (isDirectoryOnly) {
             pattern = pattern.removeSuffix("/")
         }
@@ -171,20 +190,25 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         val startsWithSlash = pattern.startsWith("/")
         val cleanPattern = if (startsWithSlash) pattern.substring(1) else pattern
         if (cleanPattern.isEmpty()) return null
-        val hasInternalSlash = cleanPattern.contains('/')
-        // gitignore 规范：含斜杠（除尾部斜杠外）的模式锚定在当前 .gitignore 所在目录根
-        val anchored = startsWithSlash || hasInternalSlash
 
         val tokenOps = ArrayList<Byte>(cleanPattern.length)
         val tokenChars = ArrayList<Char>(cleanPattern.length)
+        var hasInternalSlash = false
 
         var i = 0
         while (i < cleanPattern.length) {
             val c = cleanPattern[i]
             when (c) {
+                '\\' -> {
+                    if (i + 1 >= cleanPattern.length) return null
+                    tokenOps.add(OP_LITERAL)
+                    tokenChars.add(cleanPattern[i + 1])
+                    i++
+                }
                 '*' -> {
                     if (i + 1 < cleanPattern.length && cleanPattern[i + 1] == '*') {
                         if (i + 2 < cleanPattern.length && cleanPattern[i + 2] == '/') {
+                            hasInternalSlash = true
                             // **/ 同时匹配根目录（零层目录）与任意深层目录；折叠连续 **/ 或 ** 后的 **/
                             val prev = tokenOps.lastOrNull()
                             if (prev != TOKEN_DOUBLE_STAR_SLASH && prev != OP_DOUBLE_STAR) {
@@ -220,12 +244,18 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                     tokenChars.add('\u0000')
                 }
                 else -> {
+                    if (c == '/') {
+                        hasInternalSlash = true
+                    }
                     tokenOps.add(OP_LITERAL)
                     tokenChars.add(c)
                 }
             }
             i++
         }
+
+        // gitignore 规范：含未转义斜杠（除尾部斜杠外）的模式锚定在当前 .gitignore 所在目录根
+        val anchored = startsWithSlash || hasInternalSlash
 
         var wildcardCount = 0
         var stateCount = 0
