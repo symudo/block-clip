@@ -94,7 +94,7 @@ describe('stackManagerUi helpers', () => {
     assert.strictEqual(title, 'Clip Stack Manager (2 items, ~1.2k tokens)')
   })
 
-  it('selects adjacent remaining item on removal and respects active filter text', () => {
+  it('selects adjacent remaining item when unfiltered and defers to native QuickPick when filtered', () => {
     const nextItems: StackQuickPickItem[] = [
       { label: 'Copy All', action: 'copy' },
       { label: '1. $(file-code) src/app.ts (Whole file)', clipId: 'a' },
@@ -104,9 +104,10 @@ describe('stackManagerUi helpers', () => {
     ]
 
     assert.strictEqual(resolveNextActiveClipItem(0, nextItems, '')?.clipId, 'a')
-    assert.strictEqual(resolveNextActiveClipItem(1, nextItems, '')?.clipId, 'b')
+    assert.strictEqual(resolveNextActiveClipItem(1, nextItems, '   ')?.clipId, 'b')
     assert.strictEqual(resolveNextActiveClipItem(5, nextItems, '')?.clipId, 'c')
-    assert.strictEqual(resolveNextActiveClipItem(0, nextItems, 'test')?.clipId, 'c')
+    assert.strictEqual(resolveNextActiveClipItem(0, nextItems, 'test'), undefined)
+    assert.strictEqual(resolveNextActiveClipItem(0, nextItems, 'ftst'), undefined)
     assert.strictEqual(resolveNextActiveClipItem(0, [{ label: 'Copy All', action: 'copy' }], ''), undefined)
   })
 })
@@ -364,8 +365,11 @@ describe('manageStackCommand in-place QuickPick updates', () => {
 
     assert.strictEqual(qp.title, 'Clip Stack Manager (1 items, ~600 tokens)')
     assert.strictEqual(qp.items[0].description, '1 item(s) in stack · ~600 tokens')
-    assert.strictEqual(qp.activeItems.length, 1)
-    assert.strictEqual(qp.activeItems[0].clipId, 'item-6')
+    assert.strictEqual(
+      qp.activeItems.length,
+      0,
+      'Must not forcibly override activeItems while a filter query is active'
+    )
     assert.strictEqual(statusBarVisible, true)
     assert.ok(statusBarText.includes('Clip Stack: 1 (~600 tokens)'))
   })

@@ -63,49 +63,41 @@ class ManageStackAction : AnAction(), DumbAware {
         internal const val REMOVE_BUTTON_WIDTH_PX = 28
 
         internal data class PopupEntry(
-            val title: String,
+            val primaryText: String,
             val item: ClipItem?,
             val actionId: String? = null,
-            val primaryText: String = title,
             val secondaryText: String? = null
         ) {
+            val title: String
+                get() = if (secondaryText.isNullOrBlank()) primaryText else "$primaryText · $secondaryText"
+
             val searchText: String
-                get() = if (secondaryText.isNullOrBlank()) primaryText else "$primaryText $secondaryText"
+                get() = title
         }
 
         internal data class InPlaceRemovalResult(
             val removed: Boolean,
+            val modelChanged: Boolean,
             val remainingCount: Int,
             val nextSelectedIndex: Int,
             val updatedTitle: String
         )
 
-        private fun computeTotalEstimatedTokens(items: List<ClipItem>): Int {
-            var sum = 0L
-            for (item in items) {
-                sum += item.estimatedTokens.coerceAtLeast(0).toLong()
-                if (sum >= Int.MAX_VALUE.toLong()) {
-                    return Int.MAX_VALUE
-                }
-            }
-            return sum.toInt()
-        }
+        private fun computeTotalEstimatedTokens(items: List<ClipItem>): Int =
+            items.fold(0L) { acc, item ->
+                (acc + item.estimatedTokens.coerceAtLeast(0)).coerceAtMost(Int.MAX_VALUE.toLong())
+            }.toInt()
 
-        internal fun formatPopupTitle(itemCount: Int, totalEstimatedTokens: Int): String {
-            val totalTokensLabel = MarkdownFormatter.formatTokenCount(totalEstimatedTokens)
-            return BlockClipBundle.message("title.manage.stack", itemCount, totalTokensLabel)
-        }
+        internal fun formatPopupTitle(itemCount: Int, totalEstimatedTokens: Int): String =
+            BlockClipBundle.message("title.manage.stack", itemCount, MarkdownFormatter.formatTokenCount(totalEstimatedTokens))
 
         internal fun formatCopyAllEntry(itemCount: Int, totalEstimatedTokens: Int): PopupEntry {
             val totalTokensLabel = MarkdownFormatter.formatTokenCount(totalEstimatedTokens)
-            val primary = BlockClipBundle.message("action.CopyStack.text")
-            val summary = BlockClipBundle.message("action.CopyStack.summary", itemCount, totalTokensLabel)
             return PopupEntry(
-                title = "$primary · $summary",
+                primaryText = BlockClipBundle.message("action.CopyStack.text"),
                 item = null,
                 actionId = "copy",
-                primaryText = primary,
-                secondaryText = summary
+                secondaryText = BlockClipBundle.message("action.CopyStack.summary", itemCount, totalTokensLabel)
             )
         }
 
@@ -113,12 +105,9 @@ class ManageStackAction : AnAction(), DumbAware {
             val tag = if (item.isSnippet) "(${item.lineRange})" else "(${BlockClipBundle.message("label.whole.file")})"
             val itemTokenLabel = MarkdownFormatter.formatTokenCount(item.estimatedTokens)
             val desc = if (item.previewText.isNotBlank()) "$itemTokenLabel · ${item.previewText}" else itemTokenLabel
-            val primary = "${index + 1}. ${item.relativePath} $tag"
             return PopupEntry(
-                title = "$primary · $desc",
+                primaryText = "${index + 1}. ${item.relativePath} $tag",
                 item = item,
-                actionId = null,
-                primaryText = primary,
                 secondaryText = desc
             )
         }
@@ -126,26 +115,25 @@ class ManageStackAction : AnAction(), DumbAware {
         internal fun buildPopupEntries(
             items: List<ClipItem>,
             totalEstimatedTokens: Int = computeTotalEstimatedTokens(items)
-        ): List<PopupEntry> {
-            val entries = mutableListOf<PopupEntry>()
-            entries.add(formatCopyAllEntry(items.size, totalEstimatedTokens))
-
-            items.forEachIndexed { index, item ->
-                entries.add(formatClipEntry(index, item))
-            }
-
-            entries.add(PopupEntry(BlockClipBundle.message("action.ClearStack.text"), null, "clear"))
-            return entries
+        ): List<PopupEntry> = buildList(items.size + 2) {
+            add(formatCopyAllEntry(items.size, totalEstimatedTokens))
+            items.forEachIndexed { index, item -> add(formatClipEntry(index, item)) }
+            add(PopupEntry(BlockClipBundle.message("action.ClearStack.text"), null, "clear"))
         }
 
-        internal fun needsSeparatorAbove(index: Int, entry: PopupEntry): Boolean {
-            return index == 1 || entry.actionId == "clear"
-        }
+        internal fun needsSeparatorAbove(index: Int, entry: PopupEntry): Boolean =
+            index == 1 || entry.actionId == "clear"
 
-        internal fun resolveNextSelectedIndex(removedModelIndex: Int, remainingClipCount: Int): Int {
-            if (remainingClipCount <= 0) return -1
-            return removedModelIndex.coerceIn(1, remainingClipCount)
-        }
+        internal fun resolveNextSelectedIndex(removedModelIndex: Int, remainingClipCount: Int): Int =
+            if (remainingClipCount <= 0) -1 else removedModelIndex.coerceIn(1, remainingClipCount)
+
+        internal fun shouldHandleDeleteKey(
+            keyCode: Int,
+            isConsumed: Boolean,
+            isSpeedSearchPopupActive: Boolean
+        ): Boolean = !isConsumed &&
+            !isSpeedSearchPopupActive &&
+            (keyCode == KeyEvent.VK_DELETE || keyCode == KeyEvent.VK_BACK_SPACE)
 
         internal fun isPointInRemoveButton(cellBounds: Rectangle, pointX: Int, removeHitWidth: Int): Boolean {
             if (removeHitWidth <= 0 || cellBounds.width <= 0) return false
@@ -154,64 +142,56 @@ class ManageStackAction : AnAction(), DumbAware {
             return pointX in leftEdge..rightEdge
         }
 
+        internal fun reconcileModel(
+            model: DefaultListModel<PopupEntry>,
+            expectedEntries: List<PopupEntry>
+        ): Boolean {
+            if (expectedEntries.isEmpty()) {
+                if (model.isEmpty) return false
+                model.clear()
+                return true
+            }
+            var changed = false
+            if (model.size() > expectedEntries.size) {
+                model.removeRange(expectedEntries.size, model.size() - 1)
+                changed = true
+            }
+            for (i in 0 until minOf(model.size(), expectedEntries.size)) {
+                if (model.getElementAt(i) != expectedEntries[i]) {
+                    model.setElementAt(expectedEntries[i], i)
+                    changed = true
+                }
+            }
+            for (i in model.size() until expectedEntries.size) {
+                model.addElement(expectedEntries[i])
+                changed = true
+            }
+            return changed
+        }
+
         internal fun applyInPlaceRemoval(
             model: DefaultListModel<PopupEntry>,
             stackService: ClipStackService,
             itemId: String
         ): InPlaceRemovalResult {
-            var removedModelIndex = -1
-            for (i in 0 until model.size()) {
-                if (model.getElementAt(i).item?.id == itemId) {
-                    removedModelIndex = i
-                    break
-                }
-            }
-
-            if (!stackService.removeById(itemId)) {
-                val count = stackService.count()
-                return InPlaceRemovalResult(
-                    removed = false,
-                    remainingCount = count,
-                    nextSelectedIndex = -1,
-                    updatedTitle = formatPopupTitle(count, stackService.totalEstimatedTokens())
-                )
-            }
-
+            val removedModelIndex = (0 until model.size()).firstOrNull { model.getElementAt(it).item?.id == itemId } ?: -1
+            val removed = stackService.removeById(itemId)
             val remainingItems = stackService.getItems()
             val remainingTokens = stackService.totalEstimatedTokens()
             val updatedTitle = formatPopupTitle(remainingItems.size, remainingTokens)
-
-            if (remainingItems.isEmpty()) {
-                model.clear()
-                return InPlaceRemovalResult(
-                    removed = true,
-                    remainingCount = 0,
-                    nextSelectedIndex = -1,
-                    updatedTitle = updatedTitle
-                )
+            val expectedEntries = if (remainingItems.isEmpty()) {
+                emptyList()
+            } else {
+                buildPopupEntries(remainingItems, remainingTokens)
             }
-
-            if (model.size() > 0) {
-                model.setElementAt(formatCopyAllEntry(remainingItems.size, remainingTokens), 0)
-            }
-            if (removedModelIndex in 0 until model.size()) {
-                model.removeElementAt(removedModelIndex)
-            }
-
-            remainingItems.forEachIndexed { idx, item ->
-                val modelIdx = idx + 1
-                val updatedEntry = formatClipEntry(idx, item)
-                if (modelIdx < model.size() - 1 && model.getElementAt(modelIdx) != updatedEntry) {
-                    model.setElementAt(updatedEntry, modelIdx)
-                }
-            }
-
+            val modelChanged = reconcileModel(model, expectedEntries)
             val nextSelectedIndex = resolveNextSelectedIndex(
                 removedModelIndex = if (removedModelIndex >= 1) removedModelIndex else 1,
                 remainingClipCount = remainingItems.size
             )
             return InPlaceRemovalResult(
-                removed = true,
+                removed = removed,
+                modelChanged = modelChanged,
                 remainingCount = remainingItems.size,
                 nextSelectedIndex = nextSelectedIndex,
                 updatedTitle = updatedTitle
@@ -223,25 +203,22 @@ class ManageStackAction : AnAction(), DumbAware {
             installSpeedSearch: (JBList<PopupEntry>, (PopupEntry) -> String) -> Unit = { target, converter ->
                 ListSpeedSearch.installOn(target, converter)
             }
-        ): JBList<PopupEntry> {
-            val list = JBList(model)
-            list.selectionMode = ListSelectionModel.SINGLE_SELECTION
-            list.visibleRowCount = minOf(model.size(), MAX_VISIBLE_ROWS)
-            installSpeedSearch(list) { entry -> entry.searchText }
-            list.cellRenderer = ManageStackCellRenderer()
-            return list
+        ): JBList<PopupEntry> = JBList(model).apply {
+            selectionMode = ListSelectionModel.SINGLE_SELECTION
+            visibleRowCount = minOf(model.size(), MAX_VISIBLE_ROWS)
+            installSpeedSearch(this) { entry -> entry.searchText }
+            cellRenderer = ManageStackCellRenderer()
         }
 
         private class ManageStackCellRenderer : ListCellRenderer<PopupEntry> {
-            private val panel = JPanel(BorderLayout(JBUI.scale(8), 0))
-            private val textComponent = SimpleColoredComponent()
-            private val removeIconLabel = JLabel(AllIcons.Actions.GC, SwingConstants.CENTER)
+            private val panel = JPanel(BorderLayout(JBUI.scale(8), 0)).apply { isOpaque = true }
+            private val textComponent = SimpleColoredComponent().apply { isOpaque = false }
+            private val removeIconLabel = JLabel(AllIcons.Actions.GC, SwingConstants.CENTER).apply {
+                isOpaque = false
+                preferredSize = Dimension(JBUI.scale(REMOVE_BUTTON_WIDTH_PX), JBUI.scale(20))
+            }
 
             init {
-                panel.isOpaque = true
-                textComponent.isOpaque = false
-                removeIconLabel.isOpaque = false
-                removeIconLabel.preferredSize = Dimension(JBUI.scale(REMOVE_BUTTON_WIDTH_PX), JBUI.scale(20))
                 panel.add(textComponent, BorderLayout.CENTER)
                 panel.add(removeIconLabel, BorderLayout.EAST)
             }
@@ -259,9 +236,8 @@ class ManageStackAction : AnAction(), DumbAware {
                     return panel
                 }
 
-                val bg = if (isSelected) list.selectionBackground else list.background
                 val fg = if (isSelected) list.selectionForeground else list.foreground
-                panel.background = bg
+                panel.background = if (isSelected) list.selectionBackground else list.background
                 textComponent.foreground = fg
 
                 val primaryAttrs = if (isSelected) {
@@ -277,21 +253,18 @@ class ManageStackAction : AnAction(), DumbAware {
                     } else {
                         SimpleTextAttributes.GRAYED_ATTRIBUTES
                     }
-                    textComponent.append("  ${value.secondaryText}", secondaryAttrs)
+                    textComponent.append(" · ${value.secondaryText}", secondaryAttrs)
                 }
 
                 SpeedSearchUtil.applySpeedSearchHighlighting(list, textComponent, true, isSelected)
-
                 removeIconLabel.isVisible = value.item != null
 
-                val needsTopSeparator = needsSeparatorAbove(index, value)
                 val padding = JBUI.Borders.empty(4, 8)
-                panel.border = if (needsTopSeparator) {
+                panel.border = if (needsSeparatorAbove(index, value)) {
                     BorderFactory.createCompoundBorder(JBUI.Borders.customLineTop(JBColor.border()), padding)
                 } else {
                     padding
                 }
-
                 return panel
             }
         }
@@ -316,11 +289,7 @@ class ManageStackAction : AnAction(), DumbAware {
 
         private fun runOnEdt(action: () -> Unit) {
             val app = ApplicationManager.getApplication()
-            if (app == null || app.isDispatchThread) {
-                action()
-            } else {
-                app.invokeLater(action)
-            }
+            if (app == null || app.isDispatchThread) action() else app.invokeLater(action)
         }
 
         fun showManagePopup(project: Project) {
@@ -335,7 +304,7 @@ class ManageStackAction : AnAction(), DumbAware {
                 }
 
                 val model = DefaultListModel<PopupEntry>()
-                buildPopupEntries(items, stackService.totalEstimatedTokens()).forEach { model.addElement(it) }
+                buildPopupEntries(items, stackService.totalEstimatedTokens()).forEach(model::addElement)
 
                 val list = createManageList(model)
                 if (model.size() > 0) {
@@ -363,78 +332,75 @@ class ManageStackAction : AnAction(), DumbAware {
 
                 fun removeEntryInPlace(entry: PopupEntry) {
                     val item = entry.item ?: return
-                    val performRemoval: () -> Unit = {
+                    runOnEdt remove@{
                         val popup = popupRef
                         if (project.isDisposed || popup == null || popup.isDisposed) {
                             popup?.cancel()
-                        } else {
-                            val savedViewPos = Point(scrollPane.viewport.viewPosition)
-                            val result = applyInPlaceRemoval(model, stackService, item.id)
-                            if (result.removed) {
-                                if (result.remainingCount == 0) {
-                                    popup.cancel()
-                                } else {
-                                    popup.setCaption(result.updatedTitle)
-                                    if (result.nextSelectedIndex in 0 until model.size()) {
-                                        list.selectedIndex = result.nextSelectedIndex
-                                    }
-
-                                    val viewSize = list.preferredSize
-                                    val extent = scrollPane.viewport.extentSize
-                                    val maxY = (viewSize.height - extent.height).coerceAtLeast(0)
-                                    scrollPane.viewport.viewPosition = Point(savedViewPos.x, savedViewPos.y.coerceIn(0, maxY))
-                                    list.revalidate()
-                                    list.repaint()
-                                }
-                            }
+                            return@remove
                         }
+                        val savedViewPos = Point(scrollPane.viewport.viewPosition)
+                        val result = applyInPlaceRemoval(model, stackService, item.id)
+                        if (!result.removed && !result.modelChanged) return@remove
+
+                        if (result.remainingCount == 0) {
+                            popup.cancel()
+                            return@remove
+                        }
+
+                        popup.setCaption(result.updatedTitle)
+                        list.revalidate()
+                        scrollPane.viewport.validate()
+                        val maxY = (list.preferredSize.height - scrollPane.viewport.extentSize.height).coerceAtLeast(0)
+                        scrollPane.viewport.viewPosition = Point(savedViewPos.x, savedViewPos.y.coerceIn(0, maxY))
+                        if (result.nextSelectedIndex in 0 until model.size()) {
+                            list.selectedIndex = result.nextSelectedIndex
+                            list.ensureIndexIsVisible(result.nextSelectedIndex)
+                        }
+                        list.repaint()
                     }
-                    runOnEdt(performRemoval)
                 }
 
                 list.addKeyListener(object : KeyAdapter() {
                     override fun keyPressed(e: KeyEvent) {
-                        when (e.keyCode) {
-                            KeyEvent.VK_ENTER -> {
-                                val selected = list.selectedValue ?: return
+                        val selected = list.selectedValue ?: return
+                        when {
+                            e.keyCode == KeyEvent.VK_ENTER -> {
                                 e.consume()
                                 activateEntry(selected)
                             }
-                            KeyEvent.VK_DELETE -> {
-                                val selected = list.selectedValue ?: return
-                                if (selected.item != null) {
-                                    e.consume()
-                                    removeEntryInPlace(selected)
-                                }
-                            }
-                            KeyEvent.VK_BACK_SPACE -> {
-                                val speedSearchActive = SpeedSearchSupply.getSupply(list)?.isPopupActive == true
-                                if (!e.isConsumed && !speedSearchActive) {
-                                    val selected = list.selectedValue ?: return
-                                    if (selected.item != null) {
-                                        e.consume()
-                                        removeEntryInPlace(selected)
-                                    }
-                                }
+                            shouldHandleDeleteKey(
+                                keyCode = e.keyCode,
+                                isConsumed = e.isConsumed,
+                                isSpeedSearchPopupActive = SpeedSearchSupply.getSupply(list)?.isPopupActive == true
+                            ) && selected.item != null -> {
+                                e.consume()
+                                removeEntryInPlace(selected)
                             }
                         }
                     }
                 })
 
                 val removeHitWidth = JBUI.scale(REMOVE_BUTTON_WIDTH_PX)
+                var pressedIndex = -1
                 list.addMouseListener(object : MouseAdapter() {
-                    override fun mouseClicked(e: MouseEvent) {
-                        if (!SwingUtilities.isLeftMouseButton(e)) return
+                    override fun mousePressed(e: MouseEvent) {
+                        pressedIndex = if (SwingUtilities.isLeftMouseButton(e)) list.locationToIndex(e.point) else -1
+                    }
+
+                    override fun mouseReleased(e: MouseEvent) {
+                        val startIdx = pressedIndex
+                        pressedIndex = -1
+                        if (e.isConsumed || !SwingUtilities.isLeftMouseButton(e)) return
                         val idx = list.locationToIndex(e.point)
                         if (idx !in 0 until model.size()) return
+                        if (startIdx != -1 && startIdx != idx) return
                         val cellBounds = list.getCellBounds(idx, idx) ?: return
                         if (!cellBounds.contains(e.point)) return
                         val entry = model.getElementAt(idx)
+                        e.consume()
                         if (entry.item != null && isPointInRemoveButton(cellBounds, e.x, removeHitWidth)) {
-                            e.consume()
                             removeEntryInPlace(entry)
                         } else {
-                            e.consume()
                             activateEntry(entry)
                         }
                     }

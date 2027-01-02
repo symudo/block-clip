@@ -395,4 +395,61 @@ class ClipStackActionsTest {
         assertTrue(searchText.contains("~200 tokens"))
         assertEquals(3, list.model.size)
     }
+
+    @Test
+    fun testInPlaceRemovalReconcilesExternalStackAdditionsAndRemovals() {
+        val project = createStubProject(initialItemCount = 0)
+        val stackService = ClipStackService.getInstance(project)
+        val item1 = ClipItem(file = StubVirtualFile("One.kt"), relativePath = "src/One.kt", language = "kotlin", isSnippet = false, estimatedTokens = 100)
+        val item2 = ClipItem(file = StubVirtualFile("Two.kt"), relativePath = "src/Two.kt", language = "kotlin", isSnippet = false, estimatedTokens = 200)
+        val item3 = ClipItem(file = StubVirtualFile("Three.kt"), relativePath = "src/Three.kt", language = "kotlin", isSnippet = false, estimatedTokens = 300)
+        stackService.addItems(listOf(item1, item2, item3))
+
+        val model = DefaultListModel<ManageStackAction.Companion.PopupEntry>()
+        ManageStackAction.buildPopupEntries(stackService.getItems(), stackService.totalEstimatedTokens())
+            .forEach(model::addElement)
+
+        // External shortcut adds two items while popup is open; removing item2 reconciles all rows
+        val item4 = ClipItem(file = StubVirtualFile("Four.kt"), relativePath = "src/Four.kt", language = "kotlin", isSnippet = false, estimatedTokens = 400)
+        val item5 = ClipItem(file = StubVirtualFile("Five.kt"), relativePath = "src/Five.kt", language = "kotlin", isSnippet = false, estimatedTokens = 500)
+        stackService.addItems(listOf(item4, item5))
+
+        val afterExternalAdd = ManageStackAction.applyInPlaceRemoval(model, stackService, item2.id)
+        assertTrue(afterExternalAdd.removed)
+        assertTrue(afterExternalAdd.modelChanged)
+        assertEquals(4, afterExternalAdd.remainingCount)
+        assertEquals(6, model.size())
+        assertEquals("copy", model.getElementAt(0).actionId)
+        assertEquals(listOf(item1.id, item3.id, item4.id, item5.id), (1..4).map { model.getElementAt(it).item?.id })
+        assertEquals("clear", model.getElementAt(5).actionId)
+
+        // External shortcut removes item3 and item4 while popup is open; deleting item5 leaves no ghost rows
+        stackService.removeById(item3.id)
+        stackService.removeById(item4.id)
+        val afterExternalDelete = ManageStackAction.applyInPlaceRemoval(model, stackService, item5.id)
+        assertTrue(afterExternalDelete.removed)
+        assertTrue(afterExternalDelete.modelChanged)
+        assertEquals(1, afterExternalDelete.remainingCount)
+        assertEquals(3, model.size())
+        assertEquals(item1.id, model.getElementAt(1).item?.id)
+        assertEquals("clear", model.getElementAt(2).actionId)
+
+        // External shortcut already cleared stack before user triggers delete on stale row
+        stackService.clear()
+        val afterExternalClear = ManageStackAction.applyInPlaceRemoval(model, stackService, item1.id)
+        assertFalse(afterExternalClear.removed)
+        assertTrue(afterExternalClear.modelChanged)
+        assertEquals(0, afterExternalClear.remainingCount)
+        assertEquals(0, model.size())
+    }
+
+    @Test
+    fun testDeleteAndBackspaceKeysGuardSpeedSearchPopup() {
+        assertTrue(ManageStackAction.shouldHandleDeleteKey(java.awt.event.KeyEvent.VK_DELETE, isConsumed = false, isSpeedSearchPopupActive = false))
+        assertTrue(ManageStackAction.shouldHandleDeleteKey(java.awt.event.KeyEvent.VK_BACK_SPACE, isConsumed = false, isSpeedSearchPopupActive = false))
+        assertFalse(ManageStackAction.shouldHandleDeleteKey(java.awt.event.KeyEvent.VK_DELETE, isConsumed = false, isSpeedSearchPopupActive = true))
+        assertFalse(ManageStackAction.shouldHandleDeleteKey(java.awt.event.KeyEvent.VK_BACK_SPACE, isConsumed = false, isSpeedSearchPopupActive = true))
+        assertFalse(ManageStackAction.shouldHandleDeleteKey(java.awt.event.KeyEvent.VK_DELETE, isConsumed = true, isSpeedSearchPopupActive = false))
+        assertFalse(ManageStackAction.shouldHandleDeleteKey(java.awt.event.KeyEvent.VK_ENTER, isConsumed = false, isSpeedSearchPopupActive = false))
+    }
 }

@@ -75,43 +75,20 @@ export function buildStackQuickPickItems(
   return qpItems
 }
 
-function matchesQuickPickFilter(
-  item: Pick<StackQuickPickItem, 'label' | 'description'>,
-  filterTokens: string[]
-): boolean {
-  const haystack = `${item.label} ${item.description ?? ''}`.toLowerCase()
-  return filterTokens.every((token) => haystack.includes(token))
-}
-
-export function resolveNextActiveClipItem<T extends Pick<StackQuickPickItem, 'clipId' | 'label' | 'description'>>(
+export function resolveNextActiveClipItem<T extends Pick<StackQuickPickItem, 'clipId' | 'label'>>(
   removedClipIndex: number,
   nextItems: readonly T[],
   filterValue: string
 ): T | undefined {
+  if (filterValue.trim().length > 0) {
+    return undefined
+  }
+
   const clipItems = nextItems.filter((item) => item.clipId !== undefined)
   if (clipItems.length === 0) {
     return undefined
   }
 
   const clampedIndex = Math.min(Math.max(0, removedClipIndex), clipItems.length - 1)
-  const filterTokens = filterValue
-    .trim()
-    .toLowerCase()
-    .split(/\s+/)
-    .filter((token) => token.length > 0)
-
-  if (filterTokens.length > 0) {
-    for (let i = clampedIndex; i < clipItems.length; i++) {
-      if (matchesQuickPickFilter(clipItems[i], filterTokens)) {
-        return clipItems[i]
-      }
-    }
-    for (let i = clampedIndex - 1; i >= 0; i--) {
-      if (matchesQuickPickFilter(clipItems[i], filterTokens)) {
-        return clipItems[i]
-      }
-    }
-  }
-
   return clipItems[clampedIndex]
 }
