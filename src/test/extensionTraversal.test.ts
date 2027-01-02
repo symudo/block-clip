@@ -813,4 +813,97 @@ describe('extension traversal: gated .gitignore reads, scope cache, bounded conc
 
     assert.deepStrictEqual(relPaths, ['.blockclipignore', '.env.example', 'safe.ts'])
   })
+
+  it('isolates scopeCache keys by ignoreConfig and readOptions so stale scopes are never reused', async () => {
+    const repo = path.join(workspaceRoot, 'scope-cache-key-repo')
+    const subDir = path.join(repo, 'sub')
+    const distDir = path.join(repo, 'dist')
+    await fsp.mkdir(subDir, { recursive: true })
+    await fsp.mkdir(distDir, { recursive: true })
+    await fsp.writeFile(path.join(repo, 'index.ts'), 'export {}', 'utf8')
+    await fsp.writeFile(path.join(distDir, 'bundle.js'), 'console.log(1)', 'utf8')
+    await fsp.writeFile(path.join(subDir, '.gitignore'), '*.secret\n', 'utf8')
+    await fsp.writeFile(path.join(subDir, '.blockclipignore'), '*.tmp\n', 'utf8')
+    await fsp.writeFile(path.join(subDir, 'drop.secret'), 's', 'utf8')
+    await fsp.writeFile(path.join(subDir, 'drop.tmp'), 't', 'utf8')
+    await fsp.writeFile(path.join(subDir, 'keep.ts'), 'export const k = 1', 'utf8')
+
+    const sharedCache = new Map<string, Promise<ScopedIgnore | null>>()
+
+    // 1. Same scopeCache with useDefaultIgnores=true then false must not reuse stale root scope
+    useDefaultIgnoresConfig = true
+    const withDefaults = await getExt().collectFolderFileUris(
+      makeUri(repo),
+      makeWorkspaceFolder(repo),
+      undefined,
+      undefined,
+      { count: 0 },
+      { scopeCache: sharedCache }
+    )
+    assert.strictEqual(
+      withDefaults.some((u) => u.fsPath.endsWith('bundle.js')),
+      false
+    )
+
+    useDefaultIgnoresConfig = false
+    const withoutDefaults = await getExt().collectFolderFileUris(
+      makeUri(repo),
+      makeWorkspaceFolder(repo),
+      undefined,
+      undefined,
+      { count: 0 },
+      { scopeCache: sharedCache }
+    )
+    assert.strictEqual(
+      withoutDefaults.some((u) => u.fsPath.endsWith('bundle.js')),
+      true
+    )
+
+    // 2. Same scopeCache: first traverse subDir when readDirectory only reports .blockclipignore (readGitIgnore=false),
+    //    then traverse subDir with both .gitignore and .blockclipignore present; .gitignore must not be missed.
+    const nestedCache = new Map<string, Promise<ScopedIgnore | null>>()
+    let hideGitIgnoreInSub = true
+    customReadDirectory = async (uri) => {
+      const entries = await fsp.readdir(uri.fsPath, { withFileTypes: true })
+      entries.sort((a, b) => a.name.localeCompare(b.name))
+      return entries
+        .filter((ent) => !(hideGitIgnoreInSub && uri.fsPath === subDir && ent.name === '.gitignore'))
+        .map((ent) => [ent.name, ent.isDirectory() ? FileType.Directory : FileType.File] as [string, number])
+    }
+
+    const firstPass = await getExt().collectFolderFileUris(
+      makeUri(repo),
+      makeWorkspaceFolder(repo),
+      undefined,
+      undefined,
+      { count: 0 },
+      { scopeCache: nestedCache }
+    )
+    assert.strictEqual(
+      firstPass.some((u) => u.fsPath.endsWith('drop.secret')),
+      true
+    )
+    assert.strictEqual(
+      firstPass.some((u) => u.fsPath.endsWith('drop.tmp')),
+      false
+    )
+
+    hideGitIgnoreInSub = false
+    const secondPass = await getExt().collectFolderFileUris(
+      makeUri(repo),
+      makeWorkspaceFolder(repo),
+      undefined,
+      undefined,
+      { count: 0 },
+      { scopeCache: nestedCache }
+    )
+    assert.strictEqual(
+      secondPass.some((u) => u.fsPath.endsWith('drop.secret')),
+      false
+    )
+    assert.strictEqual(
+      secondPass.some((u) => u.fsPath.endsWith('drop.tmp')),
+      false
+    )
+  })
 })

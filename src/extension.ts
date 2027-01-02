@@ -31,6 +31,7 @@ import {
   buildUserIgnoreScope,
   getRelativeSubpath,
   isIgnoredByScopes,
+  MAX_IGNORE_FILE_BYTES,
   type ScopedIgnore
 } from './ignoreUtils'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
@@ -156,7 +157,7 @@ interface ScopeReadOptions {
 
 async function readOptionalFile(uri: vscode.Uri): Promise<Uint8Array | null> {
   return vscode.workspace.fs.readFile(uri).then(
-    (bytes) => bytes,
+    (bytes) => (bytes.byteLength > MAX_IGNORE_FILE_BYTES ? bytes.subarray(0, MAX_IGNORE_FILE_BYTES) : bytes),
     () => null
   )
 }
@@ -197,7 +198,8 @@ async function readGitIgnoreScope(
       // 忽略配置读取异常
     }
 
-    // 并行读取 .gitignore、.git/info/exclude 与 .blockclipignore，按固定优先级依次加载
+    // 并行读取 .gitignore、.git/info/exclude 与 .blockclipignore，按固定优先级依次安全加载
+    // 用户自定义 ignorePatterns 仅由 userScope 单独加载并在最高优先级评估，避免与 rootScope 双重加载
     const gitignoreUri = vscode.Uri.joinPath(dirUri, '.gitignore')
     const gitExcludeUri = vscode.Uri.joinPath(dirUri, '.git', 'info', 'exclude')
     const blockClipIgnoreUri = vscode.Uri.joinPath(dirUri, BLOCKCLIP_IGNORE_FILENAME)
@@ -206,19 +208,13 @@ async function readGitIgnoreScope(
       readOptionalFile(gitExcludeUri),
       readOptionalFile(blockClipIgnoreUri)
     ])
-    if (gitignoreBytes) {
-      ig.add(Buffer.from(gitignoreBytes).toString('utf8'))
+    if (gitignoreBytes && addSafeIgnorePatterns(ig, [Buffer.from(gitignoreBytes).toString('utf8')])) {
       hasRules = true
     }
-    if (gitExcludeBytes) {
-      ig.add(Buffer.from(gitExcludeBytes).toString('utf8'))
+    if (gitExcludeBytes && addSafeIgnorePatterns(ig, [Buffer.from(gitExcludeBytes).toString('utf8')])) {
       hasRules = true
     }
-    if (blockClipIgnoreBytes) {
-      ig.add(Buffer.from(blockClipIgnoreBytes).toString('utf8'))
-      hasRules = true
-    }
-    if (addSafeIgnorePatterns(ig, resolvedConfig.ignorePatterns)) {
+    if (blockClipIgnoreBytes && addSafeIgnorePatterns(ig, [Buffer.from(blockClipIgnoreBytes).toString('utf8')])) {
       hasRules = true
     }
   } else {
@@ -230,12 +226,10 @@ async function readGitIgnoreScope(
         ? readOptionalFile(vscode.Uri.joinPath(dirUri, BLOCKCLIP_IGNORE_FILENAME))
         : Promise.resolve(null)
     ])
-    if (gitignoreBytes) {
-      ig.add(Buffer.from(gitignoreBytes).toString('utf8'))
+    if (gitignoreBytes && addSafeIgnorePatterns(ig, [Buffer.from(gitignoreBytes).toString('utf8')])) {
       hasRules = true
     }
-    if (blockClipIgnoreBytes) {
-      ig.add(Buffer.from(blockClipIgnoreBytes).toString('utf8'))
+    if (blockClipIgnoreBytes && addSafeIgnorePatterns(ig, [Buffer.from(blockClipIgnoreBytes).toString('utf8')])) {
       hasRules = true
     }
   }
@@ -253,10 +247,13 @@ function getCachedGitIgnoreScope(
   if (!scopeCache) {
     return readGitIgnoreScope(dirUri, includeDefaults, readOptions, ignoreConfig)
   }
-  const cacheKey = `${includeDefaults ? 'defaults:' : 'local:'}${normalizePathKey(dirUri.fsPath)}`
+  const resolvedConfig = includeDefaults ? (ignoreConfig ?? getIgnoreConfig(dirUri)) : undefined
+  const cacheKey = includeDefaults
+    ? `defaults:${resolvedConfig?.useDefaultIgnores ? '1' : '0'}:${normalizePathKey(dirUri.fsPath)}`
+    : `local:${(readOptions?.readGitIgnore ?? true) ? '1' : '0'}:${(readOptions?.readBlockClipIgnore ?? true) ? '1' : '0'}:${normalizePathKey(dirUri.fsPath)}`
   let pending = scopeCache.get(cacheKey)
   if (!pending) {
-    pending = readGitIgnoreScope(dirUri, includeDefaults, readOptions, ignoreConfig)
+    pending = readGitIgnoreScope(dirUri, includeDefaults, readOptions, resolvedConfig)
     scopeCache.set(cacheKey, pending)
   }
   return pending
