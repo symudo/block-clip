@@ -866,6 +866,30 @@
     return mergedList
   }
 
+  function filterParsedFiles(files, query) {
+    const normalized = String(query || '')
+      .trim()
+      .toLowerCase()
+    if (!normalized) return files.slice()
+    return files.filter((item) =>
+      String(item.relativePath || '')
+        .toLowerCase()
+        .includes(normalized)
+    )
+  }
+
+  function applyBatchSelection(visibleFiles, action) {
+    let changed = false
+    for (const item of visibleFiles) {
+      const next = action === 'selectAll' ? true : action === 'deselectAll' ? false : !item.selected
+      if (item.selected !== next) {
+        item.selected = next
+        changed = true
+      }
+    }
+    return changed
+  }
+
   let lastStamp = ''
   let sameSecondSeq = 0
 
@@ -1991,8 +2015,15 @@
     .bc-alert-btn { border: 1px solid currentColor; background: transparent; color: inherit; font-size: 10.5px; padding: 2px 7px; border-radius: 5px; cursor: pointer; flex-shrink: 0; }
     .bc-alert-btn:disabled { opacity: 0.5; cursor: not-allowed; }
     .bc-result-box { padding: 11px; background: var(--bc-surface); border: 1px solid var(--bc-border); border-radius: 10px; display: none; flex-direction: column; gap: 9px; }
-    .bc-summary-row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 600; }
-    .bc-stat-badge { color: #10b981; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.32); padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    .bc-summary-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; }
+    .bc-summary-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+    .bc-summary-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .bc-summary-text.updating { color: var(--bc-primary); }
+    .bc-rebuild-btn { display: none; align-items: center; border: 1px solid var(--bc-primary); background: transparent; color: var(--bc-primary); font-size: 10.5px; font-weight: 500; padding: 1px 6px; border-radius: 5px; cursor: pointer; flex-shrink: 0; transition: background 0.15s; }
+    .bc-rebuild-btn:hover:not(:disabled) { background: rgba(16, 163, 127, 0.14); }
+    .bc-rebuild-btn:focus-visible { outline: 2px solid var(--bc-primary); outline-offset: 1px; }
+    .bc-rebuild-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .bc-stat-badge { color: #10b981; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.32); padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; flex-shrink: 0; }
 
     .bc-file-card { padding: 9px 11px; border-radius: 8px; border: 1px solid var(--bc-border); background: var(--bc-input-bg); display: flex; align-items: center; gap: 10px; }
     .bc-file-card.dimmed { opacity: 0.45; pointer-events: none; }
@@ -2010,9 +2041,28 @@
     .bc-btn-inject { background: rgba(16, 163, 127, 0.18); border-color: rgba(16, 163, 127, 0.46); color: #10a37f; font-weight: 600; }
     .bc-btn-inject:hover:not(:disabled) { background: rgba(16, 163, 127, 0.28); }
 
-    .bc-tree-toggle { font-size: 11px; color: var(--bc-text-dim); cursor: pointer; display: flex; align-items: center; justify-content: space-between; padding: 3px 0; user-select: none; }
+    .bc-tree-toggle { width: 100%; background: transparent; border: none; font: inherit; text-align: left; border-radius: 4px; font-size: 11px; color: var(--bc-text-dim); cursor: pointer; display: flex; align-items: center; justify-content: space-between; padding: 3px 2px; user-select: none; }
     .bc-tree-toggle:hover { color: var(--bc-text); }
-    .bc-tree-list { max-height: 155px; overflow-y: auto; background: var(--bc-input-bg); border: 1px solid var(--bc-border); border-radius: 6px; padding: 5px 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; display: none; flex-direction: column; gap: 2px; scrollbar-width: thin; scrollbar-color: var(--bc-scroll-thumb) transparent; }
+    .bc-tree-toggle:focus-visible { outline: 2px solid var(--bc-primary); outline-offset: 1px; color: var(--bc-text); }
+    .bc-tree-panel { display: none; flex-direction: column; gap: 6px; }
+    .bc-tree-toolbar { display: flex; flex-direction: column; gap: 5px; }
+    .bc-tree-filter-row { position: relative; display: flex; align-items: center; }
+    .bc-tree-filter-input { width: 100%; background: var(--bc-input-bg); border: 1px solid var(--bc-border); border-radius: 6px; padding: 4px 24px 4px 8px; color: var(--bc-text); font-size: 11px; outline: none; transition: border-color 0.15s; }
+    .bc-tree-filter-input:focus { border-color: var(--bc-primary); }
+    .bc-tree-filter-input:disabled { opacity: 0.55; cursor: not-allowed; }
+    .bc-tree-filter-clear { position: absolute; right: 4px; display: none; align-items: center; justify-content: center; width: 18px; height: 18px; border: none; background: transparent; color: var(--bc-text-dim); border-radius: 4px; font-size: 11px; cursor: pointer; padding: 0; }
+    .bc-tree-filter-clear:hover:not(:disabled) { color: var(--bc-text); background: rgba(128, 128, 128, 0.16); }
+    .bc-tree-filter-clear:focus-visible { outline: 2px solid var(--bc-primary); outline-offset: 1px; }
+    .bc-tree-filter-clear:disabled { opacity: 0.5; cursor: not-allowed; }
+    .bc-tree-actions-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+    .bc-tree-match-count { font-size: 10.5px; color: var(--bc-text-dim); font-variant-numeric: tabular-nums; }
+    .bc-tree-batch-group { display: inline-flex; align-items: center; gap: 4px; }
+    .bc-tree-action-btn { border: 1px solid var(--bc-border); background: rgba(128, 128, 128, 0.08); color: var(--bc-text); font-size: 10.5px; padding: 2px 7px; border-radius: 5px; cursor: pointer; transition: all 0.15s; }
+    .bc-tree-action-btn:hover:not(:disabled) { background: rgba(128, 128, 128, 0.16); }
+    .bc-tree-action-btn:focus-visible { outline: 2px solid var(--bc-primary); outline-offset: 1px; }
+    .bc-tree-action-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .bc-tree-list { max-height: 155px; overflow-y: auto; background: var(--bc-input-bg); border: 1px solid var(--bc-border); border-radius: 6px; padding: 5px 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; display: flex; flex-direction: column; gap: 2px; scrollbar-width: thin; scrollbar-color: var(--bc-scroll-thumb) transparent; }
+    .bc-tree-empty { padding: 10px 6px; text-align: center; color: var(--bc-text-dim); font-size: 11px; }
     .bc-tree-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 4px; border-radius: 4px; color: var(--bc-text); }
     .bc-tree-item:hover { background: rgba(128, 128, 128, 0.1); }
     .bc-tree-item.dimmed { opacity: 0.5; }
@@ -2075,6 +2125,7 @@
     let panelManuallyDragged = false
     let autoCloseTimer = null
     let isTreeExpanded = false
+    let treeFilterQuery = ''
     let rawTextMemory = null
     let parsedFiles = []
     let currentArtifact = null
@@ -2082,6 +2133,7 @@
     let customFileName = ''
     let outerBusy = false
     let innerBusy = false
+    let silentRepacking = false
     let repackToken = 0
     let repackTimer = null
     let hudHideTimer = null
@@ -2639,13 +2691,13 @@
       clearTimeout(repackTimer)
       repackTimer = null
       innerBusy = false
+      silentRepacking = false
       revokeCurrentUrl()
       currentArtifact = null
       parsedFiles = []
       customFileName = ''
-      isTreeExpanded = false
-      treeListEl.style.display = 'none'
-      treeToggleArrow.textContent = '▼'
+      resetTreeFilter()
+      setTreeExpanded(false, false)
       fileCard.classList.remove('dimmed')
       resultContainer.style.display = 'none'
       sensitiveAlertEl.style.display = 'none'
@@ -2936,7 +2988,20 @@
     const sensitiveAlertEl = safeEl('div', { className: 'bc-alert' }, sensitiveAlertText, sensitiveExcludeBtn)
 
     const resultContainer = safeEl('div', { className: 'bc-result-box' })
-    const summaryTextEl = safeEl('span', { textContent: '解析完成' })
+    const summaryTextEl = safeEl('span', { className: 'bc-summary-text', textContent: '解析完成' })
+    const rebuildNowBtn = safeEl(
+      'button',
+      {
+        type: 'button',
+        className: 'bc-rebuild-btn',
+        title: '立即重新打包当前勾选文件',
+        onClick: () => {
+          if (outerBusy || repackTimer === null) return
+          rebuildCurrentSelection(false, false, true)
+        }
+      },
+      '立即更新'
+    )
     const statBadgeEl = safeEl('span', { className: 'bc-stat-badge', textContent: '0 B' })
     const nameInputEl = safeEl('input', {
       type: 'text',
@@ -3001,17 +3066,37 @@
     function updateBusyUI() {
       busy = outerBusy || innerBusy
       const artifactStale = repackTimer !== null
+      const isSilentBusy = innerBusy && silentRepacking
       processBtn.disabled = busy
       instantClipboardBtn.disabled = busy
       injectBtn.disabled = busy || !currentArtifact || artifactStale
       downloadBtn.disabled = busy || !currentArtifact || artifactStale
-      fileCard.classList.toggle('dimmed', !currentArtifact || artifactStale)
+      fileCard.classList.toggle('dimmed', !currentArtifact)
+      rebuildNowBtn.style.display = artifactStale ? 'inline-flex' : 'none'
+      rebuildNowBtn.disabled = outerBusy
+      if (artifactStale) {
+        let selectedCount = 0
+        for (const f of parsedFiles) if (f.selected) selectedCount++
+        summaryTextEl.textContent =
+          selectedCount > 0 ? `已选 ${selectedCount} 个文件 · 等待更新…` : '未勾选任何文件 · 等待更新…'
+        summaryTextEl.classList.add('updating')
+      } else if (isSilentBusy) {
+        summaryTextEl.textContent = '正在更新产物…'
+        summaryTextEl.classList.add('updating')
+      } else {
+        summaryTextEl.classList.remove('updating')
+      }
       modeZipBtn.disabled = outerBusy
       modeMdBtn.disabled = outerBusy
       clearBtn.disabled = outerBusy
       largeClearBtn.disabled = outerBusy
       pasteBtn.disabled = busy
       sensitiveExcludeBtn.disabled = outerBusy
+      treeFilterInput.disabled = outerBusy
+      treeFilterClearBtn.disabled = outerBusy
+      selectAllBtn.disabled = outerBusy
+      deselectAllBtn.disabled = outerBusy
+      invertSelBtn.disabled = outerBusy
       treeListEl.querySelectorAll('.bc-tree-check').forEach((cb) => {
         cb.disabled = outerBusy
       })
@@ -3105,28 +3190,143 @@
     )
 
     const treeListEl = safeEl('div', { className: 'bc-tree-list' })
+    const treeFilterInput = safeEl('input', {
+      type: 'text',
+      className: 'bc-tree-filter-input',
+      placeholder: '筛选路径（如 src/ 或 .ts）...',
+      'aria-label': '按路径筛选文件'
+    })
+    const treeFilterClearBtn = safeEl(
+      'button',
+      {
+        type: 'button',
+        className: 'bc-tree-filter-clear',
+        title: '清除筛选',
+        'aria-label': '清除筛选',
+        onClick: () => {
+          if (outerBusy) return
+          resetTreeFilter()
+          renderFileTree()
+          treeFilterInput.focus()
+        }
+      },
+      '✕'
+    )
+    const treeMatchCountEl = safeEl('span', { className: 'bc-tree-match-count' }, '显示 0 / 0')
+
+    function runBatchSelection(action) {
+      if (outerBusy) return
+      const visibleFiles = filterParsedFiles(parsedFiles, treeFilterQuery)
+      if (!applyBatchSelection(visibleFiles, action)) return
+      renderFileTree()
+      scheduleRepack()
+    }
+
+    const selectAllBtn = safeEl(
+      'button',
+      {
+        type: 'button',
+        className: 'bc-tree-action-btn',
+        title: '选中当前显示的全部文件',
+        onClick: () => runBatchSelection('selectAll')
+      },
+      '全选'
+    )
+    const deselectAllBtn = safeEl(
+      'button',
+      {
+        type: 'button',
+        className: 'bc-tree-action-btn',
+        title: '取消选中当前显示的全部文件',
+        onClick: () => runBatchSelection('deselectAll')
+      },
+      '全不选'
+    )
+    const invertSelBtn = safeEl(
+      'button',
+      {
+        type: 'button',
+        className: 'bc-tree-action-btn',
+        title: '反选当前显示的文件',
+        onClick: () => runBatchSelection('invert')
+      },
+      '反选'
+    )
+
+    function resetTreeFilter() {
+      treeFilterQuery = ''
+      treeFilterInput.value = ''
+      treeFilterClearBtn.style.display = 'none'
+    }
+
+    treeFilterInput.addEventListener('input', () => {
+      treeFilterQuery = treeFilterInput.value
+      treeFilterClearBtn.style.display = treeFilterQuery ? 'inline-flex' : 'none'
+      renderFileTree()
+    })
+    treeFilterInput.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.key === 'Process') return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        if (treeFilterQuery) {
+          resetTreeFilter()
+          renderFileTree()
+        } else {
+          treeFilterInput.blur()
+        }
+      }
+    })
+
+    const treeToolbarEl = safeEl(
+      'div',
+      { className: 'bc-tree-toolbar' },
+      safeEl('div', { className: 'bc-tree-filter-row' }, treeFilterInput, treeFilterClearBtn),
+      safeEl(
+        'div',
+        { className: 'bc-tree-actions-row' },
+        treeMatchCountEl,
+        safeEl('div', { className: 'bc-tree-batch-group' }, selectAllBtn, deselectAllBtn, invertSelBtn)
+      )
+    )
+    const treePanelEl = safeEl('div', { id: 'bc-tree-panel', className: 'bc-tree-panel' }, treeToolbarEl, treeListEl)
+
     const treeToggleTitle = safeEl('span', {}, '包含文件列表')
     const treeToggleArrow = safeEl('span', {}, '▼')
+
+    function setTreeExpanded(expanded, reposition = true) {
+      isTreeExpanded = Boolean(expanded)
+      treePanelEl.style.display = isTreeExpanded ? 'flex' : 'none'
+      treeToggleEl.setAttribute('aria-expanded', isTreeExpanded ? 'true' : 'false')
+      treeToggleArrow.textContent = isTreeExpanded ? '▲' : '▼'
+      if (reposition) requestAnimationFrame(() => positionPanelNearDock(14))
+    }
+
     const treeToggleEl = safeEl(
-      'div',
+      'button',
       {
+        type: 'button',
         className: 'bc-tree-toggle',
+        'aria-expanded': 'false',
+        'aria-controls': 'bc-tree-panel',
         onClick: () => {
-          isTreeExpanded = !isTreeExpanded
-          treeListEl.style.display = isTreeExpanded ? 'flex' : 'none'
-          treeToggleArrow.textContent = isTreeExpanded ? '▲' : '▼'
-          requestAnimationFrame(() => positionPanelNearDock(14))
+          setTreeExpanded(!isTreeExpanded)
         }
       },
       treeToggleTitle,
       treeToggleArrow
     )
 
-    function scheduleRepack(delay = 280) {
+    function scheduleRepack(delay = 800) {
+      if (innerBusy && silentRepacking) {
+        repackToken++
+        innerBusy = false
+        silentRepacking = false
+      }
       clearTimeout(repackTimer)
       repackTimer = setTimeout(() => {
         repackTimer = null
-        if (!outerBusy) rebuildCurrentSelection(true)
+        if (!outerBusy) rebuildCurrentSelection(false, false, true)
         else updateBusyUI()
       }, delay)
       updateBusyUI()
@@ -3142,60 +3342,69 @@
           selectedCount++
           if (item.isSensitive) sensitiveSelectedCount++
         }
-        const slashIdx = item.relativePath.lastIndexOf('/')
-        const dirPart = slashIdx >= 0 ? item.relativePath.slice(0, slashIdx + 1) : ''
-        const filePart = slashIdx >= 0 ? item.relativePath.slice(slashIdx + 1) : item.relativePath
+      }
 
-        const check = safeEl('input', {
-          type: 'checkbox',
-          className: 'bc-tree-check',
-          checked: item.selected,
-          disabled: outerBusy,
-          onChange: () => {
-            item.selected = check.checked
-            row.classList.toggle('dimmed', !item.selected)
-            updateAlerts()
-            scheduleRepack()
+      const visibleFiles = filterParsedFiles(parsedFiles, treeFilterQuery)
+      if (visibleFiles.length === 0 && parsedFiles.length > 0) {
+        frag.appendChild(safeEl('div', { className: 'bc-tree-empty' }, '无匹配文件'))
+      } else {
+        for (const item of visibleFiles) {
+          const slashIdx = item.relativePath.lastIndexOf('/')
+          const dirPart = slashIdx >= 0 ? item.relativePath.slice(0, slashIdx + 1) : ''
+          const filePart = slashIdx >= 0 ? item.relativePath.slice(slashIdx + 1) : item.relativePath
+
+          const check = safeEl('input', {
+            type: 'checkbox',
+            className: 'bc-tree-check',
+            checked: item.selected,
+            disabled: outerBusy,
+            onChange: () => {
+              item.selected = check.checked
+              row.classList.toggle('dimmed', !item.selected)
+              updateAlerts()
+              scheduleRepack()
+            }
+          })
+
+          const badges = []
+          if (item.isSensitive) {
+            badges.push(safeEl('span', { className: 'bc-tree-warn', title: '疑似密钥或敏感配置文件' }, '⚠️ 敏感'))
           }
-        })
-
-        const badges = []
-        if (item.isSensitive) {
-          badges.push(safeEl('span', { className: 'bc-tree-warn', title: '疑似密钥或敏感配置文件' }, '⚠️ 敏感'))
-        }
-        badges.push(
-          safeEl(
-            'span',
-            { className: 'bc-tree-badge' },
-            item.isBinary
-              ? 'Binary'
-              : item.snippetsCount > 1
-                ? `${item.snippetsCount}段 · ${formatBytes(item.byteSize)}`
-                : formatBytes(item.byteSize)
-          )
-        )
-
-        const row = safeEl(
-          'label',
-          { className: `bc-tree-item${item.selected ? '' : ' dimmed'}` },
-          safeEl(
-            'span',
-            { className: 'bc-tree-left', title: item.relativePath },
-            check,
+          badges.push(
             safeEl(
               'span',
-              { className: 'bc-tree-path' },
-              dirPart ? safeEl('span', { className: 'bc-tree-dir' }, dirPart) : null,
-              filePart
+              { className: 'bc-tree-badge' },
+              item.isBinary
+                ? 'Binary'
+                : item.snippetsCount > 1
+                  ? `${item.snippetsCount}段 · ${formatBytes(item.byteSize)}`
+                  : formatBytes(item.byteSize)
             )
-          ),
-          safeEl('span', { className: 'bc-tree-badges' }, badges)
-        )
-        frag.appendChild(row)
+          )
+
+          const row = safeEl(
+            'label',
+            { className: `bc-tree-item${item.selected ? '' : ' dimmed'}` },
+            safeEl(
+              'span',
+              { className: 'bc-tree-left', title: item.relativePath },
+              check,
+              safeEl(
+                'span',
+                { className: 'bc-tree-path' },
+                dirPart ? safeEl('span', { className: 'bc-tree-dir' }, dirPart) : null,
+                filePart
+              )
+            ),
+            safeEl('span', { className: 'bc-tree-badges' }, badges)
+          )
+          frag.appendChild(row)
+        }
       }
 
       while (treeListEl.firstChild) treeListEl.removeChild(treeListEl.firstChild)
       treeListEl.appendChild(frag)
+      treeMatchCountEl.textContent = `显示 ${visibleFiles.length} / ${parsedFiles.length}`
       treeToggleTitle.textContent = `包含文件列表（已选 ${selectedCount} / ${parsedFiles.length}）`
       updateAlerts(sensitiveSelectedCount, selectedCount)
     }
@@ -3222,14 +3431,21 @@
       }
     }
 
-    resultContainer.appendChild(safeEl('div', { className: 'bc-summary-row' }, summaryTextEl, statBadgeEl))
+    resultContainer.appendChild(
+      safeEl(
+        'div',
+        { className: 'bc-summary-row' },
+        safeEl('div', { className: 'bc-summary-left' }, summaryTextEl, rebuildNowBtn),
+        statBadgeEl
+      )
+    )
     resultContainer.appendChild(sensitiveAlertEl)
     resultContainer.appendChild(fileCard)
     resultContainer.appendChild(safeEl('div', { className: 'bc-button-group' }, injectBtn, downloadBtn))
     resultContainer.appendChild(treeToggleEl)
-    resultContainer.appendChild(treeListEl)
+    resultContainer.appendChild(treePanelEl)
 
-    async function rebuildCurrentSelection(showSuccessNotice = true, keepBusyOuter = false) {
+    async function rebuildCurrentSelection(showSuccessNotice = true, keepBusyOuter = false, silent = false) {
       if (!keepBusyOuter && outerBusy) return null
       clearTimeout(repackTimer)
       repackTimer = null
@@ -3248,6 +3464,7 @@
         }
         if (!keepBusyOuter) {
           innerBusy = false
+          silentRepacking = false
           updateBusyUI()
         }
         showNotice('未勾选任何文件，无法生成附件', 'warn', '', 2000)
@@ -3256,12 +3473,15 @@
 
       if (!keepBusyOuter) {
         innerBusy = true
+        silentRepacking = Boolean(silent)
         updateBusyUI()
       }
 
       const isZip = prefs.exportMode === 'zip'
       const stageLabel = isZip ? '正在压缩打包 ZIP...' : '正在合并生成 Markdown...'
-      showProgress(stageLabel, 35, `共 ${selectedItems.length} 个文件`)
+      if (!silent) {
+        showProgress(stageLabel, 35, `共 ${selectedItems.length} 个文件`)
+      }
       await nextPaint()
 
       if (myToken !== repackToken) return null
@@ -3272,7 +3492,7 @@
           prefs.exportMode,
           customFileName,
           (pct, curFile) => {
-            if (myToken !== repackToken) return
+            if (myToken !== repackToken || silent) return
             const mappedPct = 35 + Math.round(pct * 0.5)
             const sub = curFile ? `${curFile} (${pct}%)` : `共 ${selectedItems.length} 个文件 (${pct}%)`
             showProgress(stageLabel, mappedPct, sub)
@@ -3296,7 +3516,7 @@
         updateAlerts()
         requestAnimationFrame(() => positionPanelNearDock(14))
 
-        if (showSuccessNotice) {
+        if (showSuccessNotice && !silent) {
           showNotice(
             `已生成 ${artifact.name}`,
             'success',
@@ -3308,12 +3528,14 @@
       } catch (err) {
         if (myToken === repackToken) {
           console.error('[BlockClip-ChatGPT] 打包出错:', err)
+          summaryTextEl.textContent = '打包生成失败'
           showNotice('打包生成失败', 'error', err?.message || String(err), 3400)
         }
         return null
       } finally {
         if (myToken === repackToken && !keepBusyOuter) {
           innerBusy = false
+          silentRepacking = false
           updateBusyUI()
           syncModeUI()
         }
@@ -3353,6 +3575,7 @@
 
         parsedFiles = merged
         customFileName = ''
+        resetTreeFilter()
         renderFileTree()
         return await rebuildCurrentSelection(showSuccessNotice, true)
       } catch (err) {
@@ -3724,7 +3947,7 @@
         }
         if (e.key === 'Escape' && isOpen) {
           if (e.isComposing) return
-          if (shadow.activeElement === nameInputEl) return
+          if (shadow.activeElement === nameInputEl || shadow.activeElement === treeFilterInput) return
           e.preventDefault()
           e.stopPropagation()
           setPanelOpen(false)
