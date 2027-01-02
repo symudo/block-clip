@@ -111,13 +111,36 @@ class PluginManifestAndActionContractTest {
     }
 
     @Test
+    fun testGitDiffActionsAndSinglePlatformDependencyInPluginXml() {
+        val doc = parsePluginXml()
+
+        val dependsNodes = doc.getElementsByTagName("depends")
+        assertEquals(1, dependsNodes.length, "plugin.xml must keep com.intellij.modules.platform as sole dependency")
+        assertEquals("com.intellij.modules.platform", dependsNodes.item(0).textContent.trim())
+
+        val gitGroup = findDeclarationById(doc, "group", "com.symudo.blockclip.GitDiffActionGroup")
+        findAddToGroup(gitGroup, "ChangesViewPopupMenu")
+        findAddToGroup(gitGroup, "ToolsMenu")
+
+        findDeclarationById(doc, "action", "com.symudo.blockclip.CopyGitDiffAction")
+        findDeclarationById(doc, "action", "com.symudo.blockclip.CopyStagedGitDiffAction")
+        findDeclarationById(doc, "action", "com.symudo.blockclip.CopyUnstagedGitDiffAction")
+        findDeclarationById(doc, "action", "com.symudo.blockclip.AddGitDiffToStackAction")
+    }
+
+    @Test
     fun testActionsUseBackgroundActionUpdateThread() {
         val actions: List<AnAction> = listOf(
             AddToStackAction(),
             CopyCodeAction(),
             CopyFolderCodeAction(),
             RemoveFromStackAction(),
-            ClipStackActionGroup()
+            ClipStackActionGroup(),
+            GitDiffActionGroup(),
+            CopyGitDiffAction(),
+            CopyStagedGitDiffAction(),
+            CopyUnstagedGitDiffAction(),
+            AddGitDiffToStackAction()
         )
         for (action in actions) {
             assertEquals(

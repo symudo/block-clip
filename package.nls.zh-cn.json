@@ -15,5 +15,9 @@
   "command.removeFolderFromStack": "从暂存栈移除文件夹相关项",
   "command.clearStack": "清空暂存栈",
   "command.copyFromExplorer": "复制资源管理器选中代码",
-  "command.addToStackFromExplorer": "加入资源管理器选中项到暂存栈"
+  "command.addToStackFromExplorer": "加入资源管理器选中项到暂存栈",
+  "command.copyGitDiff": "复制 Git 变更差异（已暂存与未暂存）",
+  "command.copyStagedGitDiff": "复制已暂存的 Git 差异",
+  "command.copyUnstagedGitDiff": "复制未暂存的 Git 差异",
+  "command.addGitDiffToStack": "加入 Git 差异到暂存栈"
 }

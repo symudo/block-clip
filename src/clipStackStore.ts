@@ -4,7 +4,7 @@ import {
   processItemsWithBoundedConcurrency,
   type SharedFileReadResult
 } from './fileReader'
-import { formatFileBlock, isBinaryFile, MAX_CONTENT_LENGTH, normalizePathKey } from './formatter'
+import { formatFileBlock, isBinaryFile, MAX_CONTENT_LENGTH, normalizePathKey, sanitizeForClipboard } from './formatter'
 
 export interface StackEntry {
   id: string
@@ -12,6 +12,7 @@ export interface StackEntry {
   relativePath: string
   language: string
   isSnippet: boolean
+  isRawBlock?: boolean
   lineRange?: string
   snippetContent?: string
   previewText: string
@@ -181,8 +182,14 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
       isCancelled: options?.isCancelled,
       onProgress: options?.onProgress,
       getFirstProcessedPath: (item) => item.fsPath,
-      canResolveSync: (item) => item.isSnippet || isBinaryFile(item.fsPath),
+      canResolveSync: (item) => Boolean(item.isRawBlock) || item.isSnippet || isBinaryFile(item.fsPath),
       resolveSync: (item) => {
+        if (item.isRawBlock) {
+          return {
+            status: 'block',
+            block: sanitizeForClipboard(item.snippetContent ?? '')
+          }
+        }
         if (!item.isSnippet && isBinaryFile(item.fsPath)) {
           return { status: 'block', block: `File: ${item.relativePath}\n` }
         }

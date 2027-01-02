@@ -5,7 +5,7 @@ import java.util.UUID
 
 data class ClipItem(
     val id: String = UUID.randomUUID().toString(),
-    val file: VirtualFile,
+    val file: VirtualFile? = null,
     val relativePath: String,
     val language: String,
     val isSnippet: Boolean,
@@ -13,5 +13,6 @@ data class ClipItem(
     val snippetContent: String? = null,
     val previewText: String = "",
     val addedAt: Long = System.currentTimeMillis(),
-    val estimatedTokens: Int = 0
+    val estimatedTokens: Int = 0,
+    val isRawBlock: Boolean = false
 )

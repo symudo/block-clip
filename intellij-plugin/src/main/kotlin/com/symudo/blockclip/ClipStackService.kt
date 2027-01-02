@@ -29,14 +29,17 @@ class ClipStackService(private val project: Project) {
     fun addItem(item: ClipItem) {
         lastClearedSnapshot = null
         if (!item.isSnippet) {
-            val targetKey = MarkdownFormatter.normalizePathKey(item.file.path)
-            val existingIndex = items.indexOfFirst {
-                !it.isSnippet && MarkdownFormatter.normalizePathKey(it.file.path) == targetKey
-            }
-            if (existingIndex != -1) {
-                items[existingIndex] = item
-                updateStatusBar()
-                return
+            val itemFile = item.file
+            if (itemFile != null) {
+                val targetKey = MarkdownFormatter.normalizePathKey(itemFile.path)
+                val existingIndex = items.indexOfFirst {
+                    !it.isSnippet && it.file != null && MarkdownFormatter.normalizePathKey(it.file.path) == targetKey
+                }
+                if (existingIndex != -1) {
+                    items[existingIndex] = item
+                    updateStatusBar()
+                    return
+                }
             }
         }
         items.add(item)
@@ -53,8 +56,9 @@ class ClipStackService(private val project: Project) {
         lastClearedSnapshot = null
         val wholeFileIndexMap = HashMap<String, Int>(items.size + newItems.size)
         items.forEachIndexed { idx, existing ->
-            if (!existing.isSnippet) {
-                wholeFileIndexMap[MarkdownFormatter.normalizePathKey(existing.file.path)] = idx
+            val existingFile = existing.file
+            if (!existing.isSnippet && existingFile != null) {
+                wholeFileIndexMap[MarkdownFormatter.normalizePathKey(existingFile.path)] = idx
             }
         }
 
@@ -62,8 +66,9 @@ class ClipStackService(private val project: Project) {
         var uniqueCount = 0
 
         for (item in newItems) {
-            if (!item.isSnippet) {
-                val key = MarkdownFormatter.normalizePathKey(item.file.path)
+            val itemFile = item.file
+            if (!item.isSnippet && itemFile != null) {
+                val key = MarkdownFormatter.normalizePathKey(itemFile.path)
                 val existingIdx = wholeFileIndexMap[key]
                 if (existingIdx != null) {
                     items[existingIdx] = item
@@ -114,7 +119,7 @@ class ClipStackService(private val project: Project) {
     fun removeByFile(file: VirtualFile): Int {
         val targetKey = MarkdownFormatter.normalizePathKey(file.path)
         val prevSize = items.size
-        items.removeAll { MarkdownFormatter.normalizePathKey(it.file.path) == targetKey }
+        items.removeAll { it.file != null && MarkdownFormatter.normalizePathKey(it.file.path) == targetKey }
         val removed = prevSize - items.size
         if (removed > 0) {
             lastClearedSnapshot = null
@@ -127,7 +132,8 @@ class ClipStackService(private val project: Project) {
     fun removeByDirectory(dir: VirtualFile): Int {
         val prevSize = items.size
         items.removeAll { item ->
-            MarkdownFormatter.isPathUnderDirectory(item.file.path, dir.path)
+            val itemFile = item.file ?: return@removeAll false
+            MarkdownFormatter.isPathUnderDirectory(itemFile.path, dir.path)
         }
         val removed = prevSize - items.size
         if (removed > 0) {

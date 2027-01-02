@@ -4,7 +4,7 @@ import { formatTokenCount } from './formatter'
 import { readVscodeFileWithBudget } from './vscodeFileReader'
 
 export interface ClipItem extends StackEntry {
-  uri: vscode.Uri
+  uri?: vscode.Uri
 }
 
 export class ClipStackManager {
@@ -123,7 +123,8 @@ export class ClipStackManager {
 
   public async formatAll(maxLength?: number, options?: FormatAllOptions<ClipItem>): Promise<FormatAllResult> {
     return this.store.formatAll(
-      (item, remainingBudget) => readVscodeFileWithBudget(item.uri, remainingBudget),
+      (item, remainingBudget) =>
+        item.uri ? readVscodeFileWithBudget(item.uri, remainingBudget) : Promise.resolve({ status: 'missing' }),
       maxLength,
       options
     )

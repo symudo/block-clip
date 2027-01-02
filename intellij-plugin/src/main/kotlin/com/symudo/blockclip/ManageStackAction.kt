@@ -111,12 +111,14 @@ class ManageStackAction : AnAction(), DumbAware {
                     }
 
                     val item = selectedValue.item
+                    val itemFile = item.file
                     val jumpLabel = BlockClipBundle.message("action.jump.to.item")
                     val removeLabel = BlockClipBundle.message("action.remove.item")
+                    val substepActions = if (itemFile != null) listOf(jumpLabel, removeLabel) else listOf(removeLabel)
 
                     return object : BaseListPopupStep<String>(
                         item.relativePath,
-                        listOf(jumpLabel, removeLabel)
+                        substepActions
                     ) {
                         override fun onChosen(actionTitle: String?, finalChoice2: Boolean): PopupStep<*>? {
                             return doFinalStep {
@@ -138,8 +140,8 @@ class ManageStackAction : AnAction(), DumbAware {
                                         },
                                         reopenPopup = { showManagePopup(project) }
                                     )
-                                } else if (actionTitle == jumpLabel) {
-                                    if (!item.file.isValid) {
+                                } else if (actionTitle == jumpLabel && itemFile != null) {
+                                    if (!itemFile.isValid) {
                                         ActionHelpers.notify(
                                             project,
                                             BlockClipBundle.message("notification.file.not.found", item.relativePath),
@@ -148,9 +150,9 @@ class ManageStackAction : AnAction(), DumbAware {
                                     } else {
                                         val editorManager = FileEditorManager.getInstance(project)
                                         val startLineZeroBased = MarkdownFormatter.parseStartLineZeroBased(item.lineRange)
-                                        val descriptor = OpenFileDescriptor(project, item.file, startLineZeroBased, 0)
+                                        val descriptor = OpenFileDescriptor(project, itemFile, startLineZeroBased, 0)
                                         if (editorManager.openTextEditor(descriptor, true) == null) {
-                                            editorManager.openFile(item.file, true)
+                                            editorManager.openFile(itemFile, true)
                                         }
                                     }
                                 }

@@ -141,6 +141,41 @@ describe('Clip Stack manifest and Explorer shortcuts', () => {
     assert.strictEqual(nlsZh['command.addToStack'].includes('文件/文件夹'), false)
     assert.strictEqual(nlsZh['command.removeFromStack'].includes('文件/文件夹'), false)
   })
+
+  it('registers Git diff commands in commandPalette and SCM menus', () => {
+    const gitCommands = [
+      'copy-code-with-path.copyGitDiff',
+      'copy-code-with-path.copyStagedGitDiff',
+      'copy-code-with-path.copyUnstagedGitDiff',
+      'copy-code-with-path.addGitDiffToStack'
+    ]
+
+    for (const command of gitCommands) {
+      assert.ok(
+        manifest.contributes.commands.some((entry) => entry.command === command),
+        `Expected ${command} in contributes.commands`
+      )
+      assert.ok(
+        (manifest.contributes.menus.commandPalette ?? []).some((entry) => entry.command === command),
+        `Expected ${command} in commandPalette`
+      )
+      assert.ok(
+        (manifest.contributes.menus['scm/title'] ?? []).some((entry) => entry.command === command),
+        `Expected ${command} in scm/title`
+      )
+    }
+
+    const groupMenu = manifest.contributes.menus['scm/resourceGroup/context'] ?? []
+    assert.ok(groupMenu.some((e) => e.command === 'copy-code-with-path.copyStagedGitDiff'))
+    assert.ok(groupMenu.some((e) => e.command === 'copy-code-with-path.copyUnstagedGitDiff'))
+    assert.ok(groupMenu.some((e) => e.command === 'copy-code-with-path.addGitDiffToStack'))
+
+    const stateMenu = manifest.contributes.menus['scm/resourceState/context'] ?? []
+    assert.ok(stateMenu.some((e) => e.command === 'copy-code-with-path.copyStagedGitDiff'))
+    assert.ok(stateMenu.some((e) => e.command === 'copy-code-with-path.copyUnstagedGitDiff'))
+    assert.ok(stateMenu.some((e) => e.command === 'copy-code-with-path.copyGitDiff'))
+    assert.ok(stateMenu.some((e) => e.command === 'copy-code-with-path.addGitDiffToStack'))
+  })
 })
 
 describe('parseCopiedFilePaths', () => {

@@ -799,16 +799,22 @@ object MarkdownFormatter {
     }
 
     fun formatClipItem(item: ClipItem, project: Project?): String {
-        val relativePath = item.relativePath.ifEmpty { getRelativePath(item.file, project) }
+        if (item.isRawBlock) {
+            return sanitizeForClipboard(item.snippetContent ?: "")
+        }
+        val itemFile = item.file
+        val relativePath = item.relativePath.ifEmpty { itemFile?.let { getRelativePath(it, project) } ?: "" }
         val fileContent = if (item.isSnippet) {
             item.snippetContent ?: ""
+        } else if (itemFile == null) {
+            ""
         } else {
             val maxLength = BlockClipSettings.getCurrentMaxLength()
-            when (val probe = inspectFileMetadata(item.file)) {
+            when (val probe = inspectFileMetadata(itemFile)) {
                 is FileMetadataProbe.Binary -> return "File: $relativePath\n"
                 is FileMetadataProbe.Missing -> ""
                 is FileMetadataProbe.CachedDocument -> if (utf8ByteLength(probe.text) > maxLength) "" else probe.text
-                is FileMetadataProbe.NeedsVfsRead -> when (val read = readUncachedVfsContent(item.file, maxLength)) {
+                is FileMetadataProbe.NeedsVfsRead -> when (val read = readUncachedVfsContent(itemFile, maxLength)) {
                     is FileReadResult.Binary -> return "File: $relativePath\n"
                     is FileReadResult.Ok -> read.content
                     else -> ""
@@ -829,17 +835,26 @@ object MarkdownFormatter {
             items = items,
             maxLength = maxLength,
             indicator = indicator,
-            fileNameOf = { it.file.name },
+            fileNameOf = { it.file?.name ?: it.relativePath },
             prepareItem = { item ->
-                val relativePath = item.relativePath.ifEmpty { getRelativePath(item.file, project) }
-                if (item.isSnippet) {
+                if (item.isRawBlock) {
                     PreparedItem.Ready(
-                        ItemResolution.Block(
-                            formatFileBlock(relativePath, item.language, item.snippetContent ?: "", item.lineRange)
-                        )
+                        ItemResolution.Block(sanitizeForClipboard(item.snippetContent ?: ""))
                     )
                 } else {
-                    prepareFileItem(item.file, relativePath, ::inspectFileMetadata)
+                    val itemFile = item.file
+                    val relativePath = item.relativePath.ifEmpty { itemFile?.let { getRelativePath(it, project) } ?: "" }
+                    if (item.isSnippet) {
+                        PreparedItem.Ready(
+                            ItemResolution.Block(
+                                formatFileBlock(relativePath, item.language, item.snippetContent ?: "", item.lineRange)
+                            )
+                        )
+                    } else if (itemFile == null) {
+                        PreparedItem.Ready(ItemResolution.Missing)
+                    } else {
+                        prepareFileItem(itemFile, relativePath, ::inspectFileMetadata)
+                    }
                 }
             },
             formatTextBlock = { item, relativePath, content ->

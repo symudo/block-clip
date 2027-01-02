@@ -25,6 +25,7 @@ import {
   resolveMaxContentLength,
   sanitizeForClipboard
 } from './formatter'
+import { type GitDiffResult, type GitDiffScope, runGitDiff } from './gitDiff'
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
 import { findOpenDocument, readVscodeFileWithBudget } from './vscodeFileReader'
@@ -1245,10 +1246,11 @@ export function activate(context: vscode.ExtensionContext) {
     ]
 
     items.forEach((item, index) => {
+      const icon = item.isRawBlock ? '$(diff)' : '$(file-code)'
       const tag = item.isSnippet ? `(${item.lineRange})` : `(${vscode.l10n.t('Whole file')})`
       const itemTokenLabel = formatTokenCount(item.estimatedTokens ?? 0)
       qpItems.push({
-        label: `${index + 1}. $(file-code) ${item.relativePath} ${tag}`,
+        label: `${index + 1}. ${icon} ${item.relativePath} ${tag}`,
         description: item.previewText ? `${itemTokenLabel} · ${item.previewText}` : itemTokenLabel,
         clipId: item.id,
         buttons: [
@@ -1303,20 +1305,28 @@ export function activate(context: vscode.ExtensionContext) {
       } else if (selected.clipId) {
         const item = items.find((i) => i.id === selected.clipId)
         if (item) {
-          try {
-            const doc = await vscode.workspace.openTextDocument(item.uri)
-            const ed = await vscode.window.showTextDocument(doc)
-            if (item.lineRange) {
-              const match = item.lineRange.match(/\d+/)
-              if (match) {
-                const lineNum = Math.min(Math.max(0, parseInt(match[0], 10) - 1), Math.max(0, doc.lineCount - 1))
-                const pos = new vscode.Position(lineNum, 0)
-                ed.selection = new vscode.Selection(pos, pos)
-                ed.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter)
+          if (item.isRawBlock || !item.uri) {
+            const doc = await vscode.workspace.openTextDocument({
+              content: item.snippetContent ?? '',
+              language: 'markdown'
+            })
+            await vscode.window.showTextDocument(doc, { preview: true })
+          } else {
+            try {
+              const doc = await vscode.workspace.openTextDocument(item.uri)
+              const ed = await vscode.window.showTextDocument(doc)
+              if (item.lineRange) {
+                const match = item.lineRange.match(/\d+/)
+                if (match) {
+                  const lineNum = Math.min(Math.max(0, parseInt(match[0], 10) - 1), Math.max(0, doc.lineCount - 1))
+                  const pos = new vscode.Position(lineNum, 0)
+                  ed.selection = new vscode.Selection(pos, pos)
+                  ed.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter)
+                }
               }
+            } catch {
+              vscode.window.showWarningMessage(vscode.l10n.t('File no longer exists: {0}', item.relativePath))
             }
-          } catch {
-            vscode.window.showWarningMessage(vscode.l10n.t('File no longer exists: {0}', item.relativePath))
           }
         }
       }
@@ -1324,6 +1334,278 @@ export function activate(context: vscode.ExtensionContext) {
 
     qp.show()
   })
+
+  // 9. Git Diff 复制与暂存栈支持（支持 SCM 标题栏、变更分组、多选文件与命令面板）
+  const resolveGitDiffContext = async (
+    args: unknown[]
+  ): Promise<{ cwd: string; filePaths: string[]; detectedScope?: GitDiffScope } | null> => {
+    let cwd: string | undefined
+    const filePaths: string[] = []
+    let detectedScope: GitDiffScope | undefined
+
+    const collectResourceUri = (candidate: unknown): void => {
+      if (!candidate || typeof candidate !== 'object') {
+        return
+      }
+      if (Array.isArray(candidate)) {
+        for (const nested of candidate) {
+          collectResourceUri(nested)
+        }
+        return
+      }
+      const obj = candidate as {
+        id?: unknown
+        rootUri?: vscode.Uri
+        resourceUri?: vscode.Uri
+        resourceStates?: unknown[]
+      }
+      if (Array.isArray(obj.resourceStates)) {
+        if (obj.id === 'index') {
+          detectedScope = 'staged'
+        } else if (obj.id === 'workingTree') {
+          detectedScope = 'unstaged'
+        }
+        if (!cwd) {
+          const firstState = obj.resourceStates[0] as { resourceUri?: vscode.Uri } | undefined
+          if (firstState?.resourceUri?.scheme === 'file') {
+            cwd = path.dirname(firstState.resourceUri.fsPath)
+          }
+        }
+        return
+      }
+      if (obj.rootUri && typeof obj.rootUri.fsPath === 'string' && obj.rootUri.scheme === 'file') {
+        if (!cwd) {
+          cwd = obj.rootUri.fsPath
+        }
+        return
+      }
+      if (obj.resourceUri && typeof obj.resourceUri.fsPath === 'string' && obj.resourceUri.scheme === 'file') {
+        filePaths.push(obj.resourceUri.fsPath)
+        if (!cwd) {
+          cwd = path.dirname(obj.resourceUri.fsPath)
+        }
+      }
+    }
+
+    for (const arg of args) {
+      collectResourceUri(arg)
+    }
+
+    if (!cwd) {
+      const activeUri = vscode.window.activeTextEditor?.document.uri
+      if (activeUri && activeUri.scheme === 'file') {
+        const activeFolder = vscode.workspace.getWorkspaceFolder(activeUri)
+        cwd = activeFolder ? activeFolder.uri.fsPath : path.dirname(activeUri.fsPath)
+      }
+    }
+
+    if (!cwd) {
+      const folders = vscode.workspace.workspaceFolders
+      if (!folders || folders.length === 0) {
+        vscode.window.showWarningMessage(vscode.l10n.t('No workspace folder open to run Git diff.'))
+        return null
+      }
+      if (folders.length === 1) {
+        cwd = folders[0].uri.fsPath
+      } else {
+        const picked = await vscode.window.showQuickPick(
+          folders.map((f) => ({
+            label: f.name,
+            description: f.uri.fsPath,
+            fsPath: f.uri.fsPath
+          })),
+          { placeHolder: vscode.l10n.t('Select a workspace root folder for Git diff') }
+        )
+        if (!picked) {
+          return null
+        }
+        cwd = picked.fsPath
+      }
+    }
+
+    return { cwd, filePaths, detectedScope }
+  }
+
+  const getGitDiffScopeLabel = (scope: GitDiffScope): string => {
+    switch (scope) {
+      case 'staged':
+        return vscode.l10n.t('Staged Changes')
+      case 'unstaged':
+        return vscode.l10n.t('Unstaged Changes')
+      default:
+        return vscode.l10n.t('Working Tree')
+    }
+  }
+
+  const handleGitDiffNonOkResult = (result: Exclude<GitDiffResult, { status: 'ok' }>, sizeMB: number): void => {
+    if (result.status === 'empty') {
+      if (result.skippedSensitiveCount > 0) {
+        vscode.window.showWarningMessage(
+          vscode.l10n.t('No copyable Git diff changes. Skipped {0} sensitive file(s).', result.skippedSensitiveCount)
+        )
+      } else if (result.scope === 'staged') {
+        vscode.window.showWarningMessage(vscode.l10n.t('No staged Git changes found.'))
+      } else if (result.scope === 'unstaged') {
+        vscode.window.showWarningMessage(vscode.l10n.t('No unstaged Git changes found.'))
+      } else {
+        vscode.window.showWarningMessage(vscode.l10n.t('No Git changes found in the working tree.'))
+      }
+      return
+    }
+    if (result.status === 'too_large') {
+      vscode.window.showWarningMessage(vscode.l10n.t('Git diff exceeds the {0}MB size limit.', sizeMB))
+      return
+    }
+    if (result.kind === 'git_not_found') {
+      vscode.window.showWarningMessage(
+        vscode.l10n.t('Git executable not found. Please install Git and ensure it is in PATH.')
+      )
+      return
+    }
+    if (result.kind === 'not_a_git_repo') {
+      vscode.window.showWarningMessage(vscode.l10n.t('The selected folder is not inside a Git repository.'))
+      return
+    }
+    if (result.kind === 'timeout') {
+      vscode.window.showWarningMessage(vscode.l10n.t('Git diff timed out while collecting changes.'))
+      return
+    }
+    vscode.window.showErrorMessage(vscode.l10n.t('Failed to get Git diff: {0}', result.message))
+  }
+
+  const executeCopyGitDiff = async (scope: GitDiffScope, args: unknown[]): Promise<void> => {
+    const ctx = await resolveGitDiffContext(args)
+    if (!ctx) {
+      return
+    }
+    const { sizeMB, maxLength } = getMaxContentConfig()
+    const result = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: vscode.l10n.t('Collecting Git diff...'),
+        cancellable: false
+      },
+      () =>
+        runGitDiff({
+          cwd: ctx.cwd,
+          scope,
+          filePaths: ctx.filePaths,
+          maxLength
+        })
+    )
+
+    if (result.status !== 'ok') {
+      handleGitDiffNonOkResult(result, sizeMB)
+      return
+    }
+
+    await vscode.env.clipboard.writeText(result.content)
+    const stats = formatStats(result.content)
+    const scopeLabel = getGitDiffScopeLabel(result.scope)
+    if (result.skippedSensitiveCount > 0) {
+      vscode.window.showInformationMessage(
+        vscode.l10n.t(
+          'Copied Git diff ({0}, {1} file(s)) [{2}]. Skipped {3} sensitive file(s).',
+          scopeLabel,
+          result.includedFileCount,
+          stats,
+          result.skippedSensitiveCount
+        )
+      )
+    } else {
+      vscode.window.showInformationMessage(
+        vscode.l10n.t('Copied Git diff ({0}, {1} file(s)) [{2}].', scopeLabel, result.includedFileCount, stats)
+      )
+    }
+  }
+
+  const copyGitDiffCommand = vscode.commands.registerCommand(
+    'copy-code-with-path.copyGitDiff',
+    async (...args: unknown[]) => {
+      await executeCopyGitDiff('all', args)
+    }
+  )
+
+  const copyStagedGitDiffCommand = vscode.commands.registerCommand(
+    'copy-code-with-path.copyStagedGitDiff',
+    async (...args: unknown[]) => {
+      await executeCopyGitDiff('staged', args)
+    }
+  )
+
+  const copyUnstagedGitDiffCommand = vscode.commands.registerCommand(
+    'copy-code-with-path.copyUnstagedGitDiff',
+    async (...args: unknown[]) => {
+      await executeCopyGitDiff('unstaged', args)
+    }
+  )
+
+  const addGitDiffToStackCommand = vscode.commands.registerCommand(
+    'copy-code-with-path.addGitDiffToStack',
+    async (...args: unknown[]) => {
+      const ctx = await resolveGitDiffContext(args)
+      if (!ctx) {
+        return
+      }
+      const scope: GitDiffScope = ctx.detectedScope ?? 'all'
+      const { sizeMB, maxLength } = getMaxContentConfig()
+      const result = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: vscode.l10n.t('Collecting Git diff...'),
+          cancellable: false
+        },
+        () =>
+          runGitDiff({
+            cwd: ctx.cwd,
+            scope,
+            filePaths: ctx.filePaths,
+            maxLength
+          })
+      )
+
+      if (result.status !== 'ok') {
+        handleGitDiffNonOkResult(result, sizeMB)
+        return
+      }
+
+      const scopeLabel = getGitDiffScopeLabel(result.scope)
+      const label =
+        result.scopedPaths.length > 0
+          ? `Git Diff (${scopeLabel}: ${result.scopedPaths.join(', ')})`
+          : `Git Diff (${scopeLabel})`
+      const preview = vscode.l10n.t('{0} file(s)', result.includedFileCount)
+
+      stackManager.addItem({
+        id: `git-diff#${result.scope}#${Date.now()}#${Math.random().toString(36).substring(2, 7)}`,
+        fsPath: result.repoRoot,
+        relativePath: label,
+        language: 'diff',
+        isSnippet: true,
+        isRawBlock: true,
+        lineRange: vscode.l10n.t('Git Diff'),
+        snippetContent: result.content,
+        previewText: preview,
+        addedAt: Date.now(),
+        estimatedTokens: estimateTokens(result.content)
+      })
+
+      if (result.skippedSensitiveCount > 0) {
+        vscode.window.showInformationMessage(
+          vscode.l10n.t(
+            'Added Git diff ({0}) to clip stack (skipped {1} sensitive file(s)). Total: {2} item(s).',
+            scopeLabel,
+            result.skippedSensitiveCount,
+            stackManager.count()
+          )
+        )
+      } else {
+        vscode.window.showInformationMessage(
+          vscode.l10n.t('Added Git diff ({0}) to clip stack. Total: {1} item(s).', scopeLabel, stackManager.count())
+        )
+      }
+    }
+  )
 
   context.subscriptions.push(
     copySelectionCommand,
@@ -1340,6 +1622,10 @@ export function activate(context: vscode.ExtensionContext) {
     copyStackCommand,
     clearStackCommand,
     manageStackCommand,
+    copyGitDiffCommand,
+    copyStagedGitDiffCommand,
+    copyUnstagedGitDiffCommand,
+    addGitDiffToStackCommand,
     stackManager.getStatusBarItem()
   )
 }

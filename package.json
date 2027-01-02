@@ -76,6 +76,22 @@
       {
         "command": "copy-code-with-path.addToStackFromExplorer",
         "title": "%command.addToStackFromExplorer%"
+      },
+      {
+        "command": "copy-code-with-path.copyGitDiff",
+        "title": "%command.copyGitDiff%"
+      },
+      {
+        "command": "copy-code-with-path.copyStagedGitDiff",
+        "title": "%command.copyStagedGitDiff%"
+      },
+      {
+        "command": "copy-code-with-path.copyUnstagedGitDiff",
+        "title": "%command.copyUnstagedGitDiff%"
+      },
+      {
+        "command": "copy-code-with-path.addGitDiffToStack",
+        "title": "%command.addGitDiffToStack%"
       }
     ],
     "keybindings": [
@@ -127,6 +143,22 @@
         {
           "command": "copy-code-with-path.addToStackFromExplorer",
           "when": "false"
+        },
+        {
+          "command": "copy-code-with-path.copyGitDiff",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "copy-code-with-path.copyStagedGitDiff",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "copy-code-with-path.copyUnstagedGitDiff",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "copy-code-with-path.addGitDiffToStack",
+          "when": "workspaceFolderCount > 0"
         }
       ],
       "copy-code-with-path.stackSubmenu": [
@@ -225,6 +257,72 @@
           "when": "resourceScheme == 'file' || resourceScheme == 'untitled'",
           "submenu": "copy-code-with-path.stackSubmenu",
           "group": "9_cutcopypaste@101"
+        }
+      ],
+      "scm/title": [
+        {
+          "command": "copy-code-with-path.copyGitDiff",
+          "when": "scmProvider == git",
+          "group": "blockclip@1"
+        },
+        {
+          "command": "copy-code-with-path.copyStagedGitDiff",
+          "when": "scmProvider == git",
+          "group": "blockclip@2"
+        },
+        {
+          "command": "copy-code-with-path.copyUnstagedGitDiff",
+          "when": "scmProvider == git",
+          "group": "blockclip@3"
+        },
+        {
+          "command": "copy-code-with-path.addGitDiffToStack",
+          "when": "scmProvider == git",
+          "group": "blockclip@4"
+        }
+      ],
+      "scm/resourceGroup/context": [
+        {
+          "command": "copy-code-with-path.copyStagedGitDiff",
+          "when": "scmProvider == git && scmResourceGroup == index",
+          "group": "blockclip@1"
+        },
+        {
+          "command": "copy-code-with-path.copyUnstagedGitDiff",
+          "when": "scmProvider == git && scmResourceGroup == workingTree",
+          "group": "blockclip@1"
+        },
+        {
+          "command": "copy-code-with-path.copyGitDiff",
+          "when": "scmProvider == git && scmResourceGroup != index && scmResourceGroup != workingTree",
+          "group": "blockclip@1"
+        },
+        {
+          "command": "copy-code-with-path.addGitDiffToStack",
+          "when": "scmProvider == git",
+          "group": "blockclip@2"
+        }
+      ],
+      "scm/resourceState/context": [
+        {
+          "command": "copy-code-with-path.copyStagedGitDiff",
+          "when": "scmProvider == git && scmResourceGroup == index",
+          "group": "blockclip@1"
+        },
+        {
+          "command": "copy-code-with-path.copyUnstagedGitDiff",
+          "when": "scmProvider == git && scmResourceGroup == workingTree",
+          "group": "blockclip@1"
+        },
+        {
+          "command": "copy-code-with-path.copyGitDiff",
+          "when": "scmProvider == git",
+          "group": "blockclip@2"
+        },
+        {
+          "command": "copy-code-with-path.addGitDiffToStack",
+          "when": "scmProvider == git",
+          "group": "blockclip@3"
         }
       ]
     },

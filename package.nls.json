@@ -15,5 +15,9 @@
   "command.removeFolderFromStack": "Remove Folder from Clip Stack",
   "command.clearStack": "Clear Entire Clip Stack",
   "command.copyFromExplorer": "Copy Selected Explorer Code",
-  "command.addToStackFromExplorer": "Add Selected Explorer Items to Clip Stack"
+  "command.addToStackFromExplorer": "Add Selected Explorer Items to Clip Stack",
+  "command.copyGitDiff": "Copy Git Diff (Staged & Unstaged)",
+  "command.copyStagedGitDiff": "Copy Staged Git Diff",
+  "command.copyUnstagedGitDiff": "Copy Unstaged Git Diff",
+  "command.addGitDiffToStack": "Add Git Diff to Clip Stack"
 }

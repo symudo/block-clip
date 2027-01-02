@@ -96,5 +96,31 @@
                     class="com.symudo.blockclip.ClearStackAction"
                     text="Clear Entire Clip Stack"/>
         </group>
+
+        <group id="com.symudo.blockclip.GitDiffActionGroup"
+               class="com.symudo.blockclip.GitDiffActionGroup"
+               text="Copy Git Diff (BlockClip)"
+               popup="true">
+            <add-to-group group-id="ChangesViewPopupMenu" anchor="last"/>
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+
+            <action id="com.symudo.blockclip.CopyGitDiffAction"
+                    class="com.symudo.blockclip.CopyGitDiffAction"
+                    text="Copy Git Diff (Staged &amp; Unstaged)"
+                    description="Copy staged and unstaged Git diff as Markdown"/>
+            <action id="com.symudo.blockclip.CopyStagedGitDiffAction"
+                    class="com.symudo.blockclip.CopyStagedGitDiffAction"
+                    text="Copy Staged Git Diff"
+                    description="Copy staged Git diff (git diff --cached) as Markdown"/>
+            <action id="com.symudo.blockclip.CopyUnstagedGitDiffAction"
+                    class="com.symudo.blockclip.CopyUnstagedGitDiffAction"
+                    text="Copy Unstaged Git Diff"
+                    description="Copy unstaged Git diff as Markdown"/>
+            <separator/>
+            <action id="com.symudo.blockclip.AddGitDiffToStackAction"
+                    class="com.symudo.blockclip.AddGitDiffToStackAction"
+                    text="Add Git Diff to Clip Stack"
+                    description="Add working-tree Git diff snapshot to Clip Stack"/>
+        </group>
     </actions>
 </idea-plugin>
