@@ -19,7 +19,7 @@ import {
   isBinaryFile,
   normalizePathKey
 } from './formatter'
-import { findOpenDocument } from './vscodeFileReader'
+import { createOpenDocumentIndex, findOpenDocument } from './vscodeFileReader'
 import { createItemProgressCallback, getErrorMessage, getMaxContentConfig, getRelativePath } from './workspaceUtils'
 
 export function registerClipStackCommands(stackManager: ClipStackManager): vscode.Disposable[] {
@@ -105,11 +105,12 @@ export function registerClipStackCommands(stackManager: ClipStackManager): vscod
       const wholeFilePreview = vscode.l10n.t('Whole file content')
       const MAX_OPEN_DOC_TOKEN_SAMPLE_CHARS = 256 * 1024
       const statLimiter = createConcurrencyLimiter(DEFAULT_FILE_READ_CONCURRENCY)
+      const openDocIndex = createOpenDocumentIndex()
       const itemsToAdd = await Promise.all(
         fileUris.map((uri) =>
           statLimiter.run(async () => {
             const relPath = getRelativePath(uri)
-            const openDoc = findOpenDocument(uri)
+            const openDoc = findOpenDocument(uri, openDocIndex)
             const lang = getLanguage(uri.fsPath, openDoc?.languageId)
             let estimatedTokens = 0
             if (isBinaryFile(uri.fsPath)) {
