@@ -9,6 +9,7 @@ import {
   createStubEvent,
   type DomEnvironment,
   getClosedShadowRoot,
+  matchesSelector,
   type StubElement,
   type StubShadowRoot
 } from './userscriptDomStub'
@@ -741,16 +742,6 @@ type ResolveCompactComposerBoxFn = (
   options?: { preferVisualCard?: boolean }
 ) => StubElement | null
 
-interface ZipBootExports {
-  runInstantPackAndInject: (rawText: string) => Promise<boolean>
-  pauseInstantInjectForSensitiveReview: (sensitiveCount: number) => void
-  getIsOpen: () => boolean
-  panelEl: StubElement
-  sensitiveAlertEl: StubElement
-  dockBtn: StubElement
-  instantClipboardBtn: StubElement
-}
-
 interface ZipDomHarness {
   env: DomEnvironment
   hostId: string
@@ -759,9 +750,9 @@ interface ZipDomHarness {
   boot: () => void
   site: SiteAdapterApi
   resolveCompactComposerBox?: ResolveCompactComposerBoxFn
-  bootApi: ZipBootExports | null
+  runInstantPackAndInject: ((rawText: string) => Promise<boolean>) | null
   injectedArtifacts: Array<{ name: string; blob: Blob }>
-  clipboardTriggerCalls: number
+  clipboardReadCalls: number
   cleanup: () => void
 }
 
@@ -785,8 +776,7 @@ interface PasteDomHarness {
   cleanup: () => void
 }
 
-const ZIP_BOOT_TAIL_RE =
-  /syncModeUI\(\)\r?\n\s*onRouteOrWake\(8000, true\)\r?\n\s*requestAnimationFrame\(syncAllPositions\)/
+const ZIP_BOOT_END_RE = /\r?\n {2}\}\r?\n\r?\n {2}if \(document\.body\) boot\(\)/
 
 function createZipDomHarness(
   scriptFileName: string,
@@ -801,11 +791,16 @@ function createZipDomHarness(
   const scriptPath = path.join(USERSCRIPT_DIR, scriptFileName)
   const rawSource = fs.readFileSync(scriptPath, 'utf8')
   assert.ok(BOOT_GUARD_RE.test(rawSource), `Expected boot guard in ${scriptFileName}`)
-  assert.ok(ZIP_BOOT_TAIL_RE.test(rawSource), `Expected boot tail in ${scriptFileName}`)
+  assert.ok(ZIP_BOOT_END_RE.test(rawSource), `Expected boot() boundary in ${scriptFileName}`)
 
+  let clipboardReadCalls = 0
   const env = createDomEnvironment(hostname, {
     viewportWidth: options.viewportWidth,
-    viewportHeight: options.viewportHeight
+    viewportHeight: options.viewportHeight,
+    clipboardReadText: async () => {
+      clipboardReadCalls += 1
+      return ''
+    }
   })
   if (options.preExistingHostId && env.document.body) {
     const existing = env.document.createElement('div')
@@ -815,7 +810,6 @@ function createZipDomHarness(
   options.setupDom?.(env)
 
   const injectedArtifacts: Array<{ name: string; blob: Blob }> = []
-  let clipboardTriggerCalls = 0
   const topApiHolder: {
     current: {
       boot: () => void
@@ -824,30 +818,15 @@ function createZipDomHarness(
       hostId: string
     } | null
   } = { current: null }
-  const bootApiHolder: { current: ZipBootExports | null } = { current: null }
+  const runInstantHolder: { current: ((rawText: string) => Promise<boolean>) | null } = { current: null }
 
   const withBootHook = rawSource.replace(
-    ZIP_BOOT_TAIL_RE,
-    `performInjectArtifact = async (artifact) => {
+    ZIP_BOOT_END_RE,
+    `\n    performInjectArtifact = async (artifact) => {
       globalThis.__BC_RECORD_INJECT__(artifact)
       return true
     }
-    const __origRunInstantFromClipboard = runInstantFromClipboard
-    runInstantFromClipboard = async () => {
-      globalThis.__BC_RECORD_CLIPBOARD_TRIGGER__()
-      return false
-    }
-    void __origRunInstantFromClipboard
-    globalThis.__BC_EXPORT_BOOT__({
-      runInstantPackAndInject,
-      pauseInstantInjectForSensitiveReview,
-      getIsOpen: () => isOpen,
-      panelEl,
-      sensitiveAlertEl,
-      dockBtn,
-      instantClipboardBtn
-    })
-    $&`
+    globalThis.__BC_EXPORT_RUN_INSTANT__(runInstantPackAndInject)$&`
   )
 
   const instrumentedSource = withBootHook.replace(
@@ -866,14 +845,11 @@ function createZipDomHarness(
     __BC_RECORD_INJECT__: (artifact: { name: string; blob: Blob }) => {
       injectedArtifacts.push(artifact)
     },
-    __BC_RECORD_CLIPBOARD_TRIGGER__: () => {
-      clipboardTriggerCalls += 1
-    },
     __BC_EXPORT_TOP__: (api: NonNullable<typeof topApiHolder.current>) => {
       topApiHolder.current = api
     },
-    __BC_EXPORT_BOOT__: (api: ZipBootExports) => {
-      bootApiHolder.current = api
+    __BC_EXPORT_RUN_INSTANT__: (fn: (rawText: string) => Promise<boolean>) => {
+      runInstantHolder.current = fn
     }
   }
 
@@ -893,10 +869,10 @@ function createZipDomHarness(
     boot: () => topApi?.boot(),
     site: topApi?.site as SiteAdapterApi,
     resolveCompactComposerBox: topApi?.resolveCompactComposerBox,
-    bootApi: bootApiHolder.current,
+    runInstantPackAndInject: runInstantHolder.current,
     injectedArtifacts,
-    get clipboardTriggerCalls() {
-      return clipboardTriggerCalls
+    get clipboardReadCalls() {
+      return clipboardReadCalls
     },
     cleanup: () => env.cleanup()
   }
@@ -1020,9 +996,50 @@ function makeVisibleElement(
 }
 
 describe('Userscript VM DOM tests: security, closed shadow, docking, and sensitive pauses', () => {
+  describe('userscriptDomStub selector parser fail-fast validation', () => {
+    it('throws explicit errors on unsupported combinators, pseudo-classes, and malformed selectors', () => {
+      const env = createDomEnvironment('gemini.google.com')
+      try {
+        const div = env.document.createElement('div')
+        div.id = 'box'
+        div.className = 'card'
+        env.document.body?.appendChild(div)
+
+        const unsupported = [
+          '',
+          '   ',
+          'div > span',
+          'div + span',
+          'div ~ span',
+          'div:not(.hidden)',
+          ':is(div, span)',
+          'div::before',
+          'div:hover',
+          'div[data-x="1"',
+          'div[data-x~="1"]',
+          'div[data-x="1" i]',
+          'div.',
+          'div#',
+          'div, ',
+          ', div',
+          'div$bad'
+        ]
+        for (const selector of unsupported) {
+          assert.throws(
+            () => matchesSelector(div, selector),
+            /Unsupported|Invalid|Unclosed|Unmatched|Empty|Trailing/,
+            `Expected selector ${JSON.stringify(selector)} to fail fast`
+          )
+        }
+      } finally {
+        env.cleanup()
+      }
+    })
+  })
+
   describe('Closed Shadow DOM isolation, style fallback, boot idempotency, and isTrusted guards', () => {
     for (const script of BLOCKCLIP_ZIP_SCRIPTS) {
-      it(`${script.name}: mounts closed shadow root, falls back to <style>, stays idempotent, and enforces isTrusted`, () => {
+      it(`${script.name}: mounts closed shadow root, falls back to <style>, stays idempotent, and enforces isTrusted`, async () => {
         const harness = createZipDomHarness(script.name, script.hostname, {
           setupDom: (env) => {
             const editor = makeVisibleElement(
@@ -1062,41 +1079,42 @@ describe('Userscript VM DOM tests: security, closed shadow, docking, and sensiti
           assert.strictEqual(harness.env.attachShadowCalls.length, 1)
           assert.strictEqual(harness.env.document.querySelectorAll(`#${harness.hostId}`).length, 1)
 
-          assert.ok(harness.bootApi)
+          const panelEl = harness.shadow.querySelector('.bc-panel')
+          const dockBtn = harness.shadow.querySelector('.bc-composer-dock-btn')
+          const instantClipboardBtn = harness.shadow.querySelector('.bc-quick-btn')
+          assert.ok(panelEl, 'Expected .bc-panel inside closed shadow root')
+          assert.ok(dockBtn, 'Expected .bc-composer-dock-btn inside closed shadow root')
+          assert.ok(instantClipboardBtn, 'Expected .bc-quick-btn inside closed shadow root')
 
           // Untrusted click on dockBtn & instantClipboardBtn must be ignored
-          harness.bootApi.dockBtn.dispatchEvent(
-            createStubEvent('click', { isTrusted: false, target: harness.bootApi.dockBtn })
-          )
-          harness.bootApi.instantClipboardBtn.dispatchEvent(
-            createStubEvent('click', { isTrusted: false, target: harness.bootApi.instantClipboardBtn })
-          )
-          assert.strictEqual(harness.clipboardTriggerCalls, 0)
+          dockBtn.dispatchEvent(createStubEvent('click', { isTrusted: false, target: dockBtn }))
+          instantClipboardBtn.dispatchEvent(createStubEvent('click', { isTrusted: false, target: instantClipboardBtn }))
+          await new Promise((resolve) => setTimeout(resolve, 10))
+          assert.strictEqual(harness.clipboardReadCalls, 0)
 
-          // Trusted click on dockBtn invokes clipboard instant flow
-          harness.bootApi.dockBtn.dispatchEvent(
-            createStubEvent('click', { isTrusted: true, target: harness.bootApi.dockBtn })
-          )
-          assert.strictEqual(harness.clipboardTriggerCalls, 1)
+          // Trusted click on dockBtn invokes real runInstantFromClipboard() -> clipboard.readText()
+          dockBtn.dispatchEvent(createStubEvent('click', { isTrusted: true, target: dockBtn }))
+          await new Promise((resolve) => setTimeout(resolve, 10))
+          assert.strictEqual(harness.clipboardReadCalls, 1)
 
           // Untrusted keydown (Alt+B) must not toggle panel
-          assert.strictEqual(harness.bootApi.getIsOpen(), false)
+          assert.strictEqual(panelEl.classList.contains('hidden'), true)
           harness.env.window.dispatchEvent(
             createStubEvent('keydown', { isTrusted: false, altKey: true, code: 'KeyB', key: 'b' })
           )
-          assert.strictEqual(harness.bootApi.getIsOpen(), false)
+          assert.strictEqual(panelEl.classList.contains('hidden'), true)
 
           // Trusted keydown (Alt+B) opens panel; untrusted Escape does not close; trusted Escape closes
           harness.env.window.dispatchEvent(
             createStubEvent('keydown', { isTrusted: true, altKey: true, code: 'KeyB', key: 'b' })
           )
-          assert.strictEqual(harness.bootApi.getIsOpen(), true)
+          assert.strictEqual(panelEl.classList.contains('hidden'), false)
 
           harness.env.window.dispatchEvent(createStubEvent('keydown', { isTrusted: false, key: 'Escape' }))
-          assert.strictEqual(harness.bootApi.getIsOpen(), true)
+          assert.strictEqual(panelEl.classList.contains('hidden'), false)
 
           harness.env.window.dispatchEvent(createStubEvent('keydown', { isTrusted: true, key: 'Escape' }))
-          assert.strictEqual(harness.bootApi.getIsOpen(), false)
+          assert.strictEqual(panelEl.classList.contains('hidden'), true)
 
           // Untrusted paste event with BlockClip payload must be ignored
           const editor = harness.site.findEditor()
@@ -1509,7 +1527,13 @@ describe('Userscript VM DOM tests: security, closed shadow, docking, and sensiti
       it(`${script.name}: pauses instant inject and opens review panel on sensitive file, proceeds on clean payload`, async () => {
         const harness = createZipDomHarness(script.name, script.hostname)
         try {
-          assert.ok(harness.bootApi, 'Expected boot() to export sensitive-file pause hooks')
+          assert.ok(harness.shadow, 'Expected closed shadow root')
+          assert.ok(harness.runInstantPackAndInject, 'Expected runInstantPackAndInject hook')
+
+          const panelEl = harness.shadow.querySelector('.bc-panel')
+          const sensitiveAlertEl = harness.shadow.querySelector('.bc-alert')
+          assert.ok(panelEl, 'Expected .bc-panel inside closed shadow root')
+          assert.ok(sensitiveAlertEl, 'Expected .bc-alert inside closed shadow root')
 
           const sensitivePayload = [
             'File: .env',
@@ -1525,19 +1549,22 @@ describe('Userscript VM DOM tests: security, closed shadow, docking, and sensiti
             '```'
           ].join('\n')
 
-          assert.strictEqual(harness.bootApi.panelEl.classList.contains('hidden'), true)
-          const sensitiveOk = await harness.bootApi.runInstantPackAndInject(sensitivePayload)
+          assert.strictEqual(panelEl.classList.contains('hidden'), true)
+          const sensitiveOk = await harness.runInstantPackAndInject(sensitivePayload)
           assert.strictEqual(sensitiveOk, false, 'Instant inject must pause and return false for sensitive files')
           assert.strictEqual(harness.injectedArtifacts.length, 0, 'performInjectArtifact must be skipped on pause')
-          assert.strictEqual(harness.bootApi.getIsOpen(), true, 'Review panel must open on sensitive-file pause')
-          assert.strictEqual(harness.bootApi.panelEl.classList.contains('hidden'), false)
-          assert.strictEqual(harness.bootApi.sensitiveAlertEl.style.display, 'flex')
+          assert.strictEqual(
+            panelEl.classList.contains('hidden'),
+            false,
+            'Review panel must open on sensitive-file pause'
+          )
+          assert.strictEqual(sensitiveAlertEl.style.display, 'flex')
 
           const cleanPayload = ['File: src/app.ts', '', '```ts', 'export const ok = true', '```'].join('\n')
-          const cleanOk = await harness.bootApi.runInstantPackAndInject(cleanPayload)
+          const cleanOk = await harness.runInstantPackAndInject(cleanPayload)
           assert.strictEqual(cleanOk, true, 'Clean payload must proceed through performInjectArtifact')
           assert.strictEqual(harness.injectedArtifacts.length, 1)
-          assert.strictEqual(harness.bootApi.sensitiveAlertEl.style.display, 'none')
+          assert.strictEqual(sensitiveAlertEl.style.display, 'none')
         } finally {
           harness.cleanup()
         }

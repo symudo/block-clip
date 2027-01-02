@@ -9,32 +9,23 @@ export interface StubRect {
   y: number
 }
 
+export interface StubClipboardData {
+  getData: (type: string) => string
+  files: unknown[]
+  items: unknown[]
+}
+
 export interface StubEventInit {
   isTrusted?: boolean
   target?: unknown
-  bubbles?: boolean
-  cancelable?: boolean
   key?: string
   code?: string
-  keyCode?: number
   altKey?: boolean
   ctrlKey?: boolean
   metaKey?: boolean
   shiftKey?: boolean
-  repeat?: boolean
-  isComposing?: boolean
-  button?: number
-  pointerId?: number
-  pointerType?: string
-  clientX?: number
-  clientY?: number
-  persisted?: boolean
   composedPath?: unknown[]
-  clipboardData?: {
-    getData: (type: string) => string
-    files: unknown[]
-    items: unknown[]
-  }
+  clipboardData?: StubClipboardData
 }
 
 export interface StubEvent {
@@ -42,31 +33,18 @@ export interface StubEvent {
   isTrusted: boolean
   target: unknown
   currentTarget: unknown
-  bubbles: boolean
-  cancelable: boolean
   defaultPrevented: boolean
   propagationStopped: boolean
   immediatePropagationStopped: boolean
   key: string
   code: string
-  keyCode: number
   altKey: boolean
   ctrlKey: boolean
   metaKey: boolean
   shiftKey: boolean
   repeat: boolean
   isComposing: boolean
-  button: number
-  pointerId: number
-  pointerType: string
-  clientX: number
-  clientY: number
-  persisted: boolean
-  clipboardData?: {
-    getData: (type: string) => string
-    files: unknown[]
-    items: unknown[]
-  }
+  clipboardData?: StubClipboardData
   composedPath: () => unknown[]
   preventDefault: () => void
   stopPropagation: () => void
@@ -74,6 +52,7 @@ export interface StubEvent {
 }
 
 type EventListenerFn = (event: StubEvent) => void
+type ListenerOptions = boolean | { capture?: boolean; once?: boolean; passive?: boolean }
 
 interface ListenerEntry {
   listener: EventListenerFn
@@ -81,14 +60,20 @@ interface ListenerEntry {
   once: boolean
 }
 
-function normalizeCapture(options?: boolean | { capture?: boolean; once?: boolean; passive?: boolean }): boolean {
-  if (typeof options === 'boolean') return options
-  return Boolean(options?.capture)
+const DEFAULT_COMPUTED_STYLE: Readonly<Record<string, string>> = {
+  display: 'block',
+  visibility: 'visible',
+  opacity: '1',
+  backgroundColor: 'rgba(0, 0, 0, 0)',
+  borderTopLeftRadius: '0px',
+  borderLeftWidth: '0px',
+  borderTopWidth: '0px',
+  boxShadow: 'none',
+  paddingLeft: '0px'
 }
 
-function normalizeOnce(options?: boolean | { capture?: boolean; once?: boolean; passive?: boolean }): boolean {
-  if (typeof options === 'object' && options !== null) return Boolean(options.once)
-  return false
+function normalizeCapture(options?: ListenerOptions): boolean {
+  return typeof options === 'boolean' ? options : Boolean(options?.capture)
 }
 
 export function createStubEvent(type: string, init: StubEventInit = {}): StubEvent {
@@ -98,26 +83,17 @@ export function createStubEvent(type: string, init: StubEventInit = {}): StubEve
     isTrusted: init.isTrusted ?? false,
     target: init.target ?? null,
     currentTarget: null,
-    bubbles: init.bubbles ?? false,
-    cancelable: init.cancelable ?? true,
     defaultPrevented: false,
     propagationStopped: false,
     immediatePropagationStopped: false,
     key: init.key ?? '',
     code: init.code ?? '',
-    keyCode: init.keyCode ?? 0,
     altKey: init.altKey ?? false,
     ctrlKey: init.ctrlKey ?? false,
     metaKey: init.metaKey ?? false,
     shiftKey: init.shiftKey ?? false,
-    repeat: init.repeat ?? false,
-    isComposing: init.isComposing ?? false,
-    button: init.button ?? 0,
-    pointerId: init.pointerId ?? 1,
-    pointerType: init.pointerType ?? 'mouse',
-    clientX: init.clientX ?? 0,
-    clientY: init.clientY ?? 0,
-    persisted: init.persisted ?? false,
+    repeat: false,
+    isComposing: false,
     clipboardData: init.clipboardData,
     composedPath: () => [...path],
     preventDefault: () => {
@@ -137,30 +113,21 @@ export function createStubEvent(type: string, init: StubEventInit = {}): StubEve
 export class StubEventTarget {
   private readonly listeners = new Map<string, ListenerEntry[]>()
 
-  addEventListener(
-    type: string,
-    listener: EventListenerFn | null | undefined,
-    options?: boolean | { capture?: boolean; once?: boolean; passive?: boolean }
-  ): void {
+  addEventListener(type: string, listener: EventListenerFn | null | undefined, options?: ListenerOptions): void {
     if (typeof listener !== 'function') return
     const capture = normalizeCapture(options)
-    const once = normalizeOnce(options)
+    const once = typeof options === 'object' && options !== null ? Boolean(options.once) : false
     let list = this.listeners.get(type)
     if (!list) {
       list = []
       this.listeners.set(type, list)
     }
-    const exists = list.some((entry) => entry.listener === listener && entry.capture === capture)
-    if (!exists) {
+    if (!list.some((entry) => entry.listener === listener && entry.capture === capture)) {
       list.push({ listener, capture, once })
     }
   }
 
-  removeEventListener(
-    type: string,
-    listener: EventListenerFn | null | undefined,
-    options?: boolean | { capture?: boolean }
-  ): void {
+  removeEventListener(type: string, listener: EventListenerFn | null | undefined, options?: ListenerOptions): void {
     if (typeof listener !== 'function') return
     const list = this.listeners.get(type)
     if (!list) return
@@ -170,18 +137,14 @@ export class StubEventTarget {
   }
 
   dispatchEvent(event: StubEvent): boolean {
-    if (event.target === null || event.target === undefined) {
-      event.target = this
-    }
+    if (event.target === null || event.target === undefined) event.target = this
     event.currentTarget = this
     const list = this.listeners.get(event.type)
     if (!list || list.length === 0) return !event.defaultPrevented
 
     for (const entry of [...list]) {
       if (event.immediatePropagationStopped) break
-      if (entry.once) {
-        this.removeEventListener(event.type, entry.listener, entry.capture)
-      }
+      if (entry.once) this.removeEventListener(event.type, entry.listener, entry.capture)
       entry.listener(event)
     }
     return !event.defaultPrevented
@@ -192,7 +155,7 @@ export class StubNode extends StubEventTarget {
   readonly nodeType: number
   parentNode: StubNode | null = null
   readonly childNodes: StubNode[] = []
-  ownerDocument: StubDocument | null = null
+  ownerDocument: StubDocument | null
 
   constructor(nodeType: number, ownerDocument: StubDocument | null = null) {
     super()
@@ -205,7 +168,7 @@ export class StubNode extends StubEventTarget {
   }
 
   get firstChild(): StubNode | null {
-    return this.childNodes.length > 0 ? this.childNodes[0] : null
+    return this.childNodes[0] ?? null
   }
 
   get isConnected(): boolean {
@@ -223,9 +186,7 @@ export class StubNode extends StubEventTarget {
   }
 
   set textContent(value: string) {
-    for (const child of this.childNodes) {
-      child.parentNode = null
-    }
+    for (const child of this.childNodes) child.parentNode = null
     this.childNodes.length = 0
     if (value) {
       const textNode = new StubTextNode(String(value), this.ownerDocument)
@@ -242,9 +203,7 @@ export class StubNode extends StubEventTarget {
       }
       return child
     }
-    if (child.parentNode) {
-      child.parentNode.removeChild(child)
-    }
+    if (child.parentNode) child.parentNode.removeChild(child)
     child.parentNode = this
     this.childNodes.push(child)
     return child
@@ -267,6 +226,14 @@ export class StubNode extends StubEventTarget {
       cur = cur.parentNode
     }
     return false
+  }
+
+  querySelector(selector: string): StubElement | null {
+    return collectMatchingElements(this, selector)[0] ?? null
+  }
+
+  querySelectorAll(selector: string): StubElement[] {
+    return collectMatchingElements(this, selector)
   }
 }
 
@@ -306,73 +273,80 @@ interface ParsedCompoundSelector {
   attrs: ParsedAttrSelector[]
 }
 
-function splitSelectorList(selector: string): string[] {
-  const parts: string[] = []
-  let current = ''
-  let quote = ''
-  let bracketDepth = 0
-  for (let i = 0; i < selector.length; i++) {
-    const ch = selector[i]
-    if (quote) {
-      current += ch
-      if (ch === quote) quote = ''
-      continue
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch
-      current += ch
-    } else if (ch === '[') {
-      bracketDepth++
-      current += ch
-    } else if (ch === ']') {
-      bracketDepth = Math.max(0, bracketDepth - 1)
-      current += ch
-    } else if (ch === ',' && bracketDepth === 0) {
-      if (current.trim()) parts.push(current.trim())
-      current = ''
-    } else {
-      current += ch
-    }
-  }
-  if (current.trim()) parts.push(current.trim())
-  return parts
-}
+const UNSUPPORTED_COMBINATORS = new Set(['>', '+', '~'])
 
-function splitDescendantChain(singleSelector: string): string[] {
-  const parts: string[] = []
-  let current = ''
+function tokenizeSelectorList(selector: string): string[][] {
+  const trimmed = selector.trim()
+  if (!trimmed) throw new Error('Invalid empty CSS selector')
+
+  const chains: string[][] = []
+  let chain: string[] = []
+  let token = ''
   let quote = ''
   let bracketDepth = 0
-  for (let i = 0; i < singleSelector.length; i++) {
-    const ch = singleSelector[i]
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]
     if (quote) {
-      current += ch
+      token += ch
       if (ch === quote) quote = ''
       continue
     }
     if (ch === '"' || ch === "'") {
       quote = ch
-      current += ch
+      token += ch
     } else if (ch === '[') {
       bracketDepth++
-      current += ch
+      token += ch
     } else if (ch === ']') {
-      bracketDepth = Math.max(0, bracketDepth - 1)
-      current += ch
-    } else if (/\s/.test(ch) && bracketDepth === 0) {
-      if (current) {
-        parts.push(current)
-        current = ''
+      if (bracketDepth === 0) throw new Error(`Unmatched "]" in CSS selector "${selector}"`)
+      bracketDepth--
+      token += ch
+    } else if (bracketDepth === 0 && UNSUPPORTED_COMBINATORS.has(ch)) {
+      throw new Error(`Unsupported CSS selector combinator "${ch}" in "${selector}"`)
+    } else if (bracketDepth === 0 && ch === ':') {
+      throw new Error(`Unsupported CSS pseudo-class/element in "${selector}"`)
+    } else if (bracketDepth === 0 && ch === ',') {
+      if (token) {
+        chain.push(token)
+        token = ''
+      }
+      if (chain.length === 0) throw new Error(`Empty selector segment in "${selector}"`)
+      chains.push(chain)
+      chain = []
+    } else if (bracketDepth === 0 && /\s/.test(ch)) {
+      if (token) {
+        chain.push(token)
+        token = ''
       }
     } else {
-      current += ch
+      token += ch
     }
   }
-  if (current) parts.push(current)
-  return parts
+
+  if (quote) throw new Error(`Unclosed string literal in CSS selector "${selector}"`)
+  if (bracketDepth !== 0) throw new Error(`Unclosed "[" in CSS selector "${selector}"`)
+  if (token) chain.push(token)
+  if (chain.length === 0) throw new Error(`Trailing comma in CSS selector "${selector}"`)
+  chains.push(chain)
+  return chains
 }
 
-function parseCompoundSelector(compound: string): ParsedCompoundSelector {
+function findAttributeClose(compound: string, openIdx: number): number {
+  let quote = ''
+  for (let i = openIdx + 1; i < compound.length; i++) {
+    const ch = compound[i]
+    if (quote) {
+      if (ch === quote) quote = ''
+      continue
+    }
+    if (ch === '"' || ch === "'") quote = ch
+    else if (ch === ']') return i
+  }
+  return -1
+}
+
+function parseCompoundSelector(compound: string, fullSelector: string): ParsedCompoundSelector {
   const parsed: ParsedCompoundSelector = { tag: null, id: null, classes: [], attrs: [] }
   let i = 0
   const len = compound.length
@@ -389,36 +363,44 @@ function parseCompoundSelector(compound: string): ParsedCompoundSelector {
 
   while (i < len) {
     const ch = compound[i]
-    if (ch === '#') {
+    if (ch === '#' || ch === '.') {
       i++
       let end = i
       while (end < len && /[a-zA-Z0-9_-]/.test(compound[end])) end++
-      parsed.id = compound.slice(i, end)
-      i = end
-    } else if (ch === '.') {
-      i++
-      let end = i
-      while (end < len && /[a-zA-Z0-9_-]/.test(compound[end])) end++
-      parsed.classes.push(compound.slice(i, end))
+      if (end === i) {
+        throw new Error(`Invalid empty ${ch === '#' ? 'ID' : 'class'} selector in "${fullSelector}"`)
+      }
+      const ident = compound.slice(i, end)
+      if (ch === '#') parsed.id = ident
+      else parsed.classes.push(ident)
       i = end
     } else if (ch === '[') {
-      const closeIdx = compound.indexOf(']', i + 1)
-      if (closeIdx === -1) break
+      const closeIdx = findAttributeClose(compound, i)
+      if (closeIdx === -1) throw new Error(`Unclosed attribute selector in "${fullSelector}"`)
       const inner = compound.slice(i + 1, closeIdx).trim()
-      const match = inner.match(/^([a-zA-Z0-9_:-]+)(?:\s*(\^=|\$=|\*=|=)\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+)))?$/)
-      if (match) {
-        const name = match[1].toLowerCase()
-        const operator = (match[2] ?? '') as '' | '=' | '^=' | '$=' | '*='
-        const value = match[3] ?? match[4] ?? match[5] ?? ''
-        parsed.attrs.push({ name, operator, value })
-      }
+      const match = inner.match(/^([a-zA-Z0-9_:-]+)(?:\s*(\^=|\$=|\*=|=)\s*(?:"([^"]*)"|'([^']*)'|([^\s\]"'=<>`]+)))?$/)
+      if (!match) throw new Error(`Unsupported attribute selector "[${inner}]" in "${fullSelector}"`)
+      parsed.attrs.push({
+        name: match[1].toLowerCase(),
+        operator: (match[2] ?? '') as '' | '=' | '^=' | '$=' | '*=',
+        value: match[3] ?? match[4] ?? match[5] ?? ''
+      })
       i = closeIdx + 1
     } else {
-      i++
+      throw new Error(`Unsupported CSS selector syntax "${compound.slice(i)}" in "${fullSelector}"`)
     }
   }
 
+  if (parsed.tag === null && parsed.id === null && parsed.classes.length === 0 && parsed.attrs.length === 0) {
+    throw new Error(`Empty compound selector in "${fullSelector}"`)
+  }
   return parsed
+}
+
+function parseSelectorList(selector: string): ParsedCompoundSelector[][] {
+  return tokenizeSelectorList(selector).map((chain) =>
+    chain.map((compound) => parseCompoundSelector(compound, selector))
+  )
 }
 
 function matchesCompound(el: StubElement, parsed: ParsedCompoundSelector): boolean {
@@ -438,17 +420,13 @@ function matchesCompound(el: StubElement, parsed: ParsedCompoundSelector): boole
   return true
 }
 
-function matchesSingleSelector(el: StubElement, singleSelector: string): boolean {
-  const chain = splitDescendantChain(singleSelector)
-  if (chain.length === 0) return false
-  if (!matchesCompound(el, parseCompoundSelector(chain[chain.length - 1]))) return false
-
+function matchesChain(el: StubElement, chain: ParsedCompoundSelector[]): boolean {
+  if (!matchesCompound(el, chain[chain.length - 1])) return false
   let cur: StubElement | null = el.parentElement
   for (let idx = chain.length - 2; idx >= 0; idx--) {
-    const target = parseCompoundSelector(chain[idx])
     let matched = false
     while (cur) {
-      if (matchesCompound(cur, target)) {
+      if (matchesCompound(cur, chain[idx])) {
         matched = true
         cur = cur.parentElement
         break
@@ -461,20 +439,21 @@ function matchesSingleSelector(el: StubElement, singleSelector: string): boolean
 }
 
 export function matchesSelector(el: StubElement, selector: string): boolean {
-  const parts = splitSelectorList(selector)
-  for (const part of parts) {
-    if (matchesSingleSelector(el, part)) return true
-  }
-  return false
+  return parseSelectorList(selector).some((chain) => matchesChain(el, chain))
 }
 
-function collectMatchingElements(root: StubNode, selector: string, out: StubElement[] = []): StubElement[] {
-  for (const child of root.childNodes) {
-    if (child instanceof StubElement) {
-      if (matchesSelector(child, selector)) out.push(child)
-      collectMatchingElements(child, selector, out)
+function collectMatchingElements(root: StubNode, selector: string): StubElement[] {
+  const chains = parseSelectorList(selector)
+  const out: StubElement[] = []
+  const visit = (node: StubNode) => {
+    for (const child of node.childNodes) {
+      if (child instanceof StubElement) {
+        if (chains.some((chain) => matchesChain(child, chain))) out.push(child)
+        visit(child)
+      }
     }
   }
+  visit(root)
   return out
 }
 
@@ -493,16 +472,8 @@ function camelToDataAttr(prop: string): string {
   return `data-${prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`
 }
 
-function dataAttrToCamel(attr: string): string {
-  return attr.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase())
-}
-
 export class StubClassList {
-  private readonly owner: StubElement
-
-  constructor(owner: StubElement) {
-    this.owner = owner
-  }
+  constructor(private readonly owner: StubElement) {}
 
   private getTokens(): string[] {
     const raw = this.owner.getAttribute('class') ?? ''
@@ -523,8 +494,7 @@ export class StubClassList {
 
   remove(...tokens: string[]): void {
     const toRemove = new Set(tokens)
-    const list = this.getTokens().filter((t) => !toRemove.has(t))
-    this.setTokens(list)
+    this.setTokens(this.getTokens().filter((t) => !toRemove.has(t)))
   }
 
   contains(token: string): boolean {
@@ -550,29 +520,15 @@ export class StubShadowRoot extends StubDocumentFragment {
   readonly mode: 'open' | 'closed'
   readonly host: StubElement
   activeElement: StubElement | null = null
-  adoptedStyleSheets?: unknown[]
 
-  constructor(host: StubElement, mode: 'open' | 'closed', supportAdoptedStyleSheets: boolean) {
+  constructor(host: StubElement, mode: 'open' | 'closed') {
     super(host.ownerDocument)
     this.host = host
     this.mode = mode
-    if (supportAdoptedStyleSheets) {
-      this.adoptedStyleSheets = []
-    }
-  }
-
-  getElementById(id: string): StubElement | null {
-    return findElementById(this, id)
-  }
-
-  querySelector(selector: string): StubElement | null {
-    return collectMatchingElements(this, selector)[0] ?? null
-  }
-
-  querySelectorAll(selector: string): StubElement[] {
-    return collectMatchingElements(this, selector)
   }
 }
+
+type AttachShadowCallback = (host: StubElement, mode: 'open' | 'closed', root: StubShadowRoot) => void
 
 export class StubElement extends StubNode {
   readonly tagName: string
@@ -580,17 +536,7 @@ export class StubElement extends StubNode {
   readonly classList: StubClassList
   readonly dataset: Record<string, string | undefined>
   readonly style: Record<string, string> = {}
-  computedStyle: Record<string, string> = {
-    display: 'block',
-    visibility: 'visible',
-    opacity: '1',
-    backgroundColor: 'rgba(0, 0, 0, 0)',
-    borderTopLeftRadius: '0px',
-    borderLeftWidth: '0px',
-    borderTopWidth: '0px',
-    boxShadow: 'none',
-    paddingLeft: '0px'
-  }
+  computedStyle: Record<string, string> = { ...DEFAULT_COMPUTED_STYLE }
   shadowRoot: StubShadowRoot | null = null
   value = ''
   checked = false
@@ -599,60 +545,32 @@ export class StubElement extends StubNode {
   hidden = false
   multiple = false
   selected = false
-  private _offsetWidth?: number
-  private _offsetHeight?: number
+  title = ''
+  placeholder = ''
   private _rect: StubRect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 }
-  private readonly onAttachShadow?: (host: StubElement, mode: 'open' | 'closed', root: StubShadowRoot) => void
-  private readonly supportAdoptedStyleSheets: boolean
+  private readonly onAttachShadow?: AttachShadowCallback
 
-  constructor(
-    tagName: string,
-    ownerDocument: StubDocument | null = null,
-    options: {
-      supportAdoptedStyleSheets?: boolean
-      onAttachShadow?: (host: StubElement, mode: 'open' | 'closed', root: StubShadowRoot) => void
-    } = {}
-  ) {
+  constructor(tagName: string, ownerDocument: StubDocument | null = null, onAttachShadow?: AttachShadowCallback) {
     super(1, ownerDocument)
     this.tagName = tagName.toUpperCase()
     this.classList = new StubClassList(this)
-    this.supportAdoptedStyleSheets = options.supportAdoptedStyleSheets ?? false
-    this.onAttachShadow = options.onAttachShadow
+    this.onAttachShadow = onAttachShadow
 
     this.dataset = new Proxy<Record<string, string | undefined>>(
       {},
       {
-        get: (_target, prop) => {
-          if (typeof prop !== 'string') return undefined
-          const val = this.getAttribute(camelToDataAttr(prop))
-          return val === null ? undefined : val
-        },
+        get: (_target, prop) =>
+          typeof prop === 'string' ? (this.getAttribute(camelToDataAttr(prop)) ?? undefined) : undefined,
         set: (_target, prop, value) => {
           if (typeof prop !== 'string') return false
-          if (value === undefined) {
-            this.removeAttribute(camelToDataAttr(prop))
-          } else {
-            this.setAttribute(camelToDataAttr(prop), String(value))
-          }
+          if (value === undefined) this.removeAttribute(camelToDataAttr(prop))
+          else this.setAttribute(camelToDataAttr(prop), String(value))
           return true
         },
         deleteProperty: (_target, prop) => {
           if (typeof prop !== 'string') return false
           this.removeAttribute(camelToDataAttr(prop))
           return true
-        },
-        ownKeys: () => {
-          const keys: string[] = []
-          for (const key of this.attributes.keys()) {
-            if (key.startsWith('data-')) keys.push(dataAttrToCamel(key))
-          }
-          return keys
-        },
-        getOwnPropertyDescriptor: (_target, prop) => {
-          if (typeof prop !== 'string') return undefined
-          const val = this.getAttribute(camelToDataAttr(prop))
-          if (val === null) return undefined
-          return { enumerable: true, configurable: true, value: val }
         }
       }
     )
@@ -686,41 +604,17 @@ export class StubElement extends StubNode {
     this.setAttribute('type', value)
   }
 
-  get title(): string {
-    return this.getAttribute('title') ?? ''
-  }
-
-  set title(value: string) {
-    this.setAttribute('title', value)
-  }
-
-  get placeholder(): string {
-    return this.getAttribute('placeholder') ?? ''
-  }
-
-  set placeholder(value: string) {
-    this.setAttribute('placeholder', value)
-  }
-
   get isContentEditable(): boolean {
     const val = this.getAttribute('contenteditable')
     return val === 'true' || val === ''
   }
 
   get offsetWidth(): number {
-    return this._offsetWidth ?? this._rect.width
-  }
-
-  set offsetWidth(val: number) {
-    this._offsetWidth = val
+    return this._rect.width
   }
 
   get offsetHeight(): number {
-    return this._offsetHeight ?? this._rect.height
-  }
-
-  set offsetHeight(val: number) {
-    this._offsetHeight = val
+    return this._rect.height
   }
 
   setRect(rect: Partial<StubRect>): void {
@@ -745,8 +639,7 @@ export class StubElement extends StubNode {
   }
 
   getAttribute(name: string): string | null {
-    const val = this.attributes.get(name.toLowerCase())
-    return val === undefined ? null : val
+    return this.attributes.get(name.toLowerCase()) ?? null
   }
 
   setAttribute(name: string, value: string): void {
@@ -766,7 +659,7 @@ export class StubElement extends StubNode {
       throw new Error('Shadow root cannot be created on a host which already hosts a shadow tree.')
     }
     const mode = init.mode === 'open' ? 'open' : 'closed'
-    const root = new StubShadowRoot(this, mode, this.supportAdoptedStyleSheets)
+    const root = new StubShadowRoot(this, mode)
     if (mode === 'open') {
       this.shadowRoot = root
     } else {
@@ -790,14 +683,6 @@ export class StubElement extends StubNode {
     return null
   }
 
-  querySelector(selector: string): StubElement | null {
-    return collectMatchingElements(this, selector)[0] ?? null
-  }
-
-  querySelectorAll(selector: string): StubElement[] {
-    return collectMatchingElements(this, selector)
-  }
-
   focus(): void {
     let cur: StubNode | null = this
     let enclosingShadow: StubShadowRoot | null = null
@@ -810,34 +695,10 @@ export class StubElement extends StubNode {
     }
     if (enclosingShadow) {
       enclosingShadow.activeElement = this
-      if (this.ownerDocument) {
-        this.ownerDocument.activeElement = enclosingShadow.host
-      }
+      if (this.ownerDocument) this.ownerDocument.activeElement = enclosingShadow.host
     } else if (this.ownerDocument) {
       this.ownerDocument.activeElement = this
     }
-  }
-
-  blur(): void {
-    if (this.ownerDocument && this.ownerDocument.activeElement === this) {
-      this.ownerDocument.activeElement = this.ownerDocument.body
-    }
-  }
-
-  click(): void {
-    this.dispatchEvent(createStubEvent('click', { isTrusted: false, target: this }))
-  }
-
-  select(): void {}
-
-  scrollIntoView(): void {}
-
-  setPointerCapture(): void {}
-
-  releasePointerCapture(): void {}
-
-  hasPointerCapture(): boolean {
-    return false
   }
 }
 
@@ -846,47 +707,33 @@ export class StubDocument extends StubNode {
   body: StubElement | null
   activeElement: StubElement | null = null
   visibilityState: 'visible' | 'hidden' = 'visible'
-  private readonly supportAdoptedStyleSheets: boolean
-  private readonly onAttachShadow?: (host: StubElement, mode: 'open' | 'closed', root: StubShadowRoot) => void
+  private readonly onAttachShadow?: AttachShadowCallback
 
   constructor(
-    options: {
-      supportAdoptedStyleSheets?: boolean
-      onAttachShadow?: (host: StubElement, mode: 'open' | 'closed', root: StubShadowRoot) => void
-      viewportWidth?: number
-      viewportHeight?: number
-    } = {}
+    options: { onAttachShadow?: AttachShadowCallback; viewportWidth?: number; viewportHeight?: number } = {}
   ) {
     super(9, null)
     this.ownerDocument = this
-    this.supportAdoptedStyleSheets = options.supportAdoptedStyleSheets ?? false
     this.onAttachShadow = options.onAttachShadow
 
+    const width = options.viewportWidth ?? 1280
+    const height = options.viewportHeight ?? 800
     this.documentElement = this.createElement('html')
-    this.documentElement.setRect({
-      left: 0,
-      top: 0,
-      width: options.viewportWidth ?? 1280,
-      height: options.viewportHeight ?? 800
+    this.documentElement.setRect({ left: 0, top: 0, width, height })
+    Object.defineProperties(this.documentElement, {
+      clientWidth: { get: () => width, configurable: true },
+      clientHeight: { get: () => height, configurable: true }
     })
     this.appendChild(this.documentElement)
 
     this.body = this.createElement('body')
-    this.body.setRect({
-      left: 0,
-      top: 0,
-      width: options.viewportWidth ?? 1280,
-      height: options.viewportHeight ?? 800
-    })
+    this.body.setRect({ left: 0, top: 0, width, height })
     this.documentElement.appendChild(this.body)
     this.activeElement = this.body
   }
 
   createElement(tagName: string): StubElement {
-    return new StubElement(tagName, this, {
-      supportAdoptedStyleSheets: this.supportAdoptedStyleSheets,
-      onAttachShadow: this.onAttachShadow
-    })
+    return new StubElement(tagName, this, this.onAttachShadow)
   }
 
   createTextNode(text: string): StubTextNode {
@@ -899,14 +746,6 @@ export class StubDocument extends StubNode {
 
   getElementById(id: string): StubElement | null {
     return findElementById(this, id)
-  }
-
-  querySelector(selector: string): StubElement | null {
-    return collectMatchingElements(this, selector)[0] ?? null
-  }
-
-  querySelectorAll(selector: string): StubElement[] {
-    return collectMatchingElements(this, selector)
   }
 }
 
@@ -928,18 +767,8 @@ export class StubWindow extends StubEventTarget {
     this.self = this
   }
 
-  matchMedia(_query: string): {
-    matches: boolean
-    addEventListener: () => void
-    removeEventListener: () => void
-    addListener: () => void
-  } {
-    return {
-      matches: false,
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      addListener: () => {}
-    }
+  matchMedia(_query: string) {
+    return { matches: false, addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {} }
   }
 
   getSelection(): null {
@@ -947,13 +776,10 @@ export class StubWindow extends StubEventTarget {
   }
 }
 
-export class StubMutationObserver {
-  private readonly callback: (records: unknown[], observer: StubMutationObserver) => void
+export class StubObserver {
   readonly observed = new Set<unknown>()
 
-  constructor(callback: (records: unknown[], observer: StubMutationObserver) => void) {
-    this.callback = callback
-  }
+  constructor(private readonly callback: (records: unknown[], observer: StubObserver) => void) {}
 
   observe(target: unknown): void {
     this.observed.add(target)
@@ -961,41 +787,19 @@ export class StubMutationObserver {
 
   disconnect(): void {
     this.observed.clear()
-  }
-
-  takeRecords(): unknown[] {
-    return []
   }
 
   trigger(records: unknown[] = []): void {
-    if (this.observed.size === 0) return
-    this.callback(records, this)
+    if (this.observed.size > 0) this.callback(records, this)
   }
 }
 
-export class StubResizeObserver {
-  private readonly callback: (entries: unknown[], observer: StubResizeObserver) => void
-  readonly observed = new Set<unknown>()
-
-  constructor(callback: (entries: unknown[], observer: StubResizeObserver) => void) {
-    this.callback = callback
-  }
-
-  observe(target: unknown): void {
-    this.observed.add(target)
-  }
-
-  unobserve(target: unknown): void {
-    this.observed.delete(target)
-  }
-
-  disconnect(): void {
-    this.observed.clear()
-  }
-
-  trigger(entries: unknown[] = []): void {
-    if (this.observed.size === 0) return
-    this.callback(entries, this)
+function createTrackedObserverClass(bucket: StubObserver[]) {
+  return class TrackedObserver extends StubObserver {
+    constructor(cb: (records: unknown[], observer: StubObserver) => void) {
+      super(cb)
+      bucket.push(this)
+    }
   }
 }
 
@@ -1009,9 +813,8 @@ export interface DomEnvironment {
   document: StubDocument
   window: StubWindow
   attachShadowCalls: AttachShadowRecord[]
-  mutationObservers: StubMutationObserver[]
-  resizeObservers: StubResizeObserver[]
-  storage: Map<string, string>
+  mutationObservers: StubObserver[]
+  resizeObservers: StubObserver[]
   sandboxGlobals: Record<string, unknown>
   cleanup: () => void
 }
@@ -1021,104 +824,27 @@ export function createDomEnvironment(
   options: {
     viewportWidth?: number
     viewportHeight?: number
-    supportAdoptedStyleSheets?: boolean
-    compressionStream?: unknown
     clipboardReadText?: () => Promise<string>
   } = {}
 ): DomEnvironment {
   const viewportWidth = options.viewportWidth ?? 1280
   const viewportHeight = options.viewportHeight ?? 800
   const attachShadowCalls: AttachShadowRecord[] = []
-  const mutationObservers: StubMutationObserver[] = []
-  const resizeObservers: StubResizeObserver[] = []
+  const mutationObservers: StubObserver[] = []
+  const resizeObservers: StubObserver[] = []
   const storage = new Map<string, string>()
 
   const activeTimeouts = new Set<ReturnType<typeof setTimeout>>()
   const activeIntervals = new Set<ReturnType<typeof setInterval>>()
-  let rafSeq = 0
   const activeRafs = new Map<number, ReturnType<typeof setTimeout>>()
+  let rafSeq = 0
 
   const document = new StubDocument({
     viewportWidth,
     viewportHeight,
-    supportAdoptedStyleSheets: options.supportAdoptedStyleSheets ?? false,
-    onAttachShadow: (host, mode, root) => {
-      attachShadowCalls.push({ host, mode, root })
-    }
+    onAttachShadow: (host, mode, root) => attachShadowCalls.push({ host, mode, root })
   })
-
-  // Expose clientWidth / clientHeight on documentElement
-  Object.defineProperty(document.documentElement, 'clientWidth', {
-    get: () => viewportWidth,
-    configurable: true
-  })
-  Object.defineProperty(document.documentElement, 'clientHeight', {
-    get: () => viewportHeight,
-    configurable: true
-  })
-
   const window = new StubWindow(document, hostname, viewportWidth, viewportHeight)
-
-  class TrackedMutationObserver extends StubMutationObserver {
-    constructor(cb: (records: unknown[], observer: StubMutationObserver) => void) {
-      super(cb)
-      mutationObservers.push(this)
-    }
-  }
-
-  class TrackedResizeObserver extends StubResizeObserver {
-    constructor(cb: (entries: unknown[], observer: StubResizeObserver) => void) {
-      super(cb)
-      resizeObservers.push(this)
-    }
-  }
-
-  const trackedSetTimeout = (fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
-    const id = setTimeout(() => {
-      activeTimeouts.delete(id)
-      fn(...args)
-    }, delay)
-    activeTimeouts.add(id)
-    return id
-  }
-
-  const trackedClearTimeout = (id?: ReturnType<typeof setTimeout>) => {
-    if (id !== undefined) {
-      activeTimeouts.delete(id)
-      clearTimeout(id)
-    }
-  }
-
-  const trackedSetInterval = (fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
-    const id = setInterval(fn, delay, ...args)
-    activeIntervals.add(id)
-    return id
-  }
-
-  const trackedClearInterval = (id?: ReturnType<typeof setInterval>) => {
-    if (id !== undefined) {
-      activeIntervals.delete(id)
-      clearInterval(id)
-    }
-  }
-
-  const trackedRequestAnimationFrame = (cb: (ts: number) => void): number => {
-    const id = ++rafSeq
-    const timer = setTimeout(() => {
-      activeRafs.delete(id)
-      cb(performance.now())
-    }, 0)
-    activeRafs.set(id, timer)
-    return id
-  }
-
-  const trackedCancelAnimationFrame = (id: number): void => {
-    const timer = activeRafs.get(id)
-    if (timer !== undefined) {
-      clearTimeout(timer)
-      activeRafs.delete(id)
-    }
-  }
 
   const cleanup = () => {
     for (const id of activeTimeouts) clearTimeout(id)
@@ -1132,19 +858,7 @@ export function createDomEnvironment(
   }
 
   let blobUrlSeq = 0
-  const StubURL = {
-    createObjectURL: () => `blob:stub-${++blobUrlSeq}`,
-    revokeObjectURL: () => {}
-  }
-
   const noop = () => {}
-  const silentConsole = {
-    log: noop,
-    info: noop,
-    warn: noop,
-    error: noop,
-    debug: noop
-  }
 
   const sandboxGlobals: Record<string, unknown> = {
     window,
@@ -1153,9 +867,7 @@ export function createDomEnvironment(
     navigator: {
       userAgent: 'Mozilla/5.0 Chrome/120.0.0.0',
       platform: 'Linux x86_64',
-      clipboard: {
-        readText: options.clipboardReadText ?? (async () => '')
-      }
+      clipboard: { readText: options.clipboardReadText ?? (async () => '') }
     },
     localStorage: {
       getItem: (key: string) => storage.get(key) ?? null,
@@ -1166,31 +878,20 @@ export function createDomEnvironment(
         storage.delete(key)
       }
     },
-    getComputedStyle: (el: unknown) => {
-      if (el instanceof StubElement) {
-        return { ...el.computedStyle, ...el.style }
-      }
-      return {
-        display: 'block',
-        visibility: 'visible',
-        opacity: '1',
-        backgroundColor: 'rgba(0, 0, 0, 0)',
-        borderTopLeftRadius: '0px',
-        borderLeftWidth: '0px',
-        borderTopWidth: '0px',
-        boxShadow: 'none',
-        paddingLeft: '0px'
-      }
-    },
+    getComputedStyle: (el: unknown) =>
+      el instanceof StubElement ? { ...el.computedStyle, ...el.style } : { ...DEFAULT_COMPUTED_STYLE },
     Event: function StubDomEvent(type: string, init?: StubEventInit) {
       return createStubEvent(type, init)
     },
     Node: StubNode,
     Element: StubElement,
     HTMLElement: StubElement,
-    MutationObserver: TrackedMutationObserver,
-    ResizeObserver: TrackedResizeObserver,
-    URL: StubURL,
+    MutationObserver: createTrackedObserverClass(mutationObservers),
+    ResizeObserver: createTrackedObserverClass(resizeObservers),
+    URL: {
+      createObjectURL: () => `blob:stub-${++blobUrlSeq}`,
+      revokeObjectURL: noop
+    },
     TextEncoder,
     TextDecoder,
     Blob,
@@ -1198,20 +899,52 @@ export function createDomEnvironment(
     DataView,
     Uint8Array,
     Uint32Array,
-    CompressionStream:
-      'compressionStream' in options
-        ? options.compressionStream
-        : (globalThis as Record<string, unknown>).CompressionStream,
+    CompressionStream: (globalThis as Record<string, unknown>).CompressionStream,
     Response,
     performance,
     Date,
-    console: silentConsole,
-    setTimeout: trackedSetTimeout,
-    clearTimeout: trackedClearTimeout,
-    setInterval: trackedSetInterval,
-    clearInterval: trackedClearInterval,
-    requestAnimationFrame: trackedRequestAnimationFrame,
-    cancelAnimationFrame: trackedCancelAnimationFrame
+    console: { log: noop, info: noop, warn: noop, error: noop, debug: noop },
+    setTimeout: (fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      const id = setTimeout(() => {
+        activeTimeouts.delete(id)
+        fn(...args)
+      }, delay)
+      activeTimeouts.add(id)
+      return id
+    },
+    clearTimeout: (id?: ReturnType<typeof setTimeout>) => {
+      if (id !== undefined) {
+        activeTimeouts.delete(id)
+        clearTimeout(id)
+      }
+    },
+    setInterval: (fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      const id = setInterval(fn, delay, ...args)
+      activeIntervals.add(id)
+      return id
+    },
+    clearInterval: (id?: ReturnType<typeof setInterval>) => {
+      if (id !== undefined) {
+        activeIntervals.delete(id)
+        clearInterval(id)
+      }
+    },
+    requestAnimationFrame: (cb: (ts: number) => void): number => {
+      const id = ++rafSeq
+      const timer = setTimeout(() => {
+        activeRafs.delete(id)
+        cb(performance.now())
+      }, 0)
+      activeRafs.set(id, timer)
+      return id
+    },
+    cancelAnimationFrame: (id: number): void => {
+      const timer = activeRafs.get(id)
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        activeRafs.delete(id)
+      }
+    }
   }
 
   return {
@@ -1220,7 +953,6 @@ export function createDomEnvironment(
     attachShadowCalls,
     mutationObservers,
     resizeObservers,
-    storage,
     sandboxGlobals,
     cleanup
   }
