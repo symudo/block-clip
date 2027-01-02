@@ -236,6 +236,19 @@
           "default": 50,
           "minimum": 0,
           "description": "%config.maxContentSizeMB.description%"
+        },
+        "blockClip.useDefaultIgnores": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.useDefaultIgnores.description%"
+        },
+        "blockClip.ignorePatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "%config.ignorePatterns.description%"
         }
       }
     }

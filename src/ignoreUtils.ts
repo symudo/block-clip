@@ -1,9 +1,61 @@
 import * as path from 'node:path'
-import type ignore from 'ignore'
+import ignore from 'ignore'
+
+export const BLOCKCLIP_IGNORE_FILENAME = '.blockclipignore'
 
 export interface ScopedIgnore {
   baseDir: string
   ig: ReturnType<typeof ignore>
+}
+
+function hasDanglingTrailingBackslash(line: string): boolean {
+  let backslashes = 0
+  for (let i = line.length - 1; i >= 0 && line[i] === '\\'; i--) {
+    backslashes++
+  }
+  return backslashes % 2 === 1
+}
+
+/**
+ * 逐条安全加载用户自定义忽略规则：跳过非字符串、空行、注释、孤立 `!`、NUL 字符、
+ * 悬空反斜杠以及会被 `ignore` 库拒绝的异常模式，确保单条损坏规则不会影响其他有效规则或中断遍历。
+ */
+export function addSafeIgnorePatterns(ig: ReturnType<typeof ignore>, patterns: readonly unknown[]): boolean {
+  let addedAny = false
+  for (const rawEntry of patterns) {
+    if (typeof rawEntry !== 'string') {
+      continue
+    }
+    const lines = rawEntry.split(/\r?\n/)
+    for (let i = 0; i < lines.length; i++) {
+      const line = i === 0 ? lines[i].replace(/^\uFEFF/, '') : lines[i]
+      const trimmed = line.trim()
+      if (trimmed.length === 0 || line.startsWith('#') || trimmed === '!') {
+        continue
+      }
+      if (line.includes('\0') || hasDanglingTrailingBackslash(line)) {
+        continue
+      }
+      try {
+        const probe = ignore()
+        probe.add(line)
+        probe.test('__blockclip_probe__')
+        ig.add(line)
+        addedAny = true
+      } catch {
+        // 跳过非法或不被 ignore 库支持的单条模式
+      }
+    }
+  }
+  return addedAny
+}
+
+export function buildUserIgnoreScope(baseDir: string, patterns: readonly unknown[]): ScopedIgnore | null {
+  if (patterns.length === 0) {
+    return null
+  }
+  const ig = ignore()
+  return addSafeIgnorePatterns(ig, patterns) ? { baseDir, ig } : null
 }
 
 /**

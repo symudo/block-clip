@@ -1,6 +1,8 @@
 {
   "extension.description": "Copies file content with its relative path to the clipboard",
   "config.maxContentSizeMB.description": "Maximum total text size (in MB) allowed to copy to the clipboard. Set to 0 for unlimited.",
+  "config.useDefaultIgnores.description": "Exclude built-in default ignore patterns (such as node_modules, dist, build, and lockfiles) when copying folders.",
+  "config.ignorePatterns.description": "Additional gitignore-style patterns to exclude (or negate with '!') when copying folders. Evaluated after .gitignore and .blockclipignore.",
   "command.copySelection": "Copy Selected Code",
   "command.copyCode": "Copy Code",
   "command.copyFolderCode": "Copy Folder Code",

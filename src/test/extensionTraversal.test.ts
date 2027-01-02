@@ -85,6 +85,8 @@ describe('extension traversal: gated .gitignore reads, scope cache, bounded conc
   let customRealpath: ((p: string) => Promise<string>) | undefined
   let realpathCalls: string[] = []
   let filesExcludeConfig: Record<string, boolean> | undefined
+  let useDefaultIgnoresConfig: boolean | undefined
+  let customIgnorePatternsConfig: unknown
   let activeCancellationToken: { isCancellationRequested: boolean } = { isCancellationRequested: false }
 
   const getExt = (): ExtensionExports => {
@@ -174,6 +176,12 @@ describe('extension traversal: gated .gitignore reads, scope cache, bounded conc
           get: (key: string, defaultValue?: unknown) => {
             if (section === 'files' && key === 'exclude') {
               return filesExcludeConfig
+            }
+            if (section === 'blockClip' && key === 'useDefaultIgnores') {
+              return useDefaultIgnoresConfig !== undefined ? useDefaultIgnoresConfig : defaultValue
+            }
+            if (section === 'blockClip' && key === 'ignorePatterns') {
+              return customIgnorePatternsConfig !== undefined ? customIgnorePatternsConfig : defaultValue
             }
             return defaultValue
           },
@@ -298,6 +306,8 @@ describe('extension traversal: gated .gitignore reads, scope cache, bounded conc
     customRealpath = undefined
     realpathCalls = []
     filesExcludeConfig = undefined
+    useDefaultIgnoresConfig = undefined
+    customIgnorePatternsConfig = undefined
     activeCancellationToken = { isCancellationRequested: false }
   })
 
@@ -669,5 +679,138 @@ describe('extension traversal: gated .gitignore reads, scope cache, bounded conc
       optimizedMs < baselineMs,
       `expected optimized traversal (${optimizedMs.toFixed(1)}ms) to be faster than baseline (${baselineMs.toFixed(1)}ms)`
     )
+  })
+
+  it('loads root and nested .blockclipignore files with negation overriding .gitignore and parent rules', async () => {
+    const repo = path.join(workspaceRoot, 'blockclipignore-nested')
+    const subDir = path.join(repo, 'sub')
+    const deepDir = path.join(subDir, 'deep')
+    await fsp.mkdir(deepDir, { recursive: true })
+
+    await fsp.writeFile(path.join(repo, '.gitignore'), '*.log\n*.snap\n', 'utf8')
+    await fsp.writeFile(path.join(repo, '.blockclipignore'), '*.test.ts\n!root-keep.log\n', 'utf8')
+    await fsp.writeFile(path.join(subDir, '.gitignore'), '*.fixture.json\n', 'utf8')
+    await fsp.writeFile(
+      path.join(subDir, '.blockclipignore'),
+      '!important.snap\n!keep.fixture.json\n!special.test.ts\n',
+      'utf8'
+    )
+
+    await fsp.writeFile(path.join(repo, 'app.ts'), 'export const app = 1', 'utf8')
+    await fsp.writeFile(path.join(repo, 'app.test.ts'), 'test', 'utf8')
+    await fsp.writeFile(path.join(repo, 'root-keep.log'), 'keep', 'utf8')
+    await fsp.writeFile(path.join(repo, 'root-drop.log'), 'drop', 'utf8')
+    await fsp.writeFile(path.join(subDir, 'important.snap'), 'keep snap', 'utf8')
+    await fsp.writeFile(path.join(subDir, 'other.snap'), 'drop snap', 'utf8')
+    await fsp.writeFile(path.join(subDir, 'keep.fixture.json'), '{}', 'utf8')
+    await fsp.writeFile(path.join(subDir, 'drop.fixture.json'), '{}', 'utf8')
+    await fsp.writeFile(path.join(subDir, 'special.test.ts'), 'keep test', 'utf8')
+    await fsp.writeFile(path.join(deepDir, 'unit.test.ts'), 'drop deep test', 'utf8')
+    await fsp.writeFile(path.join(deepDir, 'util.ts'), 'export const u = 1', 'utf8')
+
+    const files = await getExt().collectFolderFileUris(makeUri(repo), makeWorkspaceFolder(repo))
+    const relPaths = files.map((u) => path.relative(repo, u.fsPath).replace(/\\/g, '/')).sort()
+
+    assert.deepStrictEqual(relPaths, [
+      '.blockclipignore',
+      '.gitignore',
+      'app.ts',
+      'root-keep.log',
+      'sub/.blockclipignore',
+      'sub/.gitignore',
+      'sub/deep/util.ts',
+      'sub/important.snap',
+      'sub/keep.fixture.json',
+      'sub/special.test.ts'
+    ])
+  })
+
+  it('disables DEFAULT_IGNORES when blockClip.useDefaultIgnores is false', async () => {
+    const repo = path.join(workspaceRoot, 'disable-defaults-repo')
+    const distDir = path.join(repo, 'dist')
+    await fsp.mkdir(distDir, { recursive: true })
+    await fsp.writeFile(path.join(repo, 'package-lock.json'), '{}', 'utf8')
+    await fsp.writeFile(path.join(distDir, 'bundle.js'), 'console.log(1)', 'utf8')
+    await fsp.writeFile(path.join(repo, 'index.ts'), 'export {}', 'utf8')
+
+    // Default (true): package-lock.json and dist/ are excluded
+    const withDefaults = await getExt().collectFolderFileUris(makeUri(repo), makeWorkspaceFolder(repo))
+    assert.deepStrictEqual(withDefaults.map((u) => path.relative(repo, u.fsPath).replace(/\\/g, '/')).sort(), [
+      'index.ts'
+    ])
+
+    // Disabled (false): package-lock.json and dist/bundle.js are included
+    useDefaultIgnoresConfig = false
+    const withoutDefaults = await getExt().collectFolderFileUris(makeUri(repo), makeWorkspaceFolder(repo))
+    assert.deepStrictEqual(withoutDefaults.map((u) => path.relative(repo, u.fsPath).replace(/\\/g, '/')).sort(), [
+      'dist/bundle.js',
+      'index.ts',
+      'package-lock.json'
+    ])
+  })
+
+  it('applies custom blockClip.ignorePatterns over .gitignore and .blockclipignore and skips malformed entries safely', async () => {
+    const repo = path.join(workspaceRoot, 'custom-patterns-repo')
+    const subDir = path.join(repo, 'sub')
+    const distDir = path.join(repo, 'dist')
+    await fsp.mkdir(subDir, { recursive: true })
+    await fsp.mkdir(distDir, { recursive: true })
+
+    await fsp.writeFile(path.join(repo, '.gitignore'), '*.log\n', 'utf8')
+    await fsp.writeFile(path.join(repo, '.blockclipignore'), '*.snap\n', 'utf8')
+    await fsp.writeFile(path.join(subDir, '.blockclipignore'), '!force-keep.md\n', 'utf8')
+
+    await fsp.writeFile(path.join(repo, 'main.ts'), 'export const m = 1', 'utf8')
+    await fsp.writeFile(path.join(repo, 'keep.log'), 're-included by custom setting', 'utf8')
+    await fsp.writeFile(path.join(repo, 'drop.log'), 'still ignored', 'utf8')
+    await fsp.writeFile(path.join(repo, 'keep.snap'), 're-included by custom setting', 'utf8')
+    await fsp.writeFile(path.join(subDir, 'force-keep.md'), 'overridden by custom setting', 'utf8')
+    await fsp.writeFile(path.join(distDir, 'bundle.js'), 're-included via !dist/', 'utf8')
+
+    customIgnorePatternsConfig = [
+      null,
+      123,
+      '',
+      '# comment',
+      '!',
+      'dangling\\',
+      'bad\0pattern',
+      '!keep.log',
+      '!keep.snap',
+      '*.md',
+      '!dist/'
+    ]
+
+    const files = await getExt().collectFolderFileUris(makeUri(repo), makeWorkspaceFolder(repo))
+    const relPaths = files.map((u) => path.relative(repo, u.fsPath).replace(/\\/g, '/')).sort()
+
+    assert.deepStrictEqual(relPaths, [
+      '.blockclipignore',
+      '.gitignore',
+      'dist/bundle.js',
+      'keep.log',
+      'keep.snap',
+      'main.ts',
+      'sub/.blockclipignore'
+    ])
+  })
+
+  it('keeps sensitive files excluded even when .blockclipignore or custom ignorePatterns negate them', async () => {
+    const repo = path.join(workspaceRoot, 'sensitive-guard-repo')
+    await fsp.mkdir(repo, { recursive: true })
+    await fsp.writeFile(path.join(repo, '.blockclipignore'), '!.env\n!.env.production\n!private.key\n', 'utf8')
+    await fsp.writeFile(path.join(repo, '.env'), 'SECRET=1', 'utf8')
+    await fsp.writeFile(path.join(repo, '.env.production'), 'SECRET=2', 'utf8')
+    await fsp.writeFile(path.join(repo, 'private.key'), 'KEY', 'utf8')
+    await fsp.writeFile(path.join(repo, '.env.example'), 'EXAMPLE=1', 'utf8')
+    await fsp.writeFile(path.join(repo, 'safe.ts'), 'export const safe = true', 'utf8')
+
+    useDefaultIgnoresConfig = false
+    customIgnorePatternsConfig = ['!.env', '!.env.production', '!private.key']
+
+    const files = await getExt().collectFolderFileUris(makeUri(repo), makeWorkspaceFolder(repo))
+    const relPaths = files.map((u) => path.relative(repo, u.fsPath).replace(/\\/g, '/')).sort()
+
+    assert.deepStrictEqual(relPaths, ['.blockclipignore', '.env.example', 'safe.ts'])
   })
 })

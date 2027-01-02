@@ -1,7 +1,13 @@
 import assert from 'node:assert'
 import { describe, it } from 'node:test'
 import ignore from 'ignore'
-import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from '../ignoreUtils'
+import {
+  addSafeIgnorePatterns,
+  buildUserIgnoreScope,
+  getRelativeSubpath,
+  isIgnoredByScopes,
+  type ScopedIgnore
+} from '../ignoreUtils'
 
 describe('ignoreUtils', () => {
   it('computes relative subpath strictly without misclassifying names starting with ".."', () => {
@@ -38,5 +44,35 @@ describe('ignoreUtils', () => {
     assert.strictEqual(isIgnoredByScopes('/repo/..cache', true, [rootScope]), true)
     assert.strictEqual(isIgnoredByScopes('/repo/..secret.txt', false, [rootScope]), true)
     assert.strictEqual(isIgnoredByScopes('/repo/..keep.txt', false, [rootScope]), false)
+  })
+
+  it('safely skips invalid or malformed patterns while keeping valid custom ignore rules', () => {
+    const ig = ignore()
+    const added = addSafeIgnorePatterns(ig, [
+      null,
+      undefined,
+      42,
+      '',
+      '   ',
+      '# comment line',
+      '!',
+      'dangling\\',
+      'null\0byte.ts',
+      '*.snap',
+      '!keep.snap'
+    ])
+    assert.strictEqual(added, true)
+    assert.strictEqual(ig.test('a.snap').ignored, true)
+    assert.strictEqual(ig.test('keep.snap').ignored, false)
+    assert.strictEqual(ig.test('keep.snap').unignored, true)
+    assert.strictEqual(ig.test('dangling').ignored, false)
+
+    assert.strictEqual(buildUserIgnoreScope('/repo', []), null)
+    assert.strictEqual(buildUserIgnoreScope('/repo', ['', '# only comment', null, 'trailing\\']), null)
+
+    const userScope = buildUserIgnoreScope('/repo', ['*.test.ts', '!important.test.ts'])
+    assert.ok(userScope)
+    assert.strictEqual(isIgnoredByScopes('/repo/src/a.test.ts', false, [userScope]), true)
+    assert.strictEqual(isIgnoredByScopes('/repo/src/important.test.ts', false, [userScope]), false)
   })
 })

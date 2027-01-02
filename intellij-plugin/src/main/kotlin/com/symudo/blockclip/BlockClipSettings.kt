@@ -14,7 +14,9 @@ import com.intellij.openapi.components.Storage
 class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> {
 
     data class StateData(
-        var maxContentSizeMB: Int = DEFAULT_MAX_CONTENT_SIZE_MB
+        var maxContentSizeMB: Int = DEFAULT_MAX_CONTENT_SIZE_MB,
+        var useDefaultIgnores: Boolean = DEFAULT_USE_DEFAULT_IGNORES,
+        var customIgnorePatterns: MutableList<String> = mutableListOf()
     )
 
     private var state = StateData()
@@ -22,7 +24,11 @@ class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> 
     override fun getState(): StateData = state
 
     override fun loadState(state: StateData) {
-        this.state = StateData(maxContentSizeMB = state.maxContentSizeMB.coerceAtLeast(0))
+        this.state = StateData(
+            maxContentSizeMB = state.maxContentSizeMB.coerceAtLeast(0),
+            useDefaultIgnores = state.useDefaultIgnores,
+            customIgnorePatterns = state.customIgnorePatterns.toMutableList()
+        )
     }
 
     var maxContentSizeMB: Int
@@ -31,8 +37,21 @@ class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> 
             state.maxContentSizeMB = value.coerceAtLeast(0)
         }
 
+    var useDefaultIgnores: Boolean
+        get() = state.useDefaultIgnores
+        set(value) {
+            state.useDefaultIgnores = value
+        }
+
+    var customIgnorePatterns: List<String>
+        get() = state.customIgnorePatterns.toList()
+        set(value) {
+            state.customIgnorePatterns = value.toMutableList()
+        }
+
     companion object {
         const val DEFAULT_MAX_CONTENT_SIZE_MB = 50
+        const val DEFAULT_USE_DEFAULT_IGNORES = true
 
         fun getInstance(): BlockClipSettings? {
             return ApplicationManager.getApplication()?.getService(BlockClipSettings::class.java)
@@ -44,6 +63,14 @@ class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> 
 
         fun getCurrentMaxLength(): Long {
             return MarkdownFormatter.resolveMaxContentLength(getCurrentMaxSizeMB())
+        }
+
+        fun getCurrentUseDefaultIgnores(): Boolean {
+            return getInstance()?.useDefaultIgnores ?: DEFAULT_USE_DEFAULT_IGNORES
+        }
+
+        fun getCurrentCustomIgnorePatterns(): List<String> {
+            return getInstance()?.customIgnorePatterns ?: emptyList()
         }
     }
 }

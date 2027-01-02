@@ -1229,4 +1229,165 @@ class GitIgnoreFilterTest {
             "Fast-path + reverse-order evaluation of 10k files x 200 rules should stay well below 2000ms, took ${fastElapsedMs}ms"
         )
     }
+
+    @Test
+    fun testRootAndNestedBlockClipIgnoreOverridesGitIgnoreAndParentRules(@TempDir tempDir: File) {
+        val subDir = File(tempDir, "sub").apply { mkdirs() }
+        val deepDir = File(subDir, "deep").apply { mkdirs() }
+
+        File(tempDir, ".gitignore").writeText("*.log\n*.snap\n")
+        File(tempDir, ".blockclipignore").writeText("*.test.ts\n!root-keep.log\n")
+        File(subDir, ".gitignore").writeText("*.fixture.json\n")
+        File(subDir, ".blockclipignore").writeText("!important.snap\n!keep.fixture.json\n!special.test.ts\n")
+
+        File(tempDir, "app.ts").writeText("export const app = 1")
+        File(tempDir, "app.test.ts").writeText("test")
+        File(tempDir, "root-keep.log").writeText("keep")
+        File(tempDir, "root-drop.log").writeText("drop")
+        File(subDir, "important.snap").writeText("keep snap")
+        File(subDir, "other.snap").writeText("drop snap")
+        File(subDir, "keep.fixture.json").writeText("{}")
+        File(subDir, "drop.fixture.json").writeText("{}")
+        File(subDir, "special.test.ts").writeText("keep test")
+        File(deepDir, "unit.test.ts").writeText("drop deep test")
+        File(deepDir, "util.ts").writeText("export const u = 1")
+
+        val rootPrefix = "${tempDir.absolutePath.replace('\\', '/')}/"
+        val collected = GitIgnoreFilter.collectAllFiles(FsVirtualFile(tempDir), tempDir)
+            .map { it.path.removePrefix(rootPrefix) }
+            .sorted()
+
+        assertEquals(
+            listOf(
+                ".blockclipignore",
+                ".gitignore",
+                "app.ts",
+                "root-keep.log",
+                "sub/.blockclipignore",
+                "sub/.gitignore",
+                "sub/deep/util.ts",
+                "sub/important.snap",
+                "sub/keep.fixture.json",
+                "sub/special.test.ts"
+            ),
+            collected
+        )
+    }
+
+    @Test
+    fun testUseDefaultIgnoresFalseDisablesDefaultIgnoredNames(@TempDir tempDir: File) {
+        val distDir = File(tempDir, "dist").apply { mkdirs() }
+        File(tempDir, "package-lock.json").writeText("{}")
+        File(distDir, "bundle.js").writeText("console.log(1)")
+        File(tempDir, "index.ts").writeText("export {}")
+
+        val rootPrefix = "${tempDir.absolutePath.replace('\\', '/')}/"
+
+        val withDefaults = GitIgnoreFilter.collectAllFiles(
+            FsVirtualFile(tempDir),
+            tempDir,
+            useDefaultIgnores = true
+        ).map { it.path.removePrefix(rootPrefix) }.sorted()
+        assertEquals(listOf("index.ts"), withDefaults)
+
+        val withoutDefaults = GitIgnoreFilter.collectAllFiles(
+            FsVirtualFile(tempDir),
+            tempDir,
+            useDefaultIgnores = false
+        ).map { it.path.removePrefix(rootPrefix) }.sorted()
+        assertEquals(listOf("dist/bundle.js", "index.ts", "package-lock.json"), withoutDefaults)
+    }
+
+    @Test
+    fun testCustomIgnorePatternsOverrideGitIgnoreAndBlockClipIgnoreAndSkipMalformedEntries(@TempDir tempDir: File) {
+        val subDir = File(tempDir, "sub").apply { mkdirs() }
+        val distDir = File(tempDir, "dist").apply { mkdirs() }
+
+        File(tempDir, ".gitignore").writeText("*.log\n")
+        File(tempDir, ".blockclipignore").writeText("*.snap\n")
+        File(subDir, ".blockclipignore").writeText("!force-keep.md\n")
+
+        File(tempDir, "main.ts").writeText("export const m = 1")
+        File(tempDir, "keep.log").writeText("re-included by custom setting")
+        File(tempDir, "drop.log").writeText("still ignored")
+        File(tempDir, "keep.snap").writeText("re-included by custom setting")
+        File(subDir, "force-keep.md").writeText("overridden by custom setting")
+        File(distDir, "bundle.js").writeText("re-included via !dist/")
+
+        val customPatterns = listOf(
+            "",
+            "# comment",
+            "!",
+            "dangling\\",
+            "bad\u0000pattern",
+            "a?".repeat(GitIgnoreFilter.MAX_WILDCARDS_PER_PATTERN + 5),
+            "!keep.log",
+            "!keep.snap",
+            "*.md",
+            "!dist/"
+        )
+
+        val rootPrefix = "${tempDir.absolutePath.replace('\\', '/')}/"
+        val collected = GitIgnoreFilter.collectAllFiles(
+            FsVirtualFile(tempDir),
+            tempDir,
+            useDefaultIgnores = true,
+            customIgnorePatterns = customPatterns
+        ).map { it.path.removePrefix(rootPrefix) }.sorted()
+
+        assertEquals(
+            listOf(
+                ".blockclipignore",
+                ".gitignore",
+                "dist/bundle.js",
+                "keep.log",
+                "keep.snap",
+                "main.ts",
+                "sub/.blockclipignore"
+            ),
+            collected
+        )
+    }
+
+    @Test
+    fun testSensitiveFilesRemainExcludedDespiteBlockClipIgnoreAndCustomNegations(@TempDir tempDir: File) {
+        File(tempDir, ".blockclipignore").writeText("!.env\n!.env.production\n!private.key\n")
+        File(tempDir, ".env").writeText("SECRET=1")
+        File(tempDir, ".env.production").writeText("SECRET=2")
+        File(tempDir, "private.key").writeText("KEY")
+        File(tempDir, ".env.example").writeText("EXAMPLE=1")
+        File(tempDir, "safe.ts").writeText("export const safe = true")
+
+        val rootPrefix = "${tempDir.absolutePath.replace('\\', '/')}/"
+        val collected = GitIgnoreFilter.collectAllFiles(
+            FsVirtualFile(tempDir),
+            tempDir,
+            useDefaultIgnores = false,
+            customIgnorePatterns = listOf("!.env", "!.env.production", "!private.key")
+        ).map { it.path.removePrefix(rootPrefix) }.sorted()
+
+        assertEquals(listOf(".blockclipignore", ".env.example", "safe.ts"), collected)
+    }
+
+    @Test
+    fun testBlockClipSettingsStateAndConfigurablePatternHelpers() {
+        val settings = BlockClipSettings()
+        assertTrue(settings.useDefaultIgnores)
+        assertEquals(emptyList<String>(), settings.customIgnorePatterns)
+
+        settings.loadState(
+            BlockClipSettings.StateData(
+                maxContentSizeMB = -5,
+                useDefaultIgnores = false,
+                customIgnorePatterns = mutableListOf("*.test.ts", "!keep.test.ts")
+            )
+        )
+        assertEquals(0, settings.maxContentSizeMB)
+        assertFalse(settings.useDefaultIgnores)
+        assertEquals(listOf("*.test.ts", "!keep.test.ts"), settings.customIgnorePatterns)
+
+        val parsed = BlockClipConfigurable.parsePatterns("*.snap\r\n\n  \n!keep.snap\n")
+        assertEquals(listOf("*.snap", "!keep.snap"), parsed)
+        assertEquals("*.snap\n!keep.snap", BlockClipConfigurable.formatPatterns(parsed))
+    }
 }

@@ -25,7 +25,14 @@ import {
   resolveMaxContentLength,
   sanitizeForClipboard
 } from './formatter'
-import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
+import {
+  addSafeIgnorePatterns,
+  BLOCKCLIP_IGNORE_FILENAME,
+  buildUserIgnoreScope,
+  getRelativeSubpath,
+  isIgnoredByScopes,
+  type ScopedIgnore
+} from './ignoreUtils'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
 import { findOpenDocument, readVscodeFileWithBudget } from './vscodeFileReader'
 
@@ -124,13 +131,51 @@ function getRelativePath(uri: vscode.Uri, workspaceFolder?: vscode.WorkspaceFold
   return rel
 }
 
-async function readGitIgnoreScope(dirUri: vscode.Uri, includeDefaults = false): Promise<ScopedIgnore | null> {
+interface IgnoreConfig {
+  useDefaultIgnores: boolean
+  ignorePatterns: unknown[]
+}
+
+function getIgnoreConfig(scopeUri?: vscode.Uri): IgnoreConfig {
+  try {
+    const config = vscode.workspace.getConfiguration('blockClip', scopeUri)
+    const rawUseDefaults = config.get<boolean>('useDefaultIgnores', true)
+    const useDefaultIgnores = typeof rawUseDefaults === 'boolean' ? rawUseDefaults : true
+    const rawPatterns = config.get<unknown>('ignorePatterns', [])
+    const ignorePatterns = Array.isArray(rawPatterns) ? rawPatterns : []
+    return { useDefaultIgnores, ignorePatterns }
+  } catch {
+    return { useDefaultIgnores: true, ignorePatterns: [] }
+  }
+}
+
+interface ScopeReadOptions {
+  readGitIgnore?: boolean
+  readBlockClipIgnore?: boolean
+}
+
+async function readOptionalFile(uri: vscode.Uri): Promise<Uint8Array | null> {
+  return vscode.workspace.fs.readFile(uri).then(
+    (bytes) => bytes,
+    () => null
+  )
+}
+
+async function readGitIgnoreScope(
+  dirUri: vscode.Uri,
+  includeDefaults = false,
+  readOptions?: ScopeReadOptions,
+  ignoreConfig?: IgnoreConfig
+): Promise<ScopedIgnore | null> {
   const ig = ignore()
   let hasRules = false
 
   if (includeDefaults) {
-    ig.add(DEFAULT_IGNORES)
-    hasRules = true
+    const resolvedConfig = ignoreConfig ?? getIgnoreConfig(dirUri)
+    if (resolvedConfig.useDefaultIgnores) {
+      ig.add(DEFAULT_IGNORES)
+      hasRules = true
+    }
 
     // 尊重 VS Code 侧边栏资源管理器隐藏规则（files.exclude），逐条加载防止单条异常模式拖垮整组规则
     try {
@@ -142,6 +187,7 @@ async function readGitIgnoreScope(dirUri: vscode.Uri, includeDefaults = false): 
           if (pattern.length === 0 || pattern.startsWith('!')) continue
           try {
             ig.add(pattern)
+            hasRules = true
           } catch {
             // 忽略 ignore 库不识别的特殊 glob 模式
           }
@@ -150,21 +196,15 @@ async function readGitIgnoreScope(dirUri: vscode.Uri, includeDefaults = false): 
     } catch {
       // 忽略配置读取异常
     }
-  }
 
-  if (includeDefaults) {
-    // 并行读取 .gitignore 与 .git/info/exclude，但遵循 Git 优先级规范依次加载
+    // 并行读取 .gitignore、.git/info/exclude 与 .blockclipignore，按固定优先级依次加载
     const gitignoreUri = vscode.Uri.joinPath(dirUri, '.gitignore')
     const gitExcludeUri = vscode.Uri.joinPath(dirUri, '.git', 'info', 'exclude')
-    const [gitignoreBytes, gitExcludeBytes] = await Promise.all([
-      vscode.workspace.fs.readFile(gitignoreUri).then(
-        (bytes) => bytes,
-        () => null
-      ),
-      vscode.workspace.fs.readFile(gitExcludeUri).then(
-        (bytes) => bytes,
-        () => null
-      )
+    const blockClipIgnoreUri = vscode.Uri.joinPath(dirUri, BLOCKCLIP_IGNORE_FILENAME)
+    const [gitignoreBytes, gitExcludeBytes, blockClipIgnoreBytes] = await Promise.all([
+      readOptionalFile(gitignoreUri),
+      readOptionalFile(gitExcludeUri),
+      readOptionalFile(blockClipIgnoreUri)
     ])
     if (gitignoreBytes) {
       ig.add(Buffer.from(gitignoreBytes).toString('utf8'))
@@ -172,15 +212,31 @@ async function readGitIgnoreScope(dirUri: vscode.Uri, includeDefaults = false): 
     }
     if (gitExcludeBytes) {
       ig.add(Buffer.from(gitExcludeBytes).toString('utf8'))
+      hasRules = true
+    }
+    if (blockClipIgnoreBytes) {
+      ig.add(Buffer.from(blockClipIgnoreBytes).toString('utf8'))
+      hasRules = true
+    }
+    if (addSafeIgnorePatterns(ig, resolvedConfig.ignorePatterns)) {
+      hasRules = true
     }
   } else {
-    try {
-      const gitignoreUri = vscode.Uri.joinPath(dirUri, '.gitignore')
-      const bytes = await vscode.workspace.fs.readFile(gitignoreUri)
-      ig.add(Buffer.from(bytes).toString('utf8'))
+    const shouldReadGitIgnore = readOptions?.readGitIgnore ?? true
+    const shouldReadBlockClipIgnore = readOptions?.readBlockClipIgnore ?? true
+    const [gitignoreBytes, blockClipIgnoreBytes] = await Promise.all([
+      shouldReadGitIgnore ? readOptionalFile(vscode.Uri.joinPath(dirUri, '.gitignore')) : Promise.resolve(null),
+      shouldReadBlockClipIgnore
+        ? readOptionalFile(vscode.Uri.joinPath(dirUri, BLOCKCLIP_IGNORE_FILENAME))
+        : Promise.resolve(null)
+    ])
+    if (gitignoreBytes) {
+      ig.add(Buffer.from(gitignoreBytes).toString('utf8'))
       hasRules = true
-    } catch {
-      // 无 .gitignore 时静默处理
+    }
+    if (blockClipIgnoreBytes) {
+      ig.add(Buffer.from(blockClipIgnoreBytes).toString('utf8'))
+      hasRules = true
     }
   }
 
@@ -190,15 +246,17 @@ async function readGitIgnoreScope(dirUri: vscode.Uri, includeDefaults = false): 
 function getCachedGitIgnoreScope(
   dirUri: vscode.Uri,
   includeDefaults: boolean,
-  scopeCache?: GitIgnoreScopeCache
+  scopeCache?: GitIgnoreScopeCache,
+  readOptions?: ScopeReadOptions,
+  ignoreConfig?: IgnoreConfig
 ): Promise<ScopedIgnore | null> {
   if (!scopeCache) {
-    return readGitIgnoreScope(dirUri, includeDefaults)
+    return readGitIgnoreScope(dirUri, includeDefaults, readOptions, ignoreConfig)
   }
   const cacheKey = `${includeDefaults ? 'defaults:' : 'local:'}${normalizePathKey(dirUri.fsPath)}`
   let pending = scopeCache.get(cacheKey)
   if (!pending) {
-    pending = readGitIgnoreScope(dirUri, includeDefaults)
+    pending = readGitIgnoreScope(dirUri, includeDefaults, readOptions, ignoreConfig)
     scopeCache.set(cacheKey, pending)
   }
   return pending
@@ -242,7 +300,8 @@ async function getAllFileUris(
   token?: vscode.CancellationToken,
   counter: { count: number } = { count: 0 },
   limiter: ConcurrencyLimiter = createConcurrencyLimiter(DEFAULT_DIRECTORY_READ_CONCURRENCY),
-  scopeCache?: GitIgnoreScopeCache
+  scopeCache?: GitIgnoreScopeCache,
+  userScope: ScopedIgnore | null = null
 ): Promise<vscode.Uri[]> {
   if (token?.isCancellationRequested) {
     return []
@@ -279,8 +338,14 @@ async function getAllFileUris(
     const hasGitIgnoreEntry = entries.some(
       ([name, type]) => name === '.gitignore' && (type & vscode.FileType.File) !== 0
     )
-    if (hasGitIgnoreEntry && !scopes.some((s) => normalizePathKey(s.baseDir) === dirKey)) {
-      const localScope = await getCachedGitIgnoreScope(directoryUri, false, scopeCache)
+    const hasBlockClipIgnoreEntry = entries.some(
+      ([name, type]) => name === BLOCKCLIP_IGNORE_FILENAME && (type & vscode.FileType.File) !== 0
+    )
+    if ((hasGitIgnoreEntry || hasBlockClipIgnoreEntry) && !scopes.some((s) => normalizePathKey(s.baseDir) === dirKey)) {
+      const localScope = await getCachedGitIgnoreScope(directoryUri, false, scopeCache, {
+        readGitIgnore: hasGitIgnoreEntry,
+        readBlockClipIgnore: hasBlockClipIgnoreEntry
+      })
       if (token?.isCancellationRequested) {
         return null
       }
@@ -296,6 +361,7 @@ async function getAllFileUris(
     return []
   }
 
+  const evalScopes = userScope ? [...dirResult.activeScopes, userScope] : dirResult.activeScopes
   const orderedSlots: Array<{ kind: 'file'; uri: vscode.Uri } | { kind: 'dir'; promise: Promise<vscode.Uri[]> }> = []
   const childPromises: Promise<vscode.Uri[]>[] = []
 
@@ -312,7 +378,7 @@ async function getAllFileUris(
     const isDir = (type & vscode.FileType.Directory) !== 0
     const isFile = (type & vscode.FileType.File) !== 0
 
-    if (isIgnoredByScopes(entryUri.fsPath, isDir, dirResult.activeScopes)) {
+    if (isIgnoredByScopes(entryUri.fsPath, isDir, evalScopes)) {
       continue
     }
 
@@ -325,7 +391,8 @@ async function getAllFileUris(
         token,
         counter,
         limiter,
-        scopeCache
+        scopeCache,
+        userScope
       )
       orderedSlots.push({ kind: 'dir', promise: subPromise })
       childPromises.push(subPromise)
@@ -394,8 +461,12 @@ export async function collectFolderFileUris(
   const limiter =
     options?.limiter ?? createConcurrencyLimiter(options?.concurrency ?? DEFAULT_DIRECTORY_READ_CONCURRENCY)
   const scopes: ScopedIgnore[] = []
+  let userScope: ScopedIgnore | null = null
 
   if (workspaceFolder) {
+    const ignoreConfig = getIgnoreConfig(workspaceFolder.uri)
+    userScope = buildUserIgnoreScope(workspaceFolder.uri.fsPath, ignoreConfig.ignorePatterns)
+
     const relToRoot = getRelativeSubpath(workspaceFolder.uri.fsPath, folderUri.fsPath)
     const ancestorUris: vscode.Uri[] = []
     if (relToRoot) {
@@ -408,9 +479,9 @@ export async function collectFolderFileUris(
       }
     }
 
-    // 并行加载工作区根目录与所有严格父级目录的 .gitignore，再严格按由外到内顺序组装
+    // 并行加载工作区根目录与所有严格父级目录的 .gitignore/.blockclipignore，再严格按由外到内顺序组装
     const loadedScopes = await Promise.all([
-      getCachedGitIgnoreScope(workspaceFolder.uri, true, scopeCache),
+      getCachedGitIgnoreScope(workspaceFolder.uri, true, scopeCache, undefined, ignoreConfig),
       ...ancestorUris.map((ancestorUri) => getCachedGitIgnoreScope(ancestorUri, false, scopeCache))
     ])
 
@@ -426,11 +497,14 @@ export async function collectFolderFileUris(
 
     if (relToRoot) {
       // 若用户显式选中了被父级规则或默认规则忽略的目录（如 .vscode、dist），以该目录自身为根应用忽略规则
-      if (isIgnoredByScopes(folderUri.fsPath, true, scopes)) {
-        const selfScope = await getCachedGitIgnoreScope(folderUri, true, scopeCache)
+      const evalScopes = userScope ? [...scopes, userScope] : scopes
+      if (isIgnoredByScopes(folderUri.fsPath, true, evalScopes)) {
+        const selfIgnoreConfig = getIgnoreConfig(folderUri)
+        const selfScope = await getCachedGitIgnoreScope(folderUri, true, scopeCache, undefined, selfIgnoreConfig)
         if (token?.isCancellationRequested) {
           return []
         }
+        const selfUserScope = buildUserIgnoreScope(folderUri.fsPath, selfIgnoreConfig.ignorePatterns)
         return getAllFileUris(
           folderUri,
           selfScope ? [selfScope] : [],
@@ -439,12 +513,15 @@ export async function collectFolderFileUris(
           token,
           counter,
           limiter,
-          scopeCache
+          scopeCache,
+          selfUserScope
         )
       }
     }
   } else {
-    const localScope = await getCachedGitIgnoreScope(folderUri, true, scopeCache)
+    const localIgnoreConfig = getIgnoreConfig(folderUri)
+    userScope = buildUserIgnoreScope(folderUri.fsPath, localIgnoreConfig.ignorePatterns)
+    const localScope = await getCachedGitIgnoreScope(folderUri, true, scopeCache, undefined, localIgnoreConfig)
     if (token?.isCancellationRequested) {
       return []
     }
@@ -453,7 +530,17 @@ export async function collectFolderFileUris(
     }
   }
 
-  return getAllFileUris(folderUri, scopes, new Set<string>(), onFileFound, token, counter, limiter, scopeCache)
+  return getAllFileUris(
+    folderUri,
+    scopes,
+    new Set<string>(),
+    onFileFound,
+    token,
+    counter,
+    limiter,
+    scopeCache,
+    userScope
+  )
 }
 
 function createScanProgressCallback(progress: ProgressReporter): (totalFound: number) => void {
