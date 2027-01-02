@@ -24,4 +24,5 @@ lint-staged.config.js
 intellij-plugin/**
 dist/test/**
 userscript/**
+fixtures/**
 AGENTS.md

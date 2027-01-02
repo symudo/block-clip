@@ -91,9 +91,18 @@ export const binaryFileExtensions = new Set([
   'ds_store'
 ])
 
-const sensitiveExtensions = new Set(['pem', 'key', 'p12', 'pfx', 'jks', 'keystore'])
+const sensitiveExtensions = new Set(['pem', 'key', 'p12', 'pfx', 'jks', 'keystore', 'kdbx'])
 
-const sensitiveExactNames = new Set(['id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', '.npmrc', '.pypirc', '.netrc'])
+const sensitiveExactNames = new Set([
+  'id_rsa',
+  'id_dsa',
+  'id_ecdsa',
+  'id_ed25519',
+  '.npmrc',
+  '.pypirc',
+  '.netrc',
+  '.htpasswd'
+])
 
 const safeEnvSuffixes = ['.example', '.sample', '.template', '.dist']
 
@@ -195,18 +204,22 @@ export function sanitizeForClipboard(text: string): string {
  * 保留 .env.example / .env.sample / .env.template / .env.dist 模板文件。
  */
 export function isSensitiveFile(filePath: string): boolean {
-  const baseName = path.basename(filePath).toLowerCase()
-
-  if (sensitiveExactNames.has(baseName)) {
-    return true
+  const baseName = (filePath.split(/[\\/]/).pop() ?? '').toLowerCase()
+  if (!baseName) {
+    return false
   }
 
   if (baseName === '.env' || baseName.startsWith('.env.')) {
     return !safeEnvSuffixes.some((suffix) => baseName.endsWith(suffix))
   }
 
-  const extension = path.extname(baseName).substring(1)
-  return sensitiveExtensions.has(extension)
+  if (sensitiveExactNames.has(baseName)) {
+    return true
+  }
+
+  const dotIdx = baseName.lastIndexOf('.')
+  const extension = dotIdx >= 0 && dotIdx < baseName.length - 1 ? baseName.slice(dotIdx + 1) : ''
+  return extension.length > 0 && sensitiveExtensions.has(extension)
 }
 
 export function getLanguage(filePath: string, knownLanguageId?: string): string {

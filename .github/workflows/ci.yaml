@@ -93,7 +93,7 @@ jobs:
           else
             CHANGED="intellij-plugin/"
           fi
-          if echo "$CHANGED" | grep -qE '^(intellij-plugin/|\.github/workflows/ci\.yaml)'; then
+          if echo "$CHANGED" | grep -qE '^(intellij-plugin/|fixtures/|src/formatter\.ts$|userscript/|\.github/workflows/ci\.yaml$)'; then
             echo "intellij=true" >> "$GITHUB_OUTPUT"
           else
             echo "intellij=false" >> "$GITHUB_OUTPUT"

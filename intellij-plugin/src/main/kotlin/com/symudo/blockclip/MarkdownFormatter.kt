@@ -61,11 +61,11 @@ object MarkdownFormatter {
         "lockb", "ds_store"
     )
 
-    private val sensitiveExtensions = setOf("pem", "key", "p12", "pfx", "jks", "keystore")
+    private val sensitiveExtensions = setOf("pem", "key", "p12", "pfx", "jks", "keystore", "kdbx")
 
     private val sensitiveExactNames = setOf(
         "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
-        ".npmrc", ".pypirc", ".netrc"
+        ".npmrc", ".pypirc", ".netrc", ".htpasswd"
     )
 
     private val safeEnvSuffixes = listOf(".example", ".sample", ".template", ".dist")
@@ -190,15 +190,19 @@ object MarkdownFormatter {
      * 保留 .env.example / .env.sample / .env.template / .env.dist 模板文件。
      */
     fun isSensitiveFile(fileName: String): Boolean {
-        val lower = File(fileName).name.lowercase(Locale.ROOT)
-        if (sensitiveExactNames.contains(lower)) {
-            return true
+        val lower = fileName.substringAfterLast('/').substringAfterLast('\\').lowercase(Locale.ROOT)
+        if (lower.isEmpty()) {
+            return false
         }
         if (lower == ".env" || lower.startsWith(".env.")) {
             return safeEnvSuffixes.none { lower.endsWith(it) }
         }
-        val ext = lower.substringAfterLast('.', "")
-        return sensitiveExtensions.contains(ext)
+        if (sensitiveExactNames.contains(lower)) {
+            return true
+        }
+        val dotIdx = lower.lastIndexOf('.')
+        val ext = if (dotIdx >= 0 && dotIdx < lower.length - 1) lower.substring(dotIdx + 1) else ""
+        return ext.isNotEmpty() && sensitiveExtensions.contains(ext)
     }
 
     fun getLanguageByName(fileName: String): String {
@@ -506,7 +510,7 @@ object MarkdownFormatter {
         }
     }
 
-    private fun formatFileBlock(
+    internal fun formatFileBlock(
         relativePath: String,
         language: String,
         content: String,
