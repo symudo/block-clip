@@ -101,7 +101,7 @@ interface ParsedZipArchiveEntry {
 }
 
 export const USERSCRIPT_DIR = path.resolve(__dirname, '..', '..', 'userscript')
-const BOOT_GUARD_RE =
+export const BOOT_GUARD_RE =
   /if \(document\.body\) boot\(\)\r?\n\s*else document\.addEventListener\('DOMContentLoaded', boot, \{ once: true \}\)/
 
 export const BLOCKCLIP_ZIP_SCRIPTS: ReadonlyArray<{ name: string; hostname: string }> = [
