@@ -50,6 +50,9 @@ jobs:
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Typecheck Userscripts
+        run: pnpm run typecheck:userscript
+
       - name: Test & Lint VS Code Extension
         run: pnpm test
 

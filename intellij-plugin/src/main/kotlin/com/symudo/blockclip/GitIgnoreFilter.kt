@@ -500,30 +500,38 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             }
         }
 
-        private fun isHiddenOrExcludedInIde(
-            child: VirtualFile,
+        private fun filterVisibleInIdeBatch(
+            candidates: List<VirtualFile>,
             project: Project?,
             skipProjectExcluded: Boolean
-        ): Boolean {
-            if (ApplicationManager.getApplication() == null) return false
+        ): BooleanArray? {
+            if (candidates.isEmpty() || ApplicationManager.getApplication() == null) {
+                return null
+            }
             return try {
-                ReadAction.compute<Boolean, Throwable> {
-                    if (!child.isValid) return@compute true
-                    if (FileTypeManager.getInstance().isFileIgnored(child)) return@compute true
-                    if (project != null && !project.isDisposed) {
-                        val fileIndex = ProjectFileIndex.getInstance(project)
-                        if (fileIndex.isUnderIgnored(child)) {
-                            return@compute true
-                        }
-                        if (skipProjectExcluded && fileIndex.isExcluded(child)) {
-                            return@compute true
-                        }
+                ReadAction.compute<BooleanArray, Throwable> {
+                    val fileTypeManager = FileTypeManager.getInstance()
+                    val fileIndex = if (project != null && !project.isDisposed) {
+                        ProjectFileIndex.getInstance(project)
+                    } else {
+                        null
                     }
-                    false
+                    val visible = BooleanArray(candidates.size)
+                    for (i in candidates.indices) {
+                        val child = candidates[i]
+                        if (!child.isValid) continue
+                        if (fileTypeManager.isFileIgnored(child)) continue
+                        if (fileIndex != null) {
+                            if (fileIndex.isUnderIgnored(child)) continue
+                            if (skipProjectExcluded && fileIndex.isExcluded(child)) continue
+                        }
+                        visible[i] = true
+                    }
+                    visible
                 }
             } catch (ex: Exception) {
                 if (ex is ProcessCanceledException) throw ex
-                false
+                null
             }
         }
 
@@ -619,12 +627,36 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             }
         }
 
+        internal fun collectAllFilesForTest(
+            folder: VirtualFile,
+            projectBaseDir: File?,
+            indicator: ProgressIndicator? = null,
+            project: Project? = null,
+            symlinkChecker: (VirtualFile) -> Boolean = ::isSymbolicLink,
+            ideBatchFilter: (List<VirtualFile>, Project?, Boolean) -> BooleanArray? = ::filterVisibleInIdeBatch,
+            gitIgnoreLoader: ((GitIgnoreFilter, File) -> Boolean)? = null
+        ): List<VirtualFile> {
+            return collectAllFilesInternal(
+                folder = folder,
+                projectBaseDir = projectBaseDir,
+                indicator = indicator,
+                project = project,
+                onFileFound = null,
+                symlinkChecker = symlinkChecker,
+                ideBatchFilter = ideBatchFilter,
+                gitIgnoreLoader = gitIgnoreLoader
+            )
+        }
+
         private fun collectAllFilesInternal(
             folder: VirtualFile,
             projectBaseDir: File?,
             indicator: ProgressIndicator?,
             project: Project?,
-            onFileFound: ((VirtualFile) -> Unit)?
+            onFileFound: ((VirtualFile) -> Unit)?,
+            symlinkChecker: (VirtualFile) -> Boolean = ::isSymbolicLink,
+            ideBatchFilter: (List<VirtualFile>, Project?, Boolean) -> BooleanArray? = ::filterVisibleInIdeBatch,
+            gitIgnoreLoader: ((GitIgnoreFilter, File) -> Boolean)? = null
         ): List<VirtualFile> {
             val folderFile = File(folder.path)
             val filters = mutableListOf<GitIgnoreFilter>()
@@ -636,7 +668,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             val rootNorm = rawRoot?.let { MarkdownFormatter.normalizePathKey(it) }
             val folderNorm = MarkdownFormatter.normalizePathKey(rawFolder)
             val isProjectRoot = rootNorm != null && folderNorm == rootNorm
-            if (!isProjectRoot && isSymbolicLink(folder)) {
+            if (!isProjectRoot && symlinkChecker(folder)) {
                 return emptyList()
             }
             val isUnderProjectBase = projectBaseDir != null && projectBaseDir.exists() && rootNorm != null &&
@@ -705,7 +737,20 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             val skipProjectExcluded = !isProjectExcluded(folder, project)
             val result = mutableListOf<VirtualFile>()
             val visitedDirs = mutableSetOf<String>()
-            traverse(folder, filters, result, visitedDirs, indicator, project, skipProjectExcluded, onFileFound, scratch)
+            traverse(
+                dir = folder,
+                filters = filters,
+                result = result,
+                visitedDirs = visitedDirs,
+                indicator = indicator,
+                project = project,
+                skipProjectExcluded = skipProjectExcluded,
+                onFileFound = onFileFound,
+                scratch = scratch,
+                symlinkChecker = symlinkChecker,
+                ideBatchFilter = ideBatchFilter,
+                gitIgnoreLoader = gitIgnoreLoader
+            )
             return result
         }
 
@@ -744,7 +789,10 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             project: Project?,
             skipProjectExcluded: Boolean,
             onFileFound: ((VirtualFile) -> Unit)?,
-            scratch: NfaScratch
+            scratch: NfaScratch,
+            symlinkChecker: (VirtualFile) -> Boolean,
+            ideBatchFilter: (List<VirtualFile>, Project?, Boolean) -> BooleanArray?,
+            gitIgnoreLoader: ((GitIgnoreFilter, File) -> Boolean)?
         ) {
             indicator?.checkCanceled()
             if (!dir.isValid) return
@@ -757,14 +805,23 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                 return
             }
 
-            // 动态加载子目录自身的 .gitignore
-            val dirFile = File(dir.path)
-            val localGi = File(dirFile, ".gitignore")
-            val activeFilters = if (localGi.exists() && localGi.isFile) {
+            val children = dir.children ?: return
+            if (children.isEmpty()) return
+
+            // 动态加载子目录自身的 .gitignore：先检查 dir.children，避免对无 .gitignore 的目录执行磁盘 stat
+            val giChild = children.firstOrNull { it.name == ".gitignore" }
+            val activeFilters = if (giChild != null && giChild.isValid && !giChild.isDirectory) {
+                val dirFile = File(dir.path)
                 val dirNorm = MarkdownFormatter.normalizePathKey(dirFile.path.replace('\\', '/').trimEnd('/'))
-                if (filters.none { it.rootNorm == dirNorm }) {
+                if (filters.none { it.rootNorm == dirNorm } && !symlinkChecker(giChild)) {
                     val subFilter = GitIgnoreFilter(dirFile, includeDefaults = false)
-                    if (subFilter.loadGitIgnore(localGi)) filters + subFilter else filters
+                    val giFile = File(giChild.path)
+                    val loaded = if (gitIgnoreLoader != null) {
+                        gitIgnoreLoader(subFilter, giFile)
+                    } else {
+                        subFilter.loadGitIgnore(giFile)
+                    }
+                    if (loaded) filters + subFilter else filters
                 } else {
                     filters
                 }
@@ -772,18 +829,15 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                 filters
             }
 
-            val children = dir.children ?: return
+            // 第一阶段：先在内存中完成有效性、敏感文件与 .gitignore 规则过滤，仅对存活候选项执行符号链接检查
+            val candidateFiles = ArrayList<VirtualFile>(children.size)
+            val candidateIsDir = BooleanArray(children.size)
             for (child in children) {
                 indicator?.checkCanceled()
                 if (!child.isValid) continue
-                if (isSymbolicLink(child)) continue
                 val isDirectory = child.isDirectory
                 // 敏感文件属于安全红线，不可被任何子目录 .gitignore 的 ! 规则反选放行
                 if (!isDirectory && MarkdownFormatter.isSensitiveFile(child.name)) {
-                    continue
-                }
-                // 尊重 IDE 目录树中的忽略与排除目录（例如插件生成并隐藏的数据/日志目录）
-                if (isHiddenOrExcludedInIde(child, project, skipProjectExcluded)) {
                     continue
                 }
                 val rawChildPath = child.path.replace('\\', '/')
@@ -791,8 +845,39 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                 if (evaluateLayers(activeFilters, rawChildPath, childNorm, isDirectory, scratch)) {
                     continue
                 }
-                if (isDirectory) {
-                    traverse(child, activeFilters, result, visitedDirs, indicator, project, skipProjectExcluded, onFileFound, scratch)
+                if (symlinkChecker(child)) {
+                    continue
+                }
+                val idx = candidateFiles.size
+                candidateFiles.add(child)
+                candidateIsDir[idx] = isDirectory
+            }
+
+            if (candidateFiles.isEmpty()) return
+
+            // 第二阶段：单次批量获取 IDE ReadAction 锁，过滤 IDE 忽略或项目排除条目
+            val visibleMask = ideBatchFilter(candidateFiles, project, skipProjectExcluded)
+
+            // 第三阶段：按原确定性深度优先顺序递归目录并收集文件
+            for (i in candidateFiles.indices) {
+                if (visibleMask != null && !visibleMask[i]) continue
+                indicator?.checkCanceled()
+                val child = candidateFiles[i]
+                if (candidateIsDir[i]) {
+                    traverse(
+                        dir = child,
+                        filters = activeFilters,
+                        result = result,
+                        visitedDirs = visitedDirs,
+                        indicator = indicator,
+                        project = project,
+                        skipProjectExcluded = skipProjectExcluded,
+                        onFileFound = onFileFound,
+                        scratch = scratch,
+                        symlinkChecker = symlinkChecker,
+                        ideBatchFilter = ideBatchFilter,
+                        gitIgnoreLoader = gitIgnoreLoader
+                    )
                 } else {
                     result.add(child)
                     if (onFileFound != null) {

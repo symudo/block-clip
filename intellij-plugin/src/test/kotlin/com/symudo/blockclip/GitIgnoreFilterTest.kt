@@ -1229,4 +1229,377 @@ class GitIgnoreFilterTest {
             "Fast-path + reverse-order evaluation of 10k files x 200 rules should stay well below 2000ms, took ${fastElapsedMs}ms"
         )
     }
+
+    @Test
+    fun testTraverseGatesGitIgnoreProbesAndSkipsSymlinkOrDirectoryGitIgnore(@TempDir tempDir: File) {
+        val repo = File(tempDir, "repo").apply { mkdirs() }
+        val outsideRules = File(tempDir, "outside.gitignore").apply { writeText("*.kt\n") }
+
+        File(repo, ".gitignore").writeText("*.log\n")
+
+        // Directory without .gitignore -> must trigger zero nested .gitignore loads
+        val plainDir = File(repo, "plain").apply { mkdirs() }
+        File(plainDir, "Keep.kt").writeText("class Keep")
+        File(plainDir, "skip.log").writeText("ignored")
+
+        // Directory with a valid nested .gitignore (including negation + sensitive file attempt)
+        val nestedDir = File(repo, "nested").apply { mkdirs() }
+        File(nestedDir, ".gitignore").writeText("!important.log\n!.env\n*.gen\n")
+        File(nestedDir, "important.log").writeText("keep me")
+        File(nestedDir, "other.log").writeText("ignore me")
+        File(nestedDir, "auto.gen").writeText("ignore gen")
+        File(nestedDir, ".env").writeText("SECRET=1")
+        File(nestedDir, "App.kt").writeText("fun app() {}")
+
+        // Directory with a symlinked .gitignore -> must NOT be loaded or collected
+        val symlinkGiDir = File(repo, "symlink-gi").apply { mkdirs() }
+        Files.createSymbolicLink(File(symlinkGiDir, ".gitignore").toPath(), outsideRules.toPath())
+        File(symlinkGiDir, "Safe.kt").writeText("fun safe() {}")
+
+        // Directory containing a subdirectory named .gitignore -> must NOT be loaded as a file
+        val dirNamedGiParent = File(repo, "dir-gi").apply { mkdirs() }
+        val dirNamedGi = File(dirNamedGiParent, ".gitignore").apply { mkdirs() }
+        File(dirNamedGi, "Inside.kt").writeText("fun inside() {}")
+        File(dirNamedGiParent, "Main.kt").writeText("fun main() {}")
+
+        val loadedGitIgnores = mutableListOf<String>()
+        val collected = GitIgnoreFilter.collectAllFilesForTest(
+            folder = FsVirtualFile(repo),
+            projectBaseDir = repo,
+            gitIgnoreLoader = { filter, file ->
+                loadedGitIgnores.add(file.absolutePath.replace('\\', '/'))
+                filter.loadGitIgnore(file)
+            }
+        )
+
+        val relPaths = collected.map { it.path.removePrefix("${repo.absolutePath.replace('\\', '/')}/") }.toSet()
+        assertEquals(
+            setOf(
+                ".gitignore",
+                "plain/Keep.kt",
+                "nested/.gitignore",
+                "nested/important.log",
+                "nested/App.kt",
+                "symlink-gi/Safe.kt",
+                "dir-gi/.gitignore/Inside.kt",
+                "dir-gi/Main.kt"
+            ),
+            relPaths
+        )
+
+        // Only nested/.gitignore should have been loaded dynamically during traverse()
+        // (root .gitignore is already in filters; plain has none; symlink-gi is a symlink; dir-gi/.gitignore is a directory)
+        assertEquals(
+            listOf(File(nestedDir, ".gitignore").absolutePath.replace('\\', '/')),
+            loadedGitIgnores
+        )
+    }
+
+    @Test
+    fun testTraverseFiltersInMemoryBeforeSymlinkChecksAndBatchesIdeReadLocks(@TempDir tempDir: File) {
+        val repo = File(tempDir, "repo").apply { mkdirs() }
+        val outside = File(tempDir, "outside.txt").apply { writeText("outside") }
+        File(repo, ".gitignore").writeText("*.log\n*.tmp\n")
+
+        // Ignored directories & files
+        val nodeModules = File(repo, "node_modules/pkg").apply { mkdirs() }
+        File(nodeModules, "index.js").writeText("ignored")
+        val buildDir = File(repo, "build").apply { mkdirs() }
+        File(buildDir, "out.jar").writeText("ignored")
+
+        // Directory where ALL children are filtered out in memory -> must acquire ZERO IDE read locks
+        val allIgnoredDir = File(repo, "all-ignored").apply { mkdirs() }
+        File(allIgnoredDir, "a.log").writeText("log")
+        File(allIgnoredDir, "b.tmp").writeText("tmp")
+        File(allIgnoredDir, ".env").writeText("SECRET=1")
+        Files.createSymbolicLink(File(allIgnoredDir, "ignored-link.log").toPath(), outside.toPath())
+
+        // Directory with mixed valid, ignored, sensitive, symlink, and IDE-excluded entries
+        val srcDir = File(repo, "src").apply { mkdirs() }
+        File(srcDir, "Main.kt").writeText("fun main() {}")
+        File(srcDir, "Helper.kt").writeText("fun help() {}")
+        File(srcDir, "debug.log").writeText("ignored")
+        File(srcDir, ".env").writeText("SECRET=1")
+        Files.createSymbolicLink(File(srcDir, "link.kt").toPath(), outside.toPath())
+
+        val ideExcludedDir = File(srcDir, "ide-excluded").apply { mkdirs() }
+        File(ideExcludedDir, "Hidden.kt").writeText("hidden in IDE")
+        File(srcDir, "IdeIgnored.kt").writeText("ignored in IDE")
+
+        val symlinkCheckedNames = mutableListOf<String>()
+        var ideBatchCallCount = 0
+        val ideBatchSizes = mutableListOf<Int>()
+
+        val collected = GitIgnoreFilter.collectAllFilesForTest(
+            folder = FsVirtualFile(repo),
+            projectBaseDir = repo,
+            symlinkChecker = { vf ->
+                symlinkCheckedNames.add(vf.name)
+                vf.`is`(VFileProperty.SYMLINK) || Files.isSymbolicLink(File(vf.path).toPath())
+            },
+            ideBatchFilter = { candidates, _, skipProjectExcluded ->
+                ideBatchCallCount++
+                ideBatchSizes.add(candidates.size)
+                BooleanArray(candidates.size) { i ->
+                    val name = candidates[i].name
+                    if (name == "IdeIgnored.kt") false
+                    else if (skipProjectExcluded && name == "ide-excluded") false
+                    else true
+                }
+            }
+        )
+
+        val relPaths = collected.map { it.path.removePrefix("${repo.absolutePath.replace('\\', '/')}/") }.toSet()
+        assertEquals(
+            setOf(".gitignore", "src/Main.kt", "src/Helper.kt"),
+            relPaths
+        )
+
+        // Symlink checks must NOT run on ignored or sensitive entries
+        assertFalse(symlinkCheckedNames.contains("node_modules"), "Ignored dir must not incur symlink check")
+        assertFalse(symlinkCheckedNames.contains("build"), "Ignored dir must not incur symlink check")
+        assertFalse(symlinkCheckedNames.contains("a.log"), "Ignored file must not incur symlink check")
+        assertFalse(symlinkCheckedNames.contains("b.tmp"), "Ignored file must not incur symlink check")
+        assertFalse(symlinkCheckedNames.contains("ignored-link.log"), "Ignored symlink must be filtered before lstat")
+        assertFalse(symlinkCheckedNames.contains(".env"), "Sensitive file must be filtered before lstat")
+        assertTrue(symlinkCheckedNames.contains("link.kt"), "Non-ignored symlink must still be checked and skipped")
+
+        // Only 2 directories had surviving candidates: repo root (all-ignored, src, .gitignore) and src (Main.kt, Helper.kt, IdeIgnored.kt, ide-excluded).
+        // all-ignored had 0 surviving candidates -> 0 IDE batch calls!
+        // ide-excluded was filtered out by IDE batch check -> never recursed into!
+        assertEquals(2, ideBatchCallCount, "Expected exactly 1 batched ReadAction per directory with surviving candidates")
+        assertTrue(ideBatchSizes.all { it > 0 }, "Batch filter must never be invoked for empty candidate lists")
+    }
+
+    @Test
+    fun testTraversalBenchmark500Dirs5000Entries(@TempDir tempDir: File) {
+        val repo = File(tempDir, "bench-repo").apply { mkdirs() }
+        File(repo, ".gitignore").writeText(
+            """
+            *.log
+            *.tmp
+            *.bak
+            generated/
+            """.trimIndent()
+        )
+
+        // Build a deterministic 500-directory, 5,000-entry visited tree:
+        // - 20 module dirs + 280 active source subdirs = 300 active dirs (2,240 valid .kt + 560 ignored files)
+        // - 200 all-ignored-children dirs (each with 8 .log/.tmp + 1 .env = 1,800 ignored/sensitive files)
+        // - 100 ignored subtrees (node_modules/build/dist/generated/coverage under each module)
+        // Total visited dirs = 521 (root + 20 mods + 280 active + 200 all-ignored + ...), ~5,000 direct entries evaluated
+        var createdDirs = 0
+        for (m in 0 until 20) {
+            val modDir = File(repo, "mod_$m").apply { mkdirs() }
+            createdDirs++
+            // 14 active subdirs per module = 280 active subdirs
+            for (s in 0 until 14) {
+                val sub = File(modDir, "sub_$s").apply { mkdirs() }
+                createdDirs++
+                for (f in 0 until 8) {
+                    File(sub, "Service_${m}_${s}_$f.kt").writeText("val x = $f")
+                }
+                File(sub, "trace_$s.log").writeText("log")
+                File(sub, "cache_$s.tmp").writeText("tmp")
+            }
+            // 10 all-ignored-children dirs per module = 200 dirs
+            for (g in 0 until 10) {
+                val logsDir = File(modDir, "logs_$g").apply { mkdirs() }
+                createdDirs++
+                for (f in 0 until 8) {
+                    File(logsDir, "app_$f.log").writeText("log")
+                }
+                File(logsDir, ".env").writeText("SECRET=1")
+            }
+            // 5 ignored subtrees per module = 100 dirs
+            val ignoredNames = listOf("node_modules", "build", "dist", "generated", "coverage")
+            for (ign in ignoredNames) {
+                val ignDir = File(modDir, ign).apply { mkdirs() }
+                createdDirs++
+                for (f in 0 until 5) {
+                    File(ignDir, "artifact_$f.js").writeText("ignored")
+                }
+            }
+        }
+        assertTrue(createdDirs >= 500, "Expected at least 500 directories, got $createdDirs")
+
+        // Pre-load tree into memory-backed VirtualFiles (mirroring IntelliJ VFS where children/isDirectory/isValid are in-memory)
+        class CachedVfsNode(
+            private val file: File,
+            private val dir: Boolean,
+            private val childNodes: Array<VirtualFile>
+        ) : VirtualFile() {
+            private val cachedName = file.name
+            private val cachedPath = file.absolutePath.replace('\\', '/')
+            override fun getName(): String = cachedName
+            override fun getFileSystem() = throw UnsupportedOperationException()
+            override fun getPath(): String = cachedPath
+            override fun isWritable(): Boolean = false
+            override fun isDirectory(): Boolean = dir
+            override fun isValid(): Boolean = true
+            override fun getParent(): VirtualFile? = null
+            override fun getChildren(): Array<VirtualFile> = childNodes
+            override fun getOutputStream(requestor: Any?, newModificationStamp: Long, newTimeStamp: Long): OutputStream =
+                throw UnsupportedOperationException()
+            override fun contentsToByteArray(): ByteArray = ByteArray(0)
+            override fun getTimeStamp(): Long = 0L
+            override fun getLength(): Long = 0L
+            override fun refresh(asynchronous: Boolean, recursive: Boolean, postRunnable: Runnable?) {}
+            override fun getInputStream(): InputStream = throw UnsupportedOperationException()
+        }
+
+        fun buildVfsTree(dir: File): CachedVfsNode {
+            val listed = dir.listFiles()?.sortedBy { it.name } ?: emptyList()
+            val children = listed.map { f ->
+                if (f.isDirectory) buildVfsTree(f) else CachedVfsNode(f, false, emptyArray())
+            }.toTypedArray<VirtualFile>()
+            return CachedVfsNode(dir, true, children)
+        }
+
+        val rootVfs = buildVfsTree(repo)
+
+        // Baseline simulator matching pre-optimization GitIgnoreFilter.traverse() order:
+        // 1. Probe File(dir, ".gitignore").exists() && isFile BEFORE dir.children
+        // 2. For each child: Files.isSymbolicLink(lstat) -> isSensitiveFile -> per-child ReadAction lock -> evaluateLayers
+        data class RunStats(
+            val files: List<String>,
+            val lockCount: Int,
+            val gitIgnoreStats: Int,
+            val lstatCount: Int,
+            val elapsedNanos: Long
+        )
+
+        val rootFilter = GitIgnoreFilter(repo, includeDefaults = true).apply {
+            loadGitIgnore(File(repo, ".gitignore"))
+        }
+
+        fun runBaseline(): RunStats {
+            var locks = 0
+            var giStats = 0
+            var lstats = 0
+            val out = mutableListOf<String>()
+            val visited = mutableSetOf<String>()
+            val scratch = GitIgnoreFilter.NfaScratch()
+            val start = System.nanoTime()
+
+            fun walk(dir: VirtualFile, filters: List<GitIgnoreFilter>) {
+                val canonical = MarkdownFormatter.normalizePathKey(File(dir.path).canonicalPath)
+                if (!visited.add(canonical)) return
+                val dirFile = File(dir.path)
+                val localGi = File(dirFile, ".gitignore")
+                giStats++
+                val active = if (localGi.exists() && localGi.isFile) {
+                    val dirNorm = MarkdownFormatter.normalizePathKey(dirFile.path.replace('\\', '/').trimEnd('/'))
+                    if (filters.none { it.rootNorm == dirNorm }) {
+                        val sub = GitIgnoreFilter(dirFile, includeDefaults = false)
+                        if (sub.loadGitIgnore(localGi)) filters + sub else filters
+                    } else filters
+                } else filters
+
+                val children = dir.children ?: return
+                for (child in children) {
+                    if (!child.isValid) continue
+                    lstats++
+                    if (Files.isSymbolicLink(File(child.path).toPath())) continue
+                    val isDir = child.isDirectory
+                    if (!isDir && MarkdownFormatter.isSensitiveFile(child.name)) continue
+                    // Per-child IDE ReadAction lock
+                    locks++
+                    val raw = child.path.replace('\\', '/')
+                    val norm = MarkdownFormatter.normalizePathKey(raw)
+                    var ignored = false
+                    for (i in active.lastIndex downTo 0) {
+                        val m = active[i].evaluatePathWithScratch(
+                            raw.removePrefix("${repo.absolutePath.replace('\\', '/')}/"),
+                            isDirectory = isDir,
+                            scratch = scratch
+                        )
+                        if (m) {
+                            ignored = true
+                            break
+                        }
+                    }
+                    if (ignored) continue
+                    if (isDir) walk(child, active) else out.add(child.path)
+                }
+            }
+
+            walk(rootVfs, listOf(rootFilter))
+            return RunStats(out, locks, giStats, lstats, System.nanoTime() - start)
+        }
+
+        fun runOptimized(): RunStats {
+            var locks = 0
+            var giLoads = 0
+            var lstats = 0
+            val start = System.nanoTime()
+            val collected = GitIgnoreFilter.collectAllFilesForTest(
+                folder = rootVfs,
+                projectBaseDir = repo,
+                symlinkChecker = { vf ->
+                    lstats++
+                    Files.isSymbolicLink(File(vf.path).toPath())
+                },
+                ideBatchFilter = { candidates, _, _ ->
+                    locks++
+                    BooleanArray(candidates.size) { true }
+                },
+                gitIgnoreLoader = { filter, file ->
+                    giLoads++
+                    filter.loadGitIgnore(file)
+                }
+            )
+            val elapsed = System.nanoTime() - start
+            return RunStats(collected.map { it.path }, locks, giLoads, lstats, elapsed)
+        }
+
+        // Warmup
+        repeat(2) {
+            runBaseline()
+            runOptimized()
+        }
+
+        val baselineRuns = (1..7).map { runBaseline() }
+        val optimizedRuns = (1..7).map { runOptimized() }
+
+        val baseSample = baselineRuns.first()
+        val optSample = optimizedRuns.first()
+
+        // Byte-for-byte identical collected file list (same paths in exact same order)
+        assertEquals(baseSample.files, optSample.files, "Collected file list must match baseline byte-for-byte")
+        assertEquals(20 * 14 * 8 + 1, optSample.files.size) // 2,240 .kt files + root .gitignore
+
+        val lockReductionPct = (1.0 - optSample.lockCount.toDouble() / baseSample.lockCount) * 100.0
+        val totalBaseSyscalls = baseSample.gitIgnoreStats + baseSample.lstatCount
+        val totalOptSyscalls = optSample.gitIgnoreStats + optSample.lstatCount
+        val syscallReductionPct = (1.0 - totalOptSyscalls.toDouble() / totalBaseSyscalls) * 100.0
+
+        val baseMedianMs = baselineRuns.map { it.elapsedNanos }.sorted()[3] / 1_000_000.0
+        val optMedianMs = optimizedRuns.map { it.elapsedNanos }.sorted()[3] / 1_000_000.0
+        val speedup = baseMedianMs / optMedianMs.coerceAtLeast(0.01)
+
+        println(
+            "Traversal 500-dir benchmark: files=%d, locks=%d->%d (-%.1f%%), giStats=%d->%d, lstats=%d->%d, totalSyscalls=%d->%d (-%.1f%%), medianMs=%.2f->%.2f (%.2fx)"
+                .format(
+                    optSample.files.size,
+                    baseSample.lockCount,
+                    optSample.lockCount,
+                    lockReductionPct,
+                    baseSample.gitIgnoreStats,
+                    optSample.gitIgnoreStats,
+                    baseSample.lstatCount,
+                    optSample.lstatCount,
+                    totalBaseSyscalls,
+                    totalOptSyscalls,
+                    syscallReductionPct,
+                    baseMedianMs,
+                    optMedianMs,
+                    speedup
+                )
+        )
+
+        assertTrue(lockReductionPct >= 90.0, "Expected >=90% ReadAction lock reduction, got ${"%.1f".format(lockReductionPct)}%")
+        assertEquals(0, optSample.gitIgnoreStats, "Expected 0 unnecessary nested .gitignore stat probes")
+        assertTrue(syscallReductionPct >= 45.0, "Expected >=45% total stat/lstat syscall reduction, got ${"%.1f".format(syscallReductionPct)}%")
+    }
 }

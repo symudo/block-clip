@@ -42,6 +42,8 @@ interface BlockClipZipExports {
   estimateBlockClipForChat: (text: string) => { match: boolean; estimatedFiles: number }
   parseBlockClipText: (rawText: string) => ParsedBlockClipFile[]
   mergeParsedFiles: (files: ParsedBlockClipFile[]) => MergedBlockClipFile[]
+  filterParsedFiles: (files: MergedBlockClipFile[], query: string) => MergedBlockClipFile[]
+  applyBatchSelection: (visibleFiles: MergedBlockClipFile[], action: 'selectAll' | 'deselectAll' | 'invert') => boolean
   computeCrc32: (bytes: Uint8Array) => number
   tryDeflateRaw: (bytes: Uint8Array) => Promise<Uint8Array | null>
   createNativeZipBlob: (
@@ -111,6 +113,8 @@ function createZipSandbox(
       estimateBlockClipForChat,
       parseBlockClipText,
       mergeParsedFiles,
+      filterParsedFiles,
+      applyBatchSelection,
       computeCrc32,
       tryDeflateRaw,
       createNativeZipBlob
@@ -661,6 +665,75 @@ describe('Userscript vm regression tests', () => {
         assert.strictEqual(entry.localMethod, 0)
         assert.strictEqual(entry.centralMethod, 0)
         assert.strictEqual(new TextDecoder('utf-8').decode(entry.payload), 'hello stored')
+      })
+
+      it('filters parsed files case-insensitively by relativePath and scopes batch selection to visible rows', () => {
+        const { exports: api } = createZipSandbox(script.name, script.hostname)
+        const files = api.mergeParsedFiles([
+          { relativePath: 'src/app.ts', language: 'typescript', content: 'export const a = 1', isBinary: false },
+          {
+            relativePath: 'src/utils/helper.ts',
+            language: 'typescript',
+            content: 'export const b = 2',
+            isBinary: false
+          },
+          { relativePath: 'tests/app.test.ts', language: 'typescript', content: 'test()', isBinary: false },
+          { relativePath: 'README.md', language: 'markdown', content: '# Readme', isBinary: false }
+        ])
+
+        assert.strictEqual(api.filterParsedFiles(files, '').length, 4)
+        assert.strictEqual(api.filterParsedFiles(files, '   ').length, 4)
+
+        const srcMatches = api.filterParsedFiles(files, 'SRC/')
+        assert.deepStrictEqual(
+          Array.from(srcMatches, (f) => f.relativePath),
+          ['src/utils/helper.ts', 'src/app.ts']
+        )
+
+        const testMatches = api.filterParsedFiles(files, '.TEST.')
+        assert.deepStrictEqual(
+          Array.from(testMatches, (f) => f.relativePath),
+          ['tests/app.test.ts']
+        )
+        assert.deepStrictEqual(Array.from(api.filterParsedFiles(files, 'nonexistent')), [])
+
+        // Deselect only matching test files; hidden rows stay selected
+        assert.strictEqual(api.applyBatchSelection(testMatches, 'deselectAll'), true)
+        assert.strictEqual(api.applyBatchSelection(testMatches, 'deselectAll'), false)
+        assert.deepStrictEqual(
+          Array.from(files, (f) => [f.relativePath, f.selected]),
+          [
+            ['src/utils/helper.ts', true],
+            ['src/app.ts', true],
+            ['tests/app.test.ts', false],
+            ['README.md', true]
+          ]
+        )
+
+        // Invert only src/ rows; hidden test & README rows stay untouched
+        assert.strictEqual(api.applyBatchSelection(srcMatches, 'invert'), true)
+        assert.deepStrictEqual(
+          Array.from(files, (f) => [f.relativePath, f.selected]),
+          [
+            ['src/utils/helper.ts', false],
+            ['src/app.ts', false],
+            ['tests/app.test.ts', false],
+            ['README.md', true]
+          ]
+        )
+
+        // Select All on src/ rows re-selects only src/ rows
+        assert.strictEqual(api.applyBatchSelection(srcMatches, 'selectAll'), true)
+        assert.strictEqual(api.applyBatchSelection(srcMatches, 'selectAll'), false)
+        assert.deepStrictEqual(
+          Array.from(files, (f) => [f.relativePath, f.selected]),
+          [
+            ['src/utils/helper.ts', true],
+            ['src/app.ts', true],
+            ['tests/app.test.ts', false],
+            ['README.md', true]
+          ]
+        )
       })
     })
   }
