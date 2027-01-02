@@ -18,6 +18,7 @@ interface MockTextDocument {
   uri: MockUri
   languageId: string
   lineCount: number
+  isClosed?: boolean
   getText: () => string
   lineAt: (line: number) => { range: { end: { line: number; character: number } } }
   offsetAt: (position: { line: number; character: number }) => number
@@ -349,11 +350,19 @@ describe('OpenDocumentIndex', () => {
       readerModule.findOpenDocument(dupQuery as unknown as vscode.Uri)
     )
 
-    // Exact URI match for second shared doc wins via byUri lookup
+    // Exact URI match for second shared doc wins in both OpenDocumentIndex.find and linear findOpenDocument
     const exactSecondQuery = makeUri('/repo/shared.ts', 'file', 'file:///repo/shared.ts?v=2')
     assert.strictEqual(
       index.find(exactSecondQuery as unknown as vscode.Uri),
       samePathSecond as unknown as vscode.TextDocument
+    )
+    assert.strictEqual(
+      readerModule.findOpenDocument(exactSecondQuery as unknown as vscode.Uri),
+      samePathSecond as unknown as vscode.TextDocument
+    )
+    assert.strictEqual(
+      index.find(exactSecondQuery as unknown as vscode.Uri),
+      readerModule.findOpenDocument(exactSecondQuery as unknown as vscode.Uri)
     )
 
     // Non-matching URI string with matching (scheme, fsPath) falls back to first shared doc
@@ -365,6 +374,51 @@ describe('OpenDocumentIndex', () => {
     assert.strictEqual(
       index.find(fallbackQuery as unknown as vscode.Uri),
       readerModule.findOpenDocument(fallbackQuery as unknown as vscode.Uri)
+    )
+  })
+
+  it('guards against closed documents in snapshots while staying compatible with mocks omitting isClosed', async () => {
+    assert.ok(readerModule)
+    const filePath = path.join(workspaceRoot, 'closed-mid-batch.ts')
+    await fsp.writeFile(filePath, 'fresh disk content', 'utf8')
+    const fileUri = makeUri(filePath, 'file', `file://${filePath.replace(/\\/g, '/')}?v=1`)
+    const fallbackUri = makeUri(filePath, 'file', `file://${filePath.replace(/\\/g, '/')}?v=fallback`)
+
+    // 1. Document open at snapshot creation, then closed mid-batch -> returns undefined and falls back to disk
+    const openThenClosed = makeTextDocument(fileUri, 'stale unsaved buffer', 'typescript')
+    openThenClosed.isClosed = false
+    mockTextDocuments = [openThenClosed]
+    const index = readerModule.createOpenDocumentIndex()
+
+    assert.strictEqual(index.find(fileUri as unknown as vscode.Uri), openThenClosed as unknown as vscode.TextDocument)
+
+    openThenClosed.isClosed = true
+    assert.strictEqual(index.find(fileUri as unknown as vscode.Uri), undefined)
+    assert.strictEqual(index.find(fallbackUri as unknown as vscode.Uri), undefined)
+    assert.strictEqual(readerModule.findOpenDocument(fileUri as unknown as vscode.Uri), undefined)
+
+    const diskRead = await readerModule.readVscodeFileWithBudget(fileUri as unknown as vscode.Uri, 1024, index)
+    assert.deepStrictEqual(diskRead, {
+      status: 'ok',
+      content: 'fresh disk content'
+    })
+
+    // 2. Already-closed document does not shadow an open document with the same URI/path
+    const closedFirst = makeTextDocument(makeUri('/repo/reopened.ts', 'file'), 'closed buffer', 'typescript')
+    closedFirst.isClosed = true
+    const openSecond = makeTextDocument(makeUri('/repo/reopened.ts', 'file'), 'open buffer', 'typescript')
+    // Intentionally omit isClosed on openSecond to verify compatibility with mocks lacking isClosed
+    mockTextDocuments = [closedFirst, openSecond]
+    const reopenedIndex = readerModule.createOpenDocumentIndex()
+    const reopenedQuery = makeUri('/repo/reopened.ts', 'file')
+
+    assert.strictEqual(
+      reopenedIndex.find(reopenedQuery as unknown as vscode.Uri),
+      openSecond as unknown as vscode.TextDocument
+    )
+    assert.strictEqual(
+      readerModule.findOpenDocument(reopenedQuery as unknown as vscode.Uri),
+      openSecond as unknown as vscode.TextDocument
     )
   })
 

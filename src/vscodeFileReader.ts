@@ -17,6 +17,9 @@ export function createOpenDocumentIndex(
   const bySchemePath = new Map<string, vscode.TextDocument>()
 
   for (const doc of documents) {
+    if (doc.isClosed) {
+      continue
+    }
     const uriKey = doc.uri.toString()
     if (!byUri.has(uriKey)) {
       byUri.set(uriKey, doc)
@@ -32,11 +35,11 @@ export function createOpenDocumentIndex(
       if (byUri.size === 0) {
         return undefined
       }
-      const exact = byUri.get(fileUri.toString())
-      if (exact) {
-        return exact
+      const doc = byUri.get(fileUri.toString()) ?? bySchemePath.get(makeSchemePathKey(fileUri.scheme, fileUri.fsPath))
+      if (!doc || doc.isClosed) {
+        return undefined
       }
-      return bySchemePath.get(makeSchemePathKey(fileUri.scheme, fileUri.fsPath))
+      return doc
     }
   }
 }
@@ -50,11 +53,19 @@ export function findOpenDocument(
   }
   const targetUriStr = fileUri.toString()
   const targetKey = normalizePathKey(fileUri.fsPath)
-  return vscode.workspace.textDocuments.find(
-    (d) =>
-      d.uri.toString() === targetUriStr ||
-      (d.uri.scheme === fileUri.scheme && normalizePathKey(d.uri.fsPath) === targetKey)
-  )
+  let schemePathMatch: vscode.TextDocument | undefined
+  for (const doc of vscode.workspace.textDocuments) {
+    if (doc.isClosed) {
+      continue
+    }
+    if (doc.uri.toString() === targetUriStr) {
+      return doc
+    }
+    if (!schemePathMatch && doc.uri.scheme === fileUri.scheme && normalizePathKey(doc.uri.fsPath) === targetKey) {
+      schemePathMatch = doc
+    }
+  }
+  return schemePathMatch
 }
 
 function toOpenDocumentSnapshot(openDoc: vscode.TextDocument | undefined) {
