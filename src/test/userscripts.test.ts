@@ -4,52 +4,14 @@ import path from 'node:path'
 import { describe, it } from 'node:test'
 import vm from 'node:vm'
 import zlib from 'node:zlib'
-
-interface FenceMatch {
-  fenceChar: string
-  fenceLen: number
-  infoStr: string
-}
-
-interface ParsedBlockClipFile {
-  relativePath: string
-  lineRange?: string
-  language: string
-  content: string
-  isBinary: boolean
-}
-
-interface MergedBlockClipFile {
-  relativePath: string
-  language: string
-  content: string
-  byteSize: number
-  isBinary: boolean
-  isSensitive: boolean
-  snippetsCount: number
-  selected: boolean
-}
-
-interface NativeZipResult {
-  blob: Blob
-  engine: string
-}
-
-interface BlockClipZipExports {
-  matchFenceStart: (line: string | null | undefined) => FenceMatch | null
-  buildFenceEndRegex: (fenceChar: string, fenceLen: number) => RegExp
-  normalizePath: (filePath: string) => string
-  estimateBlockClipForChat: (text: string) => { match: boolean; estimatedFiles: number }
-  parseBlockClipText: (rawText: string) => ParsedBlockClipFile[]
-  mergeParsedFiles: (files: ParsedBlockClipFile[]) => MergedBlockClipFile[]
-  computeCrc32: (bytes: Uint8Array) => number
-  tryDeflateRaw: (bytes: Uint8Array) => Promise<Uint8Array | null>
-  createNativeZipBlob: (
-    items: Array<{ relativePath: string; content: string; isBinary?: boolean }>,
-    onProgress?: (pct: number, filePath: string) => void,
-    shouldAbort?: () => boolean
-  ) => Promise<NativeZipResult | null>
-}
+import {
+  BLOCKCLIP_ZIP_SCRIPTS,
+  createZipSandbox,
+  type ParsedBlockClipFile,
+  parseSingleEntryZip,
+  referenceCrc32,
+  USERSCRIPT_DIR
+} from './zipTestHelpers'
 
 interface StubHostElement {
   dataset: Record<string, string | undefined>
@@ -71,140 +33,8 @@ interface PasteEventStub {
 
 type PasteListener = (e: PasteEventStub) => void
 
-const USERSCRIPT_DIR = path.resolve(__dirname, '..', '..', 'userscript')
-const BOOT_GUARD_RE =
-  /if \(document\.body\) boot\(\)\r?\n\s*else document\.addEventListener\('DOMContentLoaded', boot, \{ once: true \}\)/
 const PASTE_BOOT_GUARD_RE =
   /if \(document\.body\) \{\r?\n\s*boot\(\)\r?\n\s*\} else \{\r?\n\s*document\.addEventListener\('DOMContentLoaded', boot, \{ once: true \}\)\r?\n\s*\}/
-
-function referenceCrc32(bytes: Uint8Array): number {
-  let crc = 0xffffffff
-  for (let i = 0; i < bytes.length; i++) {
-    crc ^= bytes[i]
-    for (let j = 0; j < 8; j++) {
-      crc = crc & 1 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1
-    }
-  }
-  return (crc ^ 0xffffffff) >>> 0
-}
-
-function createZipSandbox(
-  scriptFileName: string,
-  hostname: string,
-  options: { compressionStream?: unknown } = {}
-): {
-  exports: BlockClipZipExports
-  domContentLoadedListeners: number
-  setFixedDate: (date: Date | null) => void
-} {
-  const scriptPath = path.join(USERSCRIPT_DIR, scriptFileName)
-  const rawSource = fs.readFileSync(scriptPath, 'utf8')
-  assert.ok(BOOT_GUARD_RE.test(rawSource), `Expected boot guard in ${scriptFileName}`)
-
-  // 仅在测试内存副本末尾注入导出语句，保持生产单文件零测试钩子污染
-  const instrumentedSource = rawSource.replace(
-    BOOT_GUARD_RE,
-    `globalThis.__BLOCKCLIP_TEST_EXPORT__({
-      matchFenceStart,
-      buildFenceEndRegex,
-      normalizePath,
-      estimateBlockClipForChat,
-      parseBlockClipText,
-      mergeParsedFiles,
-      computeCrc32,
-      tryDeflateRaw,
-      createNativeZipBlob
-    })
-    $&`
-  )
-
-  let exported: BlockClipZipExports | null = null
-  let domContentLoadedListeners = 0
-  let fixedDate: Date | null = null
-
-  const RealDate = Date
-  class SandboxDate extends RealDate {
-    constructor(value?: string | number | Date) {
-      if (value === undefined) {
-        super(fixedDate !== null ? fixedDate.getTime() : RealDate.now())
-      } else {
-        super(value)
-      }
-    }
-
-    static override now(): number {
-      return fixedDate !== null ? fixedDate.getTime() : RealDate.now()
-    }
-  }
-
-  const documentStub = {
-    body: null,
-    documentElement: { clientHeight: 800 },
-    getElementById: () => null,
-    addEventListener(event: string): void {
-      if (event === 'DOMContentLoaded') {
-        domContentLoadedListeners += 1
-      }
-    }
-  }
-
-  const windowStub: Record<string, unknown> = {
-    innerHeight: 800,
-    addEventListener: () => {}
-  }
-  windowStub.top = windowStub
-  windowStub.self = windowStub
-
-  const sandbox: Record<string, unknown> = {
-    window: windowStub,
-    document: documentStub,
-    location: { hostname, href: `https://${hostname}/` },
-    navigator: { userAgent: 'Mozilla/5.0 Chrome/120.0.0.0', platform: 'Linux x86_64' },
-    localStorage: {
-      getItem: () => null,
-      setItem: () => {}
-    },
-    TextEncoder,
-    Blob,
-    DataView,
-    Uint8Array,
-    Uint32Array,
-    CompressionStream:
-      'compressionStream' in options
-        ? options.compressionStream
-        : (globalThis as Record<string, unknown>).CompressionStream,
-    Response,
-    performance,
-    requestAnimationFrame: (cb: (ts: number) => void) => {
-      cb(performance.now())
-      return 1
-    },
-    Date: SandboxDate,
-    console,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    __BLOCKCLIP_TEST_EXPORT__: (api: BlockClipZipExports) => {
-      exported = api
-    }
-  }
-
-  const context = vm.createContext(sandbox)
-  vm.runInContext(instrumentedSource, context, { filename: scriptPath })
-
-  if (exported === null) {
-    throw new Error(`Userscript ${scriptFileName} did not export test API`)
-  }
-
-  return {
-    exports: exported,
-    domContentLoadedListeners,
-    setFixedDate: (date: Date | null) => {
-      fixedDate = date
-    }
-  }
-}
 
 function createPasteAsFileHarness(
   scriptFileName: string,
@@ -384,90 +214,6 @@ function dispatchPaste(
   }
   return { prevented, stopped, stoppedImmediate }
 }
-
-interface ParsedSingleZipEntry {
-  localSignature: number
-  localFlag: number
-  localMethod: number
-  localDosDate: number
-  localCrc32: number
-  localCompressedSize: number
-  localUncompressedSize: number
-  localFileName: string
-  payload: Uint8Array
-  centralSignature: number
-  centralFlag: number
-  centralMethod: number
-  centralDosDate: number
-  centralCrc32: number
-  centralFileName: string
-  eocdSignature: number
-  eocdEntries: number
-}
-
-function parseSingleEntryZip(bytes: Uint8Array): ParsedSingleZipEntry {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const decoder = new TextDecoder('utf-8')
-
-  const localSignature = view.getUint32(0, true)
-  const localFlag = view.getUint16(6, true)
-  const localMethod = view.getUint16(8, true)
-  const localDosDate = view.getUint16(12, true)
-  const localCrc32 = view.getUint32(14, true)
-  const localCompressedSize = view.getUint32(18, true)
-  const localUncompressedSize = view.getUint32(22, true)
-  const localNameLen = view.getUint16(26, true)
-  const localExtraLen = view.getUint16(28, true)
-
-  const localNameStart = 30
-  const localNameEnd = localNameStart + localNameLen
-  const localFileName = decoder.decode(bytes.subarray(localNameStart, localNameEnd))
-
-  const payloadStart = localNameEnd + localExtraLen
-  const payloadEnd = payloadStart + localCompressedSize
-  const payload = bytes.subarray(payloadStart, payloadEnd)
-
-  const cdStart = payloadEnd
-  const centralSignature = view.getUint32(cdStart, true)
-  const centralFlag = view.getUint16(cdStart + 8, true)
-  const centralMethod = view.getUint16(cdStart + 10, true)
-  const centralDosDate = view.getUint16(cdStart + 14, true)
-  const centralCrc32 = view.getUint32(cdStart + 16, true)
-  const centralNameLen = view.getUint16(cdStart + 28, true)
-  const centralExtraLen = view.getUint16(cdStart + 30, true)
-  const centralCommentLen = view.getUint16(cdStart + 32, true)
-  const centralFileName = decoder.decode(bytes.subarray(cdStart + 46, cdStart + 46 + centralNameLen))
-
-  const eocdStart = cdStart + 46 + centralNameLen + centralExtraLen + centralCommentLen
-  assert.strictEqual(bytes.length - eocdStart, 22, 'EOCD record must occupy the final 22 bytes')
-  const eocdSignature = view.getUint32(eocdStart, true)
-  const eocdEntries = view.getUint16(eocdStart + 10, true)
-
-  return {
-    localSignature,
-    localFlag,
-    localMethod,
-    localDosDate,
-    localCrc32,
-    localCompressedSize,
-    localUncompressedSize,
-    localFileName,
-    payload,
-    centralSignature,
-    centralFlag,
-    centralMethod,
-    centralDosDate,
-    centralCrc32,
-    centralFileName,
-    eocdSignature,
-    eocdEntries
-  }
-}
-
-const BLOCKCLIP_ZIP_SCRIPTS: ReadonlyArray<{ name: string; hostname: string }> = [
-  { name: 'blockclip-to-zip.user.js', hostname: 'gemini.google.com' },
-  { name: 'blockclip-to-zip-chatgpt.user.js', hostname: 'chatgpt.com' }
-]
 
 const PASTE_AS_FILE_SCRIPTS: ReadonlyArray<{ name: string; hostname: string; expectedHostId: string }> = [
   { name: 'paste-as-file-gemini.user.js', hostname: 'gemini.google.com', expectedHostId: 'blockclip-to-zip-root' },

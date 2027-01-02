@@ -350,13 +350,35 @@
     { "path": ".pypirc", "expected": true, "reason": "PyPI auth config" },
     { "path": ".netrc", "expected": true, "reason": "netrc credentials file" },
     { "path": "auth/.htpasswd", "expected": true, "reason": "Apache htpasswd file" },
-    { "path": "dist/secret.env", "expected": false, "reason": "non-dotfile .env suffix is not a .env* file" },
+    {
+      "path": "dist/secret.env",
+      "expected": false,
+      "userscriptExpected": true,
+      "reason": "IDE deterministic rules require .env* dotfile; userscript heuristic flags non-code secret basename before AI upload"
+    },
     {
       "path": "config/credentials.json",
       "expected": false,
-      "reason": "generic JSON config without sensitive extension"
+      "userscriptExpected": true,
+      "reason": "IDE deterministic rules ignore generic JSON; userscript heuristic warns on credential config before AI upload"
     },
-    { "path": "deploy/secrets.yaml", "expected": false, "reason": "generic YAML config without sensitive extension" },
+    {
+      "path": "deploy/secrets.yaml",
+      "expected": false,
+      "userscriptExpected": true,
+      "reason": "IDE deterministic rules ignore generic YAML; userscript heuristic warns on secrets config before AI upload"
+    },
+    {
+      "path": "keys/private_key.json",
+      "expected": false,
+      "userscriptExpected": true,
+      "reason": "IDE deterministic rules ignore generic JSON; userscript heuristic warns on private_key config before AI upload"
+    },
+    {
+      "path": "config/credentials.example.json",
+      "expected": false,
+      "reason": "safe .example template suffix exempt from userscript heuristic"
+    },
     { "path": "src/secretManager.ts", "expected": false, "reason": "TypeScript source file with secret in name" },
     { "path": "src/CredentialService.kt", "expected": false, "reason": "Kotlin source file with credential in name" },
     { "path": "docs/secrets.md", "expected": false, "reason": "Markdown documentation file" },

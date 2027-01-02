@@ -80,8 +80,8 @@
 
 提供 **四套独立油猴脚本**，分别覆盖 **Google Gemini / Google AI Studio** 与 **ChatGPT 网页版**，支持同平台双脚本同时开启且零卡顿、零冲突协同工作：
 - **BlockClip to ZIP（代码目录树还原打包 ZIP / 单文件 .md 秒传）**：
-  - Google Gemini / Google AI Studio：[`userscript/blockclip-to-zip.user.js`](./userscript/blockclip-to-zip.user.js)（`v3.1.13`）
-  - ChatGPT 网页版（`chatgpt.com` / `chat.openai.com`）：[`userscript/blockclip-to-zip-chatgpt.user.js`](./userscript/blockclip-to-zip-chatgpt.user.js)（`v1.1.7`）
+  - Google Gemini / Google AI Studio：[`userscript/blockclip-to-zip.user.js`](./userscript/blockclip-to-zip.user.js)（`v3.1.14`）
+  - ChatGPT 网页版（`chatgpt.com` / `chat.openai.com`）：[`userscript/blockclip-to-zip-chatgpt.user.js`](./userscript/blockclip-to-zip-chatgpt.user.js)（`v1.1.8`）
 - **剪贴板/长文本转文件粘贴助手（超长普通文本一键转附件）**：
   - Google Gemini / Google AI Studio：[`userscript/paste-as-file-gemini.user.js`](./userscript/paste-as-file-gemini.user.js)（`v8.3.13`）
   - ChatGPT 网页版（`chatgpt.com` / `chat.openai.com`）：[`userscript/paste-as-file-chatgpt.user.js`](./userscript/paste-as-file-chatgpt.user.js)（`v1.2.7`）
