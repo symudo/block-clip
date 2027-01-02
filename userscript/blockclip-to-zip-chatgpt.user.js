@@ -53,6 +53,7 @@
     window
   const unwrap = (el) => (el?.wrappedJSObject ? el.wrappedJSObject : el)
   const isNode = (n) => Boolean(n) && typeof n.nodeType === 'number'
+  /** @param {any} n @returns {n is Element} */
   const isElement = (n) => isNode(n) && n.nodeType === 1
   const SHARED_ENCODER = new TextEncoder()
 
@@ -238,6 +239,7 @@
     return null
   }
 
+  /** @param {string} selector @param {Document | ShadowRoot | Element} [root] */
   function querySelectorAllDeep(selector, root = document, results = [], budget = { remaining: 4000 }) {
     if (!root || budget.remaining <= 0) return results
     try {
@@ -274,8 +276,8 @@
       if (
         active &&
         isVisibleOnce(active) &&
-        !active.disabled &&
-        !active.readOnly &&
+        !('disabled' in active && active.disabled) &&
+        !('readOnly' in active && active.readOnly) &&
         !active.closest?.(EXCLUDE_EDITOR_SEL) &&
         EDITOR_SELECTORS.some((s) => active.matches?.(s))
       ) {
@@ -1300,6 +1302,7 @@
       }
       const parts = new rawWin.Array()
       parts.push(pageBytes)
+      /** @type {FilePropertyBag} */
       const opts = new rawWin.Object()
       opts.type = file.type || 'application/octet-stream'
       opts.lastModified = file.lastModified || Date.now()
@@ -2223,6 +2226,7 @@
           tabEl.dataset.bcSuppressUntil = String(suppressClickUntil)
           const vw = window.innerWidth || document.documentElement.clientWidth || 1280
           const vh = window.innerHeight || document.documentElement.clientHeight || 800
+          /** @type {[string, number][]} */
           const dists = [
             ['left', curCenterX],
             ['right', vw - curCenterX],
@@ -3719,7 +3723,7 @@
           return
         }
         if (e.key === 'Escape' && isOpen) {
-          if (e.isComposing || e.key === 'Process') return
+          if (e.isComposing) return
           if (shadow.activeElement === nameInputEl) return
           e.preventDefault()
           e.stopPropagation()

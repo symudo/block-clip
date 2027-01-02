@@ -19,7 +19,10 @@ pnpm install --frozen-lockfile
 # Strict Biome lint & format check (fails on errors and warnings)
 pnpm run check
 
-# TypeScript compilation, Biome check, and Node unit tests
+# TypeScript checkJs type-check for standalone userscripts
+pnpm run typecheck:userscript
+
+# TypeScript compilation, userscript type-check, Biome check, and Node unit tests
 pnpm test
 
 # Bundle and package the VS Code extension (.vsix)
@@ -34,7 +37,7 @@ cd intellij-plugin && ./gradlew test buildPlugin
 
 ## Release Preflight
 
-Before pushing a `vX.Y.Z` tag, verify that `package.json` (`version`) and `intellij-plugin/build.gradle.kts` (`version`) both match `X.Y.Z`, and that `pnpm test`, `pnpm exec vsce package --no-dependencies`, and `./gradlew test buildPlugin` all succeed.
+Before pushing a `vX.Y.Z` tag, verify that `package.json` (`version`) and `intellij-plugin/build.gradle.kts` (`version`) both match `X.Y.Z`, and that `pnpm run typecheck:userscript`, `pnpm test`, `pnpm exec vsce package --no-dependencies`, and `./gradlew test buildPlugin` all succeed.
 
 ## Conventions
 

@@ -36,6 +36,7 @@
   const unwrap = (el) => (el?.wrappedJSObject ? el.wrappedJSObject : el)
   const noop = () => {}
   const isNode = (n) => Boolean(n) && typeof n.nodeType === 'number'
+  /** @param {any} n @returns {n is Element} */
   const isElement = (n) => isNode(n) && n.nodeType === 1
 
   // ------------------------------------------------------------------
@@ -2646,14 +2647,20 @@
     function isEditableElement(el) {
       if (!isElement(el)) return false
       const tag = el.tagName
-      if (tag === 'TEXTAREA') return !el.disabled && !el.readOnly
+      if (tag === 'TEXTAREA') {
+        const textarea = /** @type {HTMLTextAreaElement} */ (el)
+        return !textarea.disabled && !textarea.readOnly
+      }
       if (tag === 'INPUT') {
-        const type = (el.type || 'text').toLowerCase()
+        const input = /** @type {HTMLInputElement} */ (el)
+        const type = (input.type || 'text').toLowerCase()
         return (
-          !el.disabled && !el.readOnly && ['text', 'search', 'url', 'tel', 'email', 'password', 'number'].includes(type)
+          !input.disabled &&
+          !input.readOnly &&
+          ['text', 'search', 'url', 'tel', 'email', 'password', 'number'].includes(type)
         )
       }
-      return Boolean(el.isContentEditable)
+      return Boolean(/** @type {HTMLElement} */ (el).isContentEditable)
     }
 
     function clipboardHasFile(cd) {
