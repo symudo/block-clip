@@ -58,6 +58,9 @@ jobs:
       - name: Biome Check
         run: pnpm run check
 
+      - name: Typecheck Userscripts
+        run: pnpm run typecheck:userscript
+
       - name: Type Check, Test & Build
         run: pnpm test
 

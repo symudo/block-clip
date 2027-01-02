@@ -41,6 +41,8 @@ export interface BlockClipZipExports {
   estimateBlockClipForChat: (text: string) => { match: boolean; estimatedFiles: number }
   parseBlockClipText: (rawText: string) => ParsedBlockClipFile[]
   mergeParsedFiles: (files: ParsedBlockClipFile[]) => MergedBlockClipFile[]
+  filterParsedFiles: (files: MergedBlockClipFile[], query: string) => MergedBlockClipFile[]
+  applyBatchSelection: (visibleFiles: MergedBlockClipFile[], action: 'selectAll' | 'deselectAll' | 'invert') => boolean
   isSensitiveFile: (relativePath: string) => boolean
   computeCrc32: (bytes: Uint8Array) => number
   tryDeflateRaw: (bytes: Uint8Array) => Promise<Uint8Array | null>
@@ -141,6 +143,8 @@ export function createZipSandbox(
       estimateBlockClipForChat,
       parseBlockClipText,
       mergeParsedFiles,
+      filterParsedFiles,
+      applyBatchSelection,
       isSensitiveFile,
       computeCrc32,
       tryDeflateRaw,
