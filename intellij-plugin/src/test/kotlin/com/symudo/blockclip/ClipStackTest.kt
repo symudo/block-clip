@@ -564,8 +564,7 @@ class ClipStackTest {
             snippetContent = "val x = 1"
         )
         val items = listOf(item1, item2)
-        val step = ManageStackAction.createManagePopupStep(project, service, items)
-        val entries = step.values
+        val entries = ManageStackAction.buildPopupEntries(items, service.totalEstimatedTokens())
 
         assertEquals(4, entries.size)
         assertEquals("copy", entries[0].actionId)
@@ -573,10 +572,10 @@ class ClipStackTest {
         assertEquals("2", entries[2].item?.id)
         assertEquals("clear", entries[3].actionId)
 
-        assertNull(step.getSeparatorAbove(entries[0]))
-        assertNotNull(step.getSeparatorAbove(entries[1]))
-        assertNull(step.getSeparatorAbove(entries[2]))
-        assertNotNull(step.getSeparatorAbove(entries[3]))
+        assertFalse(ManageStackAction.needsSeparatorAbove(0, entries[0]))
+        assertTrue(ManageStackAction.needsSeparatorAbove(1, entries[1]))
+        assertFalse(ManageStackAction.needsSeparatorAbove(2, entries[2]))
+        assertTrue(ManageStackAction.needsSeparatorAbove(3, entries[3]))
     }
 
     @Test

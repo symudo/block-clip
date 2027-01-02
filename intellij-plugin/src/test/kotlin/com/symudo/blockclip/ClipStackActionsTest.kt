@@ -23,10 +23,12 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.awt.Component
+import java.awt.Rectangle
 import java.awt.event.InputEvent
 import java.io.InputStream
 import java.io.OutputStream
 import java.lang.reflect.Proxy
+import javax.swing.DefaultListModel
 
 class ClipStackActionsTest {
 
@@ -258,72 +260,139 @@ class ClipStackActionsTest {
     }
 
     @Test
-    fun testManageStackReopenDecisionAfterItemRemoval() {
-        assertTrue(ManageStackAction.shouldReopenAfterRemoval(remainingCount = 1, isProjectDisposed = false))
-        assertTrue(ManageStackAction.shouldReopenAfterRemoval(remainingCount = 3, isProjectDisposed = false))
-        assertFalse(ManageStackAction.shouldReopenAfterRemoval(remainingCount = 0, isProjectDisposed = false))
-        assertFalse(ManageStackAction.shouldReopenAfterRemoval(remainingCount = 2, isProjectDisposed = true))
-        assertFalse(ManageStackAction.shouldReopenAfterRemoval(remainingCount = 0, isProjectDisposed = true))
+    fun testBuildPopupEntriesIncludesCopyAllCountAndTokenBudget() {
+        val items = listOf(
+            ClipItem(
+                file = StubVirtualFile("App.kt"),
+                relativePath = "src/App.kt",
+                language = "kotlin",
+                isSnippet = false,
+                previewText = "class App",
+                estimatedTokens = 400
+            ),
+            ClipItem(
+                file = StubVirtualFile("Util.kt"),
+                relativePath = "src/Util.kt",
+                language = "kotlin",
+                isSnippet = true,
+                lineRange = "lines 10-20",
+                previewText = "fun helper()",
+                estimatedTokens = 800
+            )
+        )
 
-        // Deleting 1 of 2 items notifies and schedules reopen
-        val project = createStubProject(initialItemCount = 2)
+        val entries = ManageStackAction.buildPopupEntries(items, totalEstimatedTokens = 1200)
+        assertEquals(4, entries.size)
+        assertEquals("copy", entries[0].actionId)
+        assertEquals(
+            BlockClipBundle.message("action.CopyStack.summary", 2, MarkdownFormatter.formatTokenCount(1200)),
+            entries[0].secondaryText
+        )
+        assertTrue(entries[0].title.contains("2"))
+        assertTrue(entries[0].title.contains("~1.2k tokens"))
+        assertEquals("1. src/App.kt (${BlockClipBundle.message("label.whole.file")})", entries[1].primaryText)
+        assertEquals("2. src/Util.kt (lines 10-20)", entries[2].primaryText)
+        assertEquals("clear", entries[3].actionId)
+    }
+
+    @Test
+    fun testInPlaceRemovalRebuildsModelRestoresFocusAndClosesWhenEmpty() {
+        val project = createStubProject(initialItemCount = 0)
         val stackService = ClipStackService.getInstance(project)
-        val firstItemId = stackService.getItems().first().id
-        var notifyCount = 0
-        var reopenCount = 0
-        val scheduled = mutableListOf<Runnable>()
+        val item1 = ClipItem(
+            file = StubVirtualFile("One.kt"),
+            relativePath = "src/One.kt",
+            language = "kotlin",
+            isSnippet = false,
+            estimatedTokens = 300
+        )
+        val item2 = ClipItem(
+            file = StubVirtualFile("Two.kt"),
+            relativePath = "src/Two.kt",
+            language = "kotlin",
+            isSnippet = false,
+            estimatedTokens = 500
+        )
+        val item3 = ClipItem(
+            file = StubVirtualFile("Three.kt"),
+            relativePath = "src/Three.kt",
+            language = "kotlin",
+            isSnippet = false,
+            estimatedTokens = 700
+        )
+        stackService.addItems(listOf(item1, item2, item3))
 
-        ManageStackAction.removeItemAndMaybeReopen(
-            stackService = stackService,
-            itemId = firstItemId,
-            isProjectDisposed = { false },
-            notifyRemoved = { notifyCount++ },
-            scheduleReopen = { scheduled.add(it) },
-            reopenPopup = { reopenCount++ }
+        val model = DefaultListModel<ManageStackAction.Companion.PopupEntry>()
+        ManageStackAction.buildPopupEntries(stackService.getItems(), stackService.totalEstimatedTokens())
+            .forEach { model.addElement(it) }
+
+        // Remove middle item (index 2 -> Two.kt); Three.kt shifts into index 2 and stays focused
+        val firstResult = ManageStackAction.applyInPlaceRemoval(model, stackService, item2.id)
+        assertTrue(firstResult.removed)
+        assertEquals(2, firstResult.remainingCount)
+        assertEquals(2, firstResult.nextSelectedIndex)
+        assertEquals(ManageStackAction.formatPopupTitle(2, 1000), firstResult.updatedTitle)
+        assertEquals(4, model.size())
+        assertEquals(
+            BlockClipBundle.message("action.CopyStack.summary", 2, MarkdownFormatter.formatTokenCount(1000)),
+            model.getElementAt(0).secondaryText
+        )
+        assertEquals("1. src/One.kt (${BlockClipBundle.message("label.whole.file")})", model.getElementAt(1).primaryText)
+        assertEquals("2. src/Three.kt (${BlockClipBundle.message("label.whole.file")})", model.getElementAt(2).primaryText)
+        assertEquals("clear", model.getElementAt(3).actionId)
+
+        // Remove last clip item (index 2 -> Three.kt); focus moves to previous item (index 1 -> One.kt)
+        val secondResult = ManageStackAction.applyInPlaceRemoval(model, stackService, item3.id)
+        assertTrue(secondResult.removed)
+        assertEquals(1, secondResult.remainingCount)
+        assertEquals(1, secondResult.nextSelectedIndex)
+        assertEquals(ManageStackAction.formatPopupTitle(1, 300), secondResult.updatedTitle)
+        assertEquals(3, model.size())
+        assertEquals(
+            BlockClipBundle.message("action.CopyStack.summary", 1, MarkdownFormatter.formatTokenCount(300)),
+            model.getElementAt(0).secondaryText
         )
 
-        assertEquals(1, stackService.count())
-        assertEquals(1, notifyCount)
-        assertEquals(1, scheduled.size)
-        assertEquals(0, reopenCount)
-        scheduled.removeAt(0).run()
-        assertEquals(1, reopenCount)
-
-        // Deleting the last remaining item notifies and does not schedule reopen
-        val lastItemId = stackService.getItems().single().id
-        ManageStackAction.removeItemAndMaybeReopen(
-            stackService = stackService,
-            itemId = lastItemId,
-            isProjectDisposed = { false },
-            notifyRemoved = { notifyCount++ },
-            scheduleReopen = { scheduled.add(it) },
-            reopenPopup = { reopenCount++ }
-        )
-
+        // Remove final remaining item -> model clears and signals popup closure
+        val finalResult = ManageStackAction.applyInPlaceRemoval(model, stackService, item1.id)
+        assertTrue(finalResult.removed)
+        assertEquals(0, finalResult.remainingCount)
+        assertEquals(-1, finalResult.nextSelectedIndex)
+        assertEquals(0, model.size())
         assertEquals(0, stackService.count())
-        assertEquals(2, notifyCount)
-        assertTrue(scheduled.isEmpty())
-        assertEquals(1, reopenCount)
+    }
 
-        // If project is disposed before invokeLater executes, reopenPopup is skipped
-        val project2 = createStubProject(initialItemCount = 2)
-        val stackService2 = ClipStackService.getInstance(project2)
-        var disposed = false
-        var reopenCount2 = 0
-        val scheduled2 = mutableListOf<Runnable>()
+    @Test
+    fun testInlineRemoveHitTestAndSpeedSearchEnabledOnManageList() {
+        val bounds = Rectangle(0, 20, 400, 24)
+        assertFalse(ManageStackAction.isPointInRemoveButton(bounds, 100, 28))
+        assertFalse(ManageStackAction.isPointInRemoveButton(bounds, 371, 28))
+        assertTrue(ManageStackAction.isPointInRemoveButton(bounds, 372, 28))
+        assertTrue(ManageStackAction.isPointInRemoveButton(bounds, 399, 28))
 
-        ManageStackAction.removeItemAndMaybeReopen(
-            stackService = stackService2,
-            itemId = stackService2.getItems().first().id,
-            isProjectDisposed = { disposed },
-            notifyRemoved = {},
-            scheduleReopen = { scheduled2.add(it) },
-            reopenPopup = { reopenCount2++ }
+        val model = DefaultListModel<ManageStackAction.Companion.PopupEntry>()
+        val items = listOf(
+            ClipItem(
+                file = StubVirtualFile("Alpha.kt"),
+                relativePath = "src/Alpha.kt",
+                language = "kotlin",
+                isSnippet = false,
+                estimatedTokens = 200
+            )
         )
+        ManageStackAction.buildPopupEntries(items, 200).forEach { model.addElement(it) }
 
-        assertEquals(1, scheduled2.size)
-        disposed = true
-        scheduled2.removeAt(0).run()
-        assertEquals(0, reopenCount2)
+        var installedOnList = false
+        var converter: ((ManageStackAction.Companion.PopupEntry) -> String)? = null
+        val list = ManageStackAction.createManageList(model) { target, fn ->
+            installedOnList = target.model === model
+            converter = fn
+        }
+        assertTrue(installedOnList, "Speed search must be installed on the Clip Stack list")
+        assertTrue(converter != null, "Speed search converter must be provided")
+        val searchText = converter!!.invoke(model.getElementAt(1))
+        assertTrue(searchText.contains("src/Alpha.kt"))
+        assertTrue(searchText.contains("~200 tokens"))
+        assertEquals(3, list.model.size)
     }
 }
