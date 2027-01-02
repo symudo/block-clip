@@ -720,3 +720,904 @@ describe('Userscript vm regression tests', () => {
     })
   }
 })
+
+// ---------------------------------------------------------------------------
+// WCAG 2.2 Parity VM Regression Tests (SC 2.5.7, 2.1.1, 2.2.1, 2.5.8, 1.4.3)
+// ---------------------------------------------------------------------------
+
+interface FakeEvent {
+  type: string
+  key?: string
+  code?: string
+  shiftKey?: boolean
+  ctrlKey?: boolean
+  metaKey?: boolean
+  altKey?: boolean
+  isComposing?: boolean
+  isTrusted?: boolean
+  repeat?: boolean
+  target?: unknown
+  relatedTarget?: unknown
+  clipboardData?: { getData: (t: string) => string; files: unknown[]; items: unknown[] }
+  composedPath?: () => unknown[]
+  preventDefault: () => void
+  stopPropagation: () => void
+  stopImmediatePropagation: () => void
+}
+
+type FakeListener = (e: FakeEvent) => void
+
+class FakeClassList {
+  private readonly set = new Set<string>()
+  private readonly owner: FakeElement
+
+  constructor(owner: FakeElement) {
+    this.owner = owner
+  }
+
+  setFromString(str: string): void {
+    this.set.clear()
+    for (const token of str.split(/\s+/).filter(Boolean)) {
+      this.set.add(token)
+    }
+  }
+
+  toString(): string {
+    return Array.from(this.set).join(' ')
+  }
+
+  add(...tokens: string[]): void {
+    for (const t of tokens) if (t) this.set.add(t)
+    this.owner._syncClassAttr()
+  }
+
+  remove(...tokens: string[]): void {
+    for (const t of tokens) this.set.delete(t)
+    this.owner._syncClassAttr()
+  }
+
+  toggle(token: string, force?: boolean): boolean {
+    const next = force !== undefined ? force : !this.set.has(token)
+    if (next) this.set.add(token)
+    else this.set.delete(token)
+    this.owner._syncClassAttr()
+    return next
+  }
+
+  contains(token: string): boolean {
+    return this.set.has(token)
+  }
+}
+
+class FakeElement {
+  readonly nodeType = 1
+  readonly tagName: string
+  id = ''
+  type = ''
+  value = ''
+  checked = false
+  disabled = false
+  textContent = ''
+  isConnected = true
+  offsetWidth = 0
+  offsetHeight = 0
+  parentNode: FakeElement | FakeShadowRoot | null = null
+  parentElement: FakeElement | null = null
+  readonly children: FakeElement[] = []
+  readonly childNodes: Array<FakeElement | { nodeType: number; textContent: string }> = []
+  readonly style: Record<string, string> = {}
+  readonly dataset: Record<string, string> = {}
+  readonly attributes = new Map<string, string>()
+  readonly classList: FakeClassList
+  private readonly listeners = new Map<string, FakeListener[]>()
+  shadowRoot: FakeShadowRoot | null = null
+
+  constructor(tag: string) {
+    this.tagName = tag.toUpperCase()
+    this.classList = new FakeClassList(this)
+  }
+
+  get className(): string {
+    return this.classList.toString()
+  }
+
+  set className(val: string) {
+    this.classList.setFromString(String(val))
+    this.attributes.set('class', this.classList.toString())
+  }
+
+  _syncClassAttr(): void {
+    this.attributes.set('class', this.classList.toString())
+  }
+
+  get firstChild(): FakeElement | { nodeType: number; textContent: string } | null {
+    return this.childNodes[0] ?? null
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, String(value))
+    if (name === 'id') this.id = String(value)
+    if (name === 'class') this.className = String(value)
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null
+  }
+
+  appendChild<T extends FakeElement | { nodeType: number; textContent: string }>(child: T): T {
+    this.childNodes.push(child)
+    if (child instanceof FakeElement) {
+      child.parentNode = this
+      child.parentElement = this
+      this.children.push(child)
+    }
+    return child
+  }
+
+  removeChild<T extends FakeElement | { nodeType: number; textContent: string }>(child: T): T {
+    const idx = this.childNodes.indexOf(child)
+    if (idx >= 0) this.childNodes.splice(idx, 1)
+    if (child instanceof FakeElement) {
+      const cIdx = this.children.indexOf(child)
+      if (cIdx >= 0) this.children.splice(cIdx, 1)
+      child.parentNode = null
+      child.parentElement = null
+    }
+    return child
+  }
+
+  contains(node: unknown): boolean {
+    if (node === this) return true
+    for (const child of this.children) {
+      if (child.contains(node)) return true
+    }
+    return false
+  }
+
+  attachShadow(): FakeShadowRoot {
+    const root = new FakeShadowRoot(this)
+    this.shadowRoot = root
+    return root
+  }
+
+  addEventListener(type: string, listener: FakeListener): void {
+    const list = this.listeners.get(type) ?? []
+    list.push(listener)
+    this.listeners.set(type, list)
+  }
+
+  removeEventListener(type: string, listener: FakeListener): void {
+    const list = this.listeners.get(type)
+    if (!list) return
+    const idx = list.indexOf(listener)
+    if (idx >= 0) list.splice(idx, 1)
+  }
+
+  dispatch(type: string, init: Partial<FakeEvent> = {}): { prevented: boolean; stopped: boolean } {
+    let prevented = false
+    let stopped = false
+    const evt: FakeEvent = {
+      type,
+      target: this,
+      isTrusted: true,
+      ...init,
+      preventDefault: () => {
+        prevented = true
+      },
+      stopPropagation: () => {
+        stopped = true
+      },
+      stopImmediatePropagation: () => {
+        stopped = true
+      }
+    }
+    const list = this.listeners.get(type) ?? []
+    for (const fn of list) {
+      fn(evt)
+    }
+    return { prevented, stopped }
+  }
+
+  click(): void {
+    this.dispatch('click')
+  }
+
+  focus(): void {}
+  blur(): void {}
+
+  getBoundingClientRect(): { left: number; top: number; right: number; bottom: number; width: number; height: number } {
+    const left = Number.isFinite(Number.parseFloat(this.style.left)) ? Number.parseFloat(this.style.left) : 800
+    const top = Number.isFinite(Number.parseFloat(this.style.top)) ? Number.parseFloat(this.style.top) : 200
+    const width = this.offsetWidth || 445
+    const height = this.offsetHeight || 360
+    return { left, top, right: left + width, bottom: top + height, width, height }
+  }
+
+  matchesSelector(sel: string): boolean {
+    const attrMatch = sel.match(/^(\.[\w-]+)?\[data-([\w-]+)="([^"]+)"\]$/)
+    if (attrMatch) {
+      const cls = attrMatch[1]
+      const dataKey = attrMatch[2]
+      const dataVal = attrMatch[3]
+      if (cls && !this.classList.contains(cls.slice(1))) return false
+      return this.dataset[dataKey] === dataVal
+    }
+    if (sel.startsWith('.')) return this.classList.contains(sel.slice(1))
+    if (sel.startsWith('#')) return this.id === sel.slice(1)
+    return this.tagName.toLowerCase() === sel.toLowerCase()
+  }
+
+  matches(sel: string): boolean {
+    return sel.split(',').some((part) => this.matchesSelector(part.trim()))
+  }
+
+  closest(sel: string): FakeElement | null {
+    let cur: FakeElement | FakeShadowRoot | null = this
+    while (cur instanceof FakeElement) {
+      if (cur.matches(sel)) return cur
+      cur = cur.parentNode
+    }
+    return null
+  }
+
+  querySelectorAll(sel: string): FakeElement[] {
+    const out: FakeElement[] = []
+    const walk = (el: FakeElement): void => {
+      for (const child of el.children) {
+        if (child.matchesSelector(sel)) out.push(child)
+        walk(child)
+      }
+    }
+    walk(this)
+    return out
+  }
+
+  querySelector(sel: string): FakeElement | null {
+    return this.querySelectorAll(sel)[0] ?? null
+  }
+}
+
+class FakeShadowRoot {
+  readonly host: FakeElement
+  readonly children: FakeElement[] = []
+  adoptedStyleSheets: Array<{ cssText: string }> = []
+  activeElement: FakeElement | null = null
+
+  constructor(host: FakeElement) {
+    this.host = host
+  }
+
+  appendChild(child: FakeElement): FakeElement {
+    child.parentNode = this
+    this.children.push(child)
+    return child
+  }
+
+  querySelectorAll(sel: string): FakeElement[] {
+    const out: FakeElement[] = []
+    for (const child of this.children) {
+      if (child.matchesSelector(sel)) out.push(child)
+      out.push(...child.querySelectorAll(sel))
+    }
+    return out
+  }
+
+  querySelector(sel: string): FakeElement | null {
+    return this.querySelectorAll(sel)[0] ?? null
+  }
+
+  getCssText(): string {
+    if (this.adoptedStyleSheets.length > 0) {
+      return this.adoptedStyleSheets.map((s) => s.cssText).join('\n')
+    }
+    const styleEl = this.children.find((c) => c.tagName === 'STYLE')
+    return styleEl ? styleEl.textContent : ''
+  }
+}
+
+interface FakeTimerEntry {
+  id: number
+  cb: () => void
+  delay: number
+  cleared: boolean
+}
+
+function createFakeTimers() {
+  let nextId = 1
+  const timers = new Map<number, FakeTimerEntry>()
+  return {
+    setTimeout(cb: () => void, delay = 0): number {
+      const id = nextId++
+      timers.set(id, { id, cb, delay, cleared: false })
+      return id
+    },
+    clearTimeout(id: number | null | undefined): void {
+      if (id === null || id === undefined) return
+      const entry = timers.get(id)
+      if (entry) {
+        entry.cleared = true
+        timers.delete(id)
+      }
+    },
+    getPendingByDelay(delay: number): FakeTimerEntry[] {
+      return Array.from(timers.values()).filter((t) => !t.cleared && t.delay === delay)
+    },
+    fireByDelay(delay: number): number {
+      const list = Array.from(timers.values()).filter((t) => !t.cleared && t.delay === delay)
+      for (const entry of list) {
+        timers.delete(entry.id)
+        entry.cb()
+      }
+      return list.length
+    }
+  }
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '')
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean
+  return [
+    Number.parseInt(full.slice(0, 2), 16),
+    Number.parseInt(full.slice(2, 4), 16),
+    Number.parseInt(full.slice(4, 6), 16)
+  ]
+}
+
+function blendRgbaOverRgb(
+  rgba: [number, number, number, number],
+  bg: [number, number, number]
+): [number, number, number] {
+  const a = rgba[3]
+  return [
+    Math.round(rgba[0] * a + bg[0] * (1 - a)),
+    Math.round(rgba[1] * a + bg[1] * (1 - a)),
+    Math.round(rgba[2] * a + bg[2] * (1 - a))
+  ]
+}
+
+function relativeLuminance([r, g, b]: [number, number, number]): number {
+  const channel = (v: number): number => {
+    const s = v / 255
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  }
+  return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+}
+
+function contrastRatio(fg: [number, number, number], bg: [number, number, number]): number {
+  const l1 = relativeLuminance(fg)
+  const l2 = relativeLuminance(bg)
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+}
+
+function extractCssVar(cssText: string, blockSelector: string, varName: string): string {
+  const idx = cssText.indexOf(blockSelector)
+  assert.ok(idx >= 0, `Expected CSS block ${blockSelector}`)
+  const blockEnd = cssText.indexOf('}', idx)
+  const block = cssText.slice(idx, blockEnd)
+  const re = new RegExp(`${varName}:\\s*([^;]+);`)
+  const m = block.match(re)
+  assert.ok(m, `Expected CSS variable ${varName} inside ${blockSelector}`)
+  return m[1].trim()
+}
+
+function bootBlockClipUiInVm(scriptFileName: string, hostname: string) {
+  const scriptPath = path.join(USERSCRIPT_DIR, scriptFileName)
+  const rawSource = fs.readFileSync(scriptPath, 'utf8')
+  const timers = createFakeTimers()
+  const storage = new Map<string, string>()
+  const windowListeners = new Map<string, FakeListener[]>()
+  const body = new FakeElement('body')
+  const editor = new FakeElement('textarea')
+  editor.offsetWidth = 600
+  editor.offsetHeight = 80
+  body.appendChild(editor)
+
+  class FakeCSSStyleSheet {
+    cssText = ''
+    replaceSync(text: string): void {
+      this.cssText = text
+    }
+  }
+
+  class FakeMutationObserver {
+    observe(): void {}
+    disconnect(): void {}
+  }
+
+  const documentStub = {
+    body,
+    documentElement: new FakeElement('html'),
+    activeElement: editor,
+    visibilityState: 'hidden',
+    createElement: (tag: string) => new FakeElement(tag),
+    createTextNode: (text: string) => ({ nodeType: 3, textContent: String(text) }),
+    createDocumentFragment: () => new FakeElement('fragment'),
+    getElementById: (id: string) => body.children.find((c) => c.id === id) ?? null,
+    querySelector: () => editor,
+    querySelectorAll: () => [editor],
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  }
+
+  const windowStub: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener(type: string, listener: FakeListener): void {
+      const list = windowListeners.get(type) ?? []
+      list.push(listener)
+      windowListeners.set(type, list)
+    },
+    removeEventListener: () => {},
+    dispatchEvent: () => true,
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    getComputedStyle: () => ({
+      backgroundColor: 'rgb(255, 255, 255)',
+      paddingLeft: '0px',
+      display: 'block',
+      visibility: 'visible',
+      opacity: '1'
+    })
+  }
+  windowStub.top = windowStub
+  windowStub.self = windowStub
+
+  const sandbox: Record<string, unknown> = {
+    window: windowStub,
+    document: documentStub,
+    location: { hostname, href: `https://${hostname}/` },
+    navigator: { userAgent: 'Mozilla/5.0 Chrome/120.0.0.0', platform: 'Linux x86_64' },
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, String(v))
+      }
+    },
+    CSSStyleSheet: FakeCSSStyleSheet,
+    MutationObserver: FakeMutationObserver,
+    ResizeObserver: undefined,
+    Event: function FakeDomEvent(type: string) {
+      return { type }
+    },
+    TextEncoder,
+    Blob,
+    DataView,
+    Uint8Array,
+    Uint32Array,
+    Response,
+    performance,
+    requestAnimationFrame: (cb: (ts: number) => void) => {
+      cb(performance.now())
+      return 1
+    },
+    cancelAnimationFrame: () => {},
+    Date,
+    console: { log: () => {}, info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {}
+  }
+
+  const context = vm.createContext(sandbox)
+  vm.runInContext(rawSource, context, { filename: scriptPath })
+
+  const hostEl = body.children.find((c) => c.shadowRoot !== null)
+  assert.ok(hostEl?.shadowRoot, `Expected ${scriptFileName} to mount Shadow DOM host`)
+
+  return {
+    hostEl,
+    shadow: hostEl.shadowRoot,
+    editor,
+    storage,
+    timers,
+    dispatchWindow(type: string, init: Partial<FakeEvent> = {}): { prevented: boolean; stopped: boolean } {
+      let prevented = false
+      let stopped = false
+      const evt: FakeEvent = {
+        type,
+        target: editor,
+        isTrusted: true,
+        composedPath: () => [editor],
+        ...init,
+        preventDefault: () => {
+          prevented = true
+        },
+        stopPropagation: () => {
+          stopped = true
+        },
+        stopImmediatePropagation: () => {
+          stopped = true
+        }
+      }
+      for (const fn of windowListeners.get(type) ?? []) {
+        fn(evt)
+      }
+      return { prevented, stopped }
+    }
+  }
+}
+
+function bootPasteAsFileUiInVm(scriptFileName: string, hostname: string) {
+  const scriptPath = path.join(USERSCRIPT_DIR, scriptFileName)
+  const rawSource = fs.readFileSync(scriptPath, 'utf8')
+  const timers = createFakeTimers()
+  const storage = new Map<string, string>()
+  const body = new FakeElement('body')
+  let isDark = false
+
+  class FakeCSSStyleSheet {
+    cssText = ''
+    replaceSync(text: string): void {
+      this.cssText = text
+    }
+  }
+
+  const documentStub = {
+    body,
+    documentElement: new FakeElement('html'),
+    activeElement: null,
+    visibilityState: 'hidden',
+    createElement: (tag: string) => new FakeElement(tag),
+    createTextNode: (text: string) => ({ nodeType: 3, textContent: String(text) }),
+    getElementById: (id: string) => body.children.find((c) => c.id === id) ?? null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  }
+
+  const windowStub: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    matchMedia: () => ({ matches: isDark, addEventListener: () => {}, addListener: () => {} }),
+    getComputedStyle: () => ({ backgroundColor: isDark ? 'rgb(33, 33, 33)' : 'rgb(255, 255, 255)' }),
+    getSelection: () => null
+  }
+  windowStub.top = windowStub
+  windowStub.self = windowStub
+
+  const sandbox: Record<string, unknown> = {
+    window: windowStub,
+    document: documentStub,
+    location: { hostname, href: `https://${hostname}/` },
+    navigator: { userAgent: 'Mozilla/5.0 Chrome/120.0.0.0', platform: 'Linux x86_64' },
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, String(v))
+      }
+    },
+    CSSStyleSheet: FakeCSSStyleSheet,
+    MutationObserver: undefined,
+    ResizeObserver: undefined,
+    TextEncoder,
+    Blob,
+    DataView,
+    Uint8Array,
+    Uint32Array,
+    Response,
+    performance,
+    requestAnimationFrame: (cb: (ts: number) => void) => {
+      cb(performance.now())
+      return 1
+    },
+    cancelAnimationFrame: () => {},
+    Date,
+    console: { log: () => {}, info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {}
+  }
+
+  const context = vm.createContext(sandbox)
+  vm.runInContext(rawSource, context, { filename: scriptPath })
+
+  const hostEl = body.children.find((c) => c.shadowRoot !== null)
+  assert.ok(hostEl?.shadowRoot, `Expected ${scriptFileName} to mount Shadow DOM host`)
+
+  return {
+    hostEl,
+    shadow: hostEl.shadowRoot,
+    storage,
+    setDark: (next: boolean) => {
+      isDark = next
+    }
+  }
+}
+
+describe('Userscript WCAG 2.2 parity regression tests', () => {
+  for (const script of BLOCKCLIP_ZIP_SCRIPTS) {
+    describe(`${script.name} WCAG 2.2`, () => {
+      it('supports keyboard Arrow-key and single-pointer dock/panel repositioning without intercepting non-Arrow keys', () => {
+        const ui = bootBlockClipUiInVm(script.name, script.hostname)
+        const sideTab = ui.shadow.querySelector('.bc-side-tab')
+        const panel = ui.shadow.querySelector('.bc-panel')
+        const moveBtn = ui.shadow.querySelector('.bc-move-btn')
+        const posBar = ui.shadow.querySelector('.bc-pos-bar')
+        const cycleBtn = ui.shadow.querySelector('.bc-dock-cycle-btn')
+        const stepLeftBtn = ui.shadow.querySelector('.bc-step-btn[data-step="left"]')
+        const stepUpBtn = ui.shadow.querySelector('.bc-step-btn[data-step="up"]')
+        const edgeTopBtn = ui.shadow.querySelector('.bc-edge-btn[data-edge="top"]')
+
+        assert.ok(sideTab && panel && moveBtn && posBar && cycleBtn && stepLeftBtn && stepUpBtn && edgeTopBtn)
+        assert.strictEqual(sideTab.dataset.edge, 'right')
+
+        // Non-arrow keys on dock tab must NOT call preventDefault()
+        const tabKey = sideTab.dispatch('keydown', { key: 'Tab' })
+        assert.strictEqual(tabKey.prevented, false)
+        const charKey = sideTab.dispatch('keydown', { key: 'a' })
+        assert.strictEqual(charKey.prevented, false)
+
+        // ArrowUp steps position along right edge; ArrowLeft switches to left edge
+        const topBefore = Number.parseFloat(sideTab.style.top)
+        const upRes = sideTab.dispatch('keydown', { key: 'ArrowUp' })
+        assert.strictEqual(upRes.prevented, true)
+        assert.ok(Number.parseFloat(sideTab.style.top) < topBefore)
+
+        const leftRes = sideTab.dispatch('keydown', { key: 'ArrowLeft' })
+        assert.strictEqual(leftRes.prevented, true)
+        assert.strictEqual(sideTab.dataset.edge, 'left')
+
+        // Open panel and verify single-pointer move controls + keyboard Arrow keys on move handle
+        sideTab.click()
+        assert.strictEqual(panel.classList.contains('hidden'), false)
+        moveBtn.click()
+        assert.strictEqual(posBar.classList.contains('open'), true)
+        assert.strictEqual(moveBtn.getAttribute('aria-expanded'), 'true')
+
+        const leftStart = Number.parseFloat(panel.style.left)
+        const topStart = Number.parseFloat(panel.style.top)
+        moveBtn.dispatch('keydown', { key: 'ArrowRight' })
+        assert.ok(Number.parseFloat(panel.style.left) > leftStart)
+
+        const afterRight = Number.parseFloat(panel.style.left)
+        stepLeftBtn.click()
+        assert.strictEqual(Number.parseFloat(panel.style.left), afterRight - 24)
+
+        stepUpBtn.click()
+        assert.ok(Number.parseFloat(panel.style.top) < topStart)
+
+        edgeTopBtn.click()
+        assert.strictEqual(sideTab.dataset.edge, 'top')
+
+        cycleBtn.click()
+        assert.strictEqual(sideTab.dataset.edge, 'right')
+      })
+
+      it('pauses .bc-paste-pill timer on hover/focus, honors autoDismissPastePill setting, and supports close/Escape', () => {
+        const ui = bootBlockClipUiInVm(script.name, script.hostname)
+        const pill = ui.shadow.querySelector('.bc-paste-pill')
+        const closeBtn = ui.shadow.querySelector('.bc-pill-close')
+        const settingsEl = ui.shadow.querySelector('.bc-settings')
+        assert.ok(pill && closeBtn && settingsEl)
+
+        const sampleBlockClip = [
+          'File: src/a.ts',
+          '',
+          '```ts',
+          'export const a = 1',
+          '```',
+          '',
+          'File: src/b.ts',
+          '',
+          '```ts',
+          'export const b = 2',
+          '```'
+        ].join('\n')
+
+        ui.dispatchWindow('paste', {
+          clipboardData: {
+            getData: (t: string) => (t === 'text/plain' ? sampleBlockClip : ''),
+            files: [],
+            items: []
+          }
+        })
+        assert.strictEqual(pill.classList.contains('show'), true)
+        assert.strictEqual(ui.timers.getPendingByDelay(7500).length, 1)
+
+        // Hover pauses timer
+        pill.dispatch('pointerenter')
+        assert.strictEqual(ui.timers.getPendingByDelay(7500).length, 0)
+
+        // Leaving resumes timer
+        pill.dispatch('pointerleave')
+        assert.strictEqual(ui.timers.getPendingByDelay(7500).length, 1)
+
+        // Keyboard focus pauses timer; focusout resumes it
+        pill.dispatch('focusin')
+        assert.strictEqual(ui.timers.getPendingByDelay(7500).length, 0)
+        pill.dispatch('focusout', { relatedTarget: null })
+        assert.strictEqual(ui.timers.getPendingByDelay(7500).length, 1)
+
+        // Firing the 7500ms timer hides the pill when auto-dismiss is enabled
+        ui.timers.fireByDelay(7500)
+        assert.strictEqual(pill.classList.contains('show'), false)
+
+        // Disable auto-dismiss in settings
+        const checkboxes = settingsEl.querySelectorAll('input')
+        const autoDismissCb = checkboxes[checkboxes.length - 1]
+        assert.ok(autoDismissCb)
+        autoDismissCb.checked = false
+        autoDismissCb.dispatch('change')
+
+        // Show pill again: no 7500ms timer should be scheduled even after hover/leave
+        ui.dispatchWindow('paste', {
+          clipboardData: {
+            getData: (t: string) => (t === 'text/plain' ? sampleBlockClip : ''),
+            files: [],
+            items: []
+          }
+        })
+        assert.strictEqual(pill.classList.contains('show'), true)
+        assert.strictEqual(ui.timers.getPendingByDelay(7500).length, 0)
+        pill.dispatch('pointerenter')
+        pill.dispatch('pointerleave')
+        assert.strictEqual(ui.timers.getPendingByDelay(7500).length, 0)
+
+        // Explicit Escape dismissal works
+        pill.dispatch('keydown', { key: 'Escape' })
+        assert.strictEqual(pill.classList.contains('show'), false)
+
+        // Explicit close button dismissal works
+        ui.dispatchWindow('paste', {
+          clipboardData: {
+            getData: (t: string) => (t === 'text/plain' ? sampleBlockClip : ''),
+            files: [],
+            items: []
+          }
+        })
+        assert.strictEqual(pill.classList.contains('show'), true)
+        closeBtn.click()
+        assert.strictEqual(pill.classList.contains('show'), false)
+      })
+
+      it('enforces >= 24x24 CSS px target sizes and >= 4.5:1 AA contrast across light and dark themes', () => {
+        const ui = bootBlockClipUiInVm(script.name, script.hostname)
+        const css = ui.shadow.getCssText()
+
+        // SC 2.5.8: No 7px collapsed dock strip; 24px minimum target sizes declared
+        assert.ok(!css.includes('calc(100% - 7px)'), 'Collapsed dock tab must not expose only 7px')
+        assert.ok(!css.includes('calc(-100% + 7px)'), 'Collapsed dock tab must not expose only 7px')
+        assert.ok(css.includes('calc(100% - 24px)'), 'Collapsed dock tab must expose at least 24px')
+        for (const selector of ['.bc-side-tab', '.bc-seg-btn', '.bc-icon-btn', '.bc-alert-btn', '.bc-pill-close']) {
+          const idx = css.indexOf(`${selector} {`)
+          assert.ok(idx >= 0, `Expected rule for ${selector}`)
+          const rule = css.slice(idx, css.indexOf('}', idx))
+          assert.ok(rule.includes('min-width: 24px'), `${selector} must declare min-width: 24px`)
+          assert.ok(rule.includes('min-height: 24px'), `${selector} must declare min-height: 24px`)
+        }
+
+        // SC 1.4.3: Verify >= 4.5:1 contrast ratios across dark and light themes
+        const white: [number, number, number] = [255, 255, 255]
+        const darkBg: [number, number, number] = [24, 27, 34]
+        const darkSurface: [number, number, number] = [38, 43, 54]
+        const lightBg: [number, number, number] = [255, 255, 255]
+        const lightSurface: [number, number, number] = [243, 246, 250]
+        const lightGreenBadge = blendRgbaOverRgb([16, 185, 129, 0.14], lightSurface)
+        const darkGreenBadge = blendRgbaOverRgb([16, 185, 129, 0.18], darkSurface)
+        const lightWarnBg = blendRgbaOverRgb([245, 158, 11, 0.12], lightSurface)
+
+        const primary = hexToRgb(extractCssVar(css, ':host {', '--bc-primary'))
+        const primaryHover = hexToRgb(extractCssVar(css, ':host {', '--bc-primary-hover'))
+        const darkDim = hexToRgb(extractCssVar(css, ':host {', '--bc-text-dim'))
+        const darkAccentText = hexToRgb(extractCssVar(css, ':host {', '--bc-accent-text'))
+        const darkSuccessText = hexToRgb(extractCssVar(css, ':host {', '--bc-success-text'))
+        const darkErrorText = hexToRgb(extractCssVar(css, ':host {', '--bc-error-text'))
+        const darkWarnText = hexToRgb(extractCssVar(css, ':host {', '--bc-warn-text'))
+
+        const lightDim = hexToRgb(extractCssVar(css, ':host([data-theme="light"]) {', '--bc-text-dim'))
+        const lightAccentText = hexToRgb(extractCssVar(css, ':host([data-theme="light"]) {', '--bc-accent-text'))
+        const lightSuccessText = hexToRgb(extractCssVar(css, ':host([data-theme="light"]) {', '--bc-success-text'))
+        const lightErrorText = hexToRgb(extractCssVar(css, ':host([data-theme="light"]) {', '--bc-error-text'))
+        const lightWarnText = hexToRgb(extractCssVar(css, ':host([data-theme="light"]) {', '--bc-warn-text'))
+
+        assert.ok(contrastRatio(white, primary) >= 4.5, 'Primary button contrast must be >= 4.5:1')
+        assert.ok(contrastRatio(white, primaryHover) >= 4.5, 'Primary hover contrast must be >= 4.5:1')
+        assert.ok(contrastRatio(darkDim, darkSurface) >= 4.5, 'Dark muted text contrast must be >= 4.5:1')
+        assert.ok(contrastRatio(darkAccentText, darkSurface) >= 4.5, 'Dark accent text contrast must be >= 4.5:1')
+        assert.ok(contrastRatio(darkSuccessText, darkGreenBadge) >= 4.5, 'Dark success badge contrast must be >= 4.5:1')
+        assert.ok(contrastRatio(darkErrorText, darkBg) >= 4.5, 'Dark error text contrast must be >= 4.5:1')
+        assert.ok(contrastRatio(darkWarnText, darkSurface) >= 4.5, 'Dark warn text contrast must be >= 4.5:1')
+
+        assert.ok(contrastRatio(lightDim, lightSurface) >= 4.5, 'Light muted text contrast must be >= 4.5:1')
+        assert.ok(contrastRatio(lightAccentText, lightSurface) >= 4.5, 'Light accent text contrast must be >= 4.5:1')
+        assert.ok(
+          contrastRatio(lightSuccessText, lightGreenBadge) >= 4.5,
+          'Light success badge contrast must be >= 4.5:1'
+        )
+        assert.ok(contrastRatio(lightErrorText, lightBg) >= 4.5, 'Light error text contrast must be >= 4.5:1')
+        assert.ok(contrastRatio(lightWarnText, lightWarnBg) >= 4.5, 'Light warn alert contrast must be >= 4.5:1')
+      })
+    })
+  }
+
+  for (const script of PASTE_AS_FILE_SCRIPTS) {
+    describe(`${script.name} WCAG 2.2`, () => {
+      it('supports keyboard Arrow-key and single-pointer dock/panel repositioning without intercepting non-Arrow keys', () => {
+        const ui = bootPasteAsFileUiInVm(script.name, script.hostname)
+        const dockTab = ui.shadow.querySelector('.txt-dock-tab')
+        const moveBtn = ui.shadow.querySelector('.txt-move-btn')
+        const posBar = ui.shadow.querySelector('.txt-pos-bar')
+        const cycleBtn = ui.shadow.querySelector('.txt-dock-cycle-btn')
+        const stepLeftBtn = ui.shadow.querySelector('.txt-step-btn[data-step="left"]')
+        const edgeBottomBtn = ui.shadow.querySelector('.txt-edge-btn[data-edge="bottom"]')
+
+        assert.ok(dockTab && moveBtn && posBar && cycleBtn && stepLeftBtn && edgeBottomBtn)
+        assert.strictEqual(dockTab.dataset.edge, 'right')
+
+        // Non-arrow keys must NOT be prevented
+        assert.strictEqual(dockTab.dispatch('keydown', { key: 'Tab' }).prevented, false)
+        assert.strictEqual(dockTab.dispatch('keydown', { key: 'x' }).prevented, false)
+
+        // Arrow keys reposition along edge and switch edges
+        const topBefore = Number.parseFloat(dockTab.style.top)
+        assert.strictEqual(dockTab.dispatch('keydown', { key: 'ArrowUp' }).prevented, true)
+        assert.ok(Number.parseFloat(dockTab.style.top) < topBefore)
+
+        assert.strictEqual(dockTab.dispatch('keydown', { key: 'ArrowLeft' }).prevented, true)
+        assert.strictEqual(dockTab.dataset.edge, 'left')
+
+        // Open panel and exercise single-pointer controls + keyboard Arrow keys on move handle
+        dockTab.click()
+        const panel = ui.shadow.children.find((c) => c.tagName === 'DIV')
+        assert.ok(panel)
+        assert.strictEqual(panel.style.display, 'block')
+
+        moveBtn.click()
+        assert.strictEqual(posBar.classList.contains('open'), true)
+        assert.strictEqual(moveBtn.getAttribute('aria-expanded'), 'true')
+
+        const leftStart = Number.parseFloat(panel.style.left)
+        moveBtn.dispatch('keydown', { key: 'ArrowRight' })
+        assert.ok(Number.parseFloat(panel.style.left) > leftStart)
+
+        const afterRight = Number.parseFloat(panel.style.left)
+        stepLeftBtn.click()
+        assert.strictEqual(Number.parseFloat(panel.style.left), afterRight - 24)
+
+        edgeBottomBtn.click()
+        assert.strictEqual(dockTab.dataset.edge, 'bottom')
+
+        cycleBtn.click()
+        assert.strictEqual(dockTab.dataset.edge, 'left')
+      })
+
+      it('enforces >= 24x24 CSS px target sizes and >= 4.5:1 AA contrast across light and dark themes', () => {
+        const ui = bootPasteAsFileUiInVm(script.name, script.hostname)
+        const css = ui.shadow.getCssText()
+
+        assert.ok(!css.includes('calc(100% - 7px)'), 'Collapsed .txt-dock-tab must not expose only 7px')
+        assert.ok(!css.includes('calc(-100% + 7px)'), 'Collapsed .txt-dock-tab must not expose only 7px')
+        assert.ok(css.includes('calc(100% - 24px)'), 'Collapsed .txt-dock-tab must expose at least 24px')
+        for (const selector of ['.txt-dock-tab', '.txt-icon-btn', '.txt-edge-btn']) {
+          const idx = css.indexOf(`${selector} {`)
+          assert.ok(idx >= 0, `Expected rule for ${selector}`)
+          const rule = css.slice(idx, css.indexOf('}', idx))
+          assert.ok(rule.includes('min-width: 24px'), `${selector} must declare min-width: 24px`)
+          assert.ok(rule.includes('min-height: 24px'), `${selector} must declare min-height: 24px`)
+        }
+
+        const bgMatch = css.match(/\.txt-dock-tab\s*\{[^}]*background:\s*(#[0-9a-fA-F]{6})/)
+        assert.ok(bgMatch, 'Expected hex background on .txt-dock-tab')
+        const accentRgb = hexToRgb(bgMatch[1])
+        const white: [number, number, number] = [255, 255, 255]
+        const lightSurface: [number, number, number] = [244, 244, 245]
+        const darkPanel: [number, number, number] = [33, 33, 33]
+        assert.ok(contrastRatio(white, accentRgb) >= 4.5, 'Dock tab / primary button contrast must be >= 4.5:1')
+        assert.ok(contrastRatio(hexToRgb('#475569'), lightSurface) >= 4.5, 'Light muted text contrast must be >= 4.5:1')
+        assert.ok(contrastRatio(hexToRgb('#b91c1c'), white) >= 4.5, 'Light error text contrast must be >= 4.5:1')
+        assert.ok(contrastRatio(hexToRgb('#34d399'), darkPanel) >= 4.5, 'Dark status text contrast must be >= 4.5:1')
+        assert.ok(contrastRatio(hexToRgb('#f87171'), darkPanel) >= 4.5, 'Dark error text contrast must be >= 4.5:1')
+      })
+    })
+  }
+})

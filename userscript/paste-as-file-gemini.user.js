@@ -24,6 +24,10 @@
   const BLOCKCLIP_HOST_ID = 'blockclip-to-zip-root'
   const BLOCKCLIP_BTN_ID = 'blockclip-paste-as-zip-btn'
   const DOCK_SYNC_EVENT = 'blockclip-gemini-dock-sync'
+  const ACCENT = '#137333'
+  const ACCENT_DARK_TEXT = '#34d399'
+  const ERROR_LIGHT = '#b91c1c'
+  const ERROR_DARK = '#f87171'
   if (document.getElementById(HOST_ID)) return
 
   const IS_FIREFOX = /Firefox\//i.test(navigator.userAgent)
@@ -1370,17 +1374,23 @@
       '* { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }',
       'button { transition: opacity 0.15s ease, background-color 0.15s ease; }',
       'button:hover { opacity: 0.92; }',
-      '.txt-dock-tab { position: fixed; margin: 0; background: #1e8e3e; color: #ffffff; border: 1px solid rgba(255,255,255,0.24); font-size: 11px; font-weight: 700; letter-spacing: 1px; line-height: 1; cursor: grab; user-select: none; touch-action: none; opacity: 0.72; box-shadow: 0 2px 10px rgba(0,0,0,0.24); transition: transform 0.14s ease, opacity 0.14s ease, border-radius 0.14s ease; }',
-      '.txt-dock-tab:hover, .txt-dock-tab:focus-visible { opacity: 1; outline: none; }',
-      '.txt-dock-tab[data-edge="right"] { writing-mode: vertical-rl; padding: 7px 4px; border-right: none; border-radius: 6px 0 0 6px; transform: translate(calc(100% - 7px), -50%); }',
+      `.txt-dock-tab { position: fixed; margin: 0; min-width: 24px; min-height: 24px; display: inline-flex; align-items: center; justify-content: center; background: ${ACCENT}; color: #ffffff; border: 1px solid rgba(255,255,255,0.24); font-size: 11px; font-weight: 700; letter-spacing: 1px; line-height: 1; cursor: grab; user-select: none; touch-action: none; opacity: 1; box-shadow: 0 2px 10px rgba(0,0,0,0.24); transition: transform 0.14s ease, opacity 0.14s ease, border-radius 0.14s ease; }`,
+      '.txt-dock-tab:hover, .txt-dock-tab:focus-visible { opacity: 1; }',
+      '.txt-dock-tab:focus-visible { outline: 2px solid #ffffff; outline-offset: -3px; }',
+      '.txt-dock-tab[data-edge="right"] { writing-mode: vertical-rl; padding: 8px 6px; border-right: none; border-radius: 6px 0 0 6px; transform: translate(calc(100% - 24px), -50%); }',
       '.txt-dock-tab[data-edge="right"]:hover, .txt-dock-tab[data-edge="right"]:focus-visible { transform: translate(0, -50%); }',
-      '.txt-dock-tab[data-edge="left"] { writing-mode: vertical-rl; padding: 7px 4px; border-left: none; border-radius: 0 6px 6px 0; transform: translate(calc(-100% + 7px), -50%); }',
+      '.txt-dock-tab[data-edge="left"] { writing-mode: vertical-rl; padding: 8px 6px; border-left: none; border-radius: 0 6px 6px 0; transform: translate(calc(-100% + 24px), -50%); }',
       '.txt-dock-tab[data-edge="left"]:hover, .txt-dock-tab[data-edge="left"]:focus-visible { transform: translate(0, -50%); }',
-      '.txt-dock-tab[data-edge="top"] { writing-mode: horizontal-tb; padding: 4px 8px; border-top: none; border-radius: 0 0 6px 6px; transform: translate(-50%, calc(-100% + 7px)); }',
+      '.txt-dock-tab[data-edge="top"] { writing-mode: horizontal-tb; padding: 6px 10px; border-top: none; border-radius: 0 0 6px 6px; transform: translate(-50%, calc(-100% + 24px)); }',
       '.txt-dock-tab[data-edge="top"]:hover, .txt-dock-tab[data-edge="top"]:focus-visible { transform: translate(-50%, 0); }',
-      '.txt-dock-tab[data-edge="bottom"] { writing-mode: horizontal-tb; padding: 4px 8px; border-bottom: none; border-radius: 6px 6px 0 0; transform: translate(-50%, calc(100% - 7px)); }',
+      '.txt-dock-tab[data-edge="bottom"] { writing-mode: horizontal-tb; padding: 6px 10px; border-bottom: none; border-radius: 6px 6px 0 0; transform: translate(-50%, calc(100% - 24px)); }',
       '.txt-dock-tab[data-edge="bottom"]:hover, .txt-dock-tab[data-edge="bottom"]:focus-visible { transform: translate(-50%, 0); }',
       '.txt-dock-tab.dragging { cursor: grabbing; opacity: 1; transition: none; border: 1px solid rgba(255,255,255,0.34); border-radius: 6px; transform: translate(-50%, -50%) !important; }',
+      '.txt-icon-btn { background: transparent; border: none; min-width: 24px; min-height: 24px; padding: 2px 6px; border-radius: 4px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; color: inherit; }',
+      '.txt-pos-bar { display: none; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; padding: 6px 8px; border-radius: 6px; margin-bottom: 8px; font-size: 11px; }',
+      '.txt-pos-bar.open { display: flex; }',
+      '.txt-pos-group { display: inline-flex; align-items: center; gap: 4px; }',
+      '.txt-edge-btn { border: none; min-width: 24px; min-height: 24px; padding: 2px 6px; border-radius: 4px; font-size: 11px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }',
       '.txt-composer-dock-btn { position: fixed; top: 0; left: 0; margin: 0; display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px; border-radius: 999px; background: rgba(38, 38, 42, 0.86); color: #f4f4f5; border: 1px solid rgba(255, 255, 255, 0.16); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; cursor: pointer; user-select: none; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22); z-index: 2147483643; opacity: 0.92; transition: opacity 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, visibility 0.14s ease; }',
       ':host([data-theme="light"]) .txt-composer-dock-btn { background: rgba(255, 255, 255, 0.9); color: #18181b; border-color: rgba(15, 23, 42, 0.14); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08); }',
       '.txt-composer-dock-btn:hover { opacity: 1; background: rgba(56, 56, 62, 0.94); border-color: rgba(255, 255, 255, 0.3); }',
@@ -1409,8 +1419,21 @@
       type: 'button',
       className: 'txt-dock-tab',
       text: 'TXT',
-      title: '点击打开 TXT 助手面板 (Alt+T) / 自由拖动吸附上下左右四边',
+      title: '点击打开 TXT 助手面板 (Alt+T) / 拖动或方向键调整四边位置',
+      'aria-label': '打开 TXT 助手面板，聚焦后可使用方向键调整吸附位置',
       dataset: { edge: config.btnEdge }
+    })
+
+    const versionSmall = h('small', { text: 'v8.3.13', style: { fontWeight: 'normal', fontSize: '11px' } })
+
+    const headerMoveBtn = h('button', {
+      type: 'button',
+      className: 'txt-icon-btn txt-move-btn',
+      text: '⋮⋮',
+      title: '移动面板：点击展开位置控制，聚焦后可用方向键微调（Shift+方向键切换吸附边）',
+      'aria-label': '移动面板位置',
+      'aria-expanded': 'false',
+      style: { fontSize: '12px', lineHeight: '1' }
     })
 
     const titleText = h(
@@ -1418,35 +1441,83 @@
       {
         style: { fontSize: '14px', fontWeight: '600', display: 'inline-flex', alignItems: 'center', gap: '6px' }
       },
-      [
-        'Gemini / AI Studio 转文件助手',
-        h('small', { text: 'v8.3.13', style: { fontWeight: 'normal', fontSize: '11px', opacity: '0.7' } })
-      ]
+      [headerMoveBtn, 'Gemini / AI Studio 转文件助手', versionSmall]
     )
+
+    const dockCycleBtn = h('button', {
+      type: 'button',
+      className: 'txt-icon-btn txt-dock-cycle-btn',
+      text: '⇄',
+      title: '单次点击切换停靠边缘（右→下→左→上）',
+      'aria-label': '切换停靠边缘',
+      style: { fontSize: '13px', lineHeight: '1' }
+    })
 
     const closeBtn = h('button', {
       type: 'button',
+      className: 'txt-icon-btn',
       text: '×',
       title: '关闭 (Esc)',
+      'aria-label': '关闭面板',
       style: {
-        background: 'transparent',
-        border: 'none',
         fontSize: '20px',
-        lineHeight: '1',
-        cursor: 'pointer',
-        padding: '2px 6px',
-        borderRadius: '4px',
-        color: 'inherit'
+        lineHeight: '1'
       }
     })
+
+    const headerActions = h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } }, [
+      dockCycleBtn,
+      closeBtn
+    ])
 
     const headerRow = h(
       'div',
       {
         style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }
       },
-      [titleText, closeBtn]
+      [titleText, headerActions]
     )
+
+    const stepBtns = [
+      { dx: -24, dy: 0, label: '←', title: '向左移动面板', step: 'left' },
+      { dx: 0, dy: -24, label: '↑', title: '向上移动面板', step: 'up' },
+      { dx: 0, dy: 24, label: '↓', title: '向下移动面板', step: 'down' },
+      { dx: 24, dy: 0, label: '→', title: '向右移动面板', step: 'right' }
+    ].map((item) => {
+      const btn = h('button', {
+        type: 'button',
+        className: 'txt-icon-btn txt-step-btn',
+        text: item.label,
+        title: item.title,
+        'aria-label': item.title,
+        dataset: { step: item.step },
+        style: { fontSize: '12px', lineHeight: '1' }
+      })
+      btn.addEventListener('click', () => stepMovePanel(item.dx, item.dy))
+      return btn
+    })
+
+    const edgeBtns = [
+      { edge: 'left', label: '左' },
+      { edge: 'top', label: '上' },
+      { edge: 'bottom', label: '下' },
+      { edge: 'right', label: '右' }
+    ].map((item) => {
+      const btn = h('button', {
+        type: 'button',
+        className: 'txt-edge-btn',
+        text: item.label,
+        title: `吸附到${item.label}边`,
+        dataset: { edge: item.edge }
+      })
+      btn.addEventListener('click', () => setDockEdge(item.edge))
+      return btn
+    })
+
+    const posBar = h('div', { className: 'txt-pos-bar' }, [
+      h('div', { className: 'txt-pos-group' }, [h('span', { text: '位置' }), ...stepBtns]),
+      h('div', { className: 'txt-pos-group' }, [h('span', { text: '吸附' }), ...edgeBtns])
+    ])
 
     const fileNameInput = h('input', {
       type: 'text',
@@ -1513,7 +1584,8 @@
         cursor: 'pointer',
         fontSize: '12px',
         textDecoration: 'underline',
-        padding: '0',
+        minHeight: '24px',
+        padding: '2px 4px',
         color: 'inherit'
       }
     })
@@ -1556,6 +1628,8 @@
         style: {
           border: 'none',
           fontSize: '11px',
+          minWidth: '24px',
+          minHeight: '24px',
           padding: '4px 7px',
           borderRadius: '4px',
           cursor: 'pointer',
@@ -1588,11 +1662,11 @@
           width: '100%',
           background: 'transparent',
           border: 'none',
+          minHeight: '24px',
           padding: '4px 0 0',
           cursor: 'pointer',
           fontSize: '11.5px',
-          color: 'inherit',
-          opacity: '0.85'
+          color: 'inherit'
         }
       },
       [h('span', { text: '高级设置' }), advancedArrow]
@@ -1703,7 +1777,7 @@
         fontSize: '13px',
         fontWeight: '600',
         color: '#ffffff',
-        backgroundColor: '#1e8e3e',
+        backgroundColor: ACCENT,
         border: 'none',
         borderRadius: '6px',
         cursor: 'pointer'
@@ -1735,7 +1809,7 @@
           fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
         }
       },
-      [headerRow, nameRow, textArea, metaBar, settingBox, btnGroup, statusDiv]
+      [headerRow, posBar, nameRow, textArea, metaBar, settingBox, btnGroup, statusDiv]
     )
 
     dockBtn = h('button', {
@@ -1760,6 +1834,8 @@
     shadow.appendChild(panel)
 
     let lastAppliedDark = null
+    let lastStatusError = false
+    let panelManuallyMoved = false
     function applyTheme() {
       const dark = isPageDark()
       lastAppliedDark = dark
@@ -1768,7 +1844,7 @@
       const bgSubtle = dark ? '#2b2d31' : '#f4f4f5'
       const bgInput = dark ? '#2b2d31' : '#fafafa'
       const textMain = dark ? '#f4f4f5' : '#18181b'
-      const textMuted = dark ? '#a1a1aa' : '#71717a'
+      const textMuted = dark ? '#a1a1aa' : '#475569'
       const borderCol = dark ? '#3f3f46' : '#e4e4e7'
       const borderIn = dark ? '#52525b' : '#d4d4d8'
       const segBg = dark ? '#141517' : '#e4e4e7'
@@ -1779,8 +1855,25 @@
       panel.style.border = `1px solid ${borderCol}`
       panel.style.colorScheme = dark ? 'dark' : 'light'
 
+      versionSmall.style.color = textMuted
+      headerMoveBtn.style.color = textMuted
+      dockCycleBtn.style.color = textMuted
       closeBtn.style.color = textMuted
       metaBar.style.color = textMuted
+      posBar.style.backgroundColor = bgSubtle
+      posBar.style.color = textMuted
+      stepBtns.forEach((btn) => {
+        btn.style.color = textMain
+      })
+      edgeBtns.forEach((btn) => {
+        const active = btn.dataset.edge === config.btnEdge
+        btn.style.backgroundColor = active ? ACCENT : 'transparent'
+        btn.style.color = active ? '#ffffff' : textMuted
+        btn.setAttribute('aria-pressed', String(active))
+      })
+      if (statusDiv.textContent) {
+        statusDiv.style.color = lastStatusError ? (dark ? ERROR_DARK : ERROR_LIGHT) : dark ? ACCENT_DARK_TEXT : ACCENT
+      }
 
       ;[fileNameInput, extSelect, thresholdInput].forEach((el) => {
         el.style.backgroundColor = bgInput
@@ -1817,7 +1910,9 @@
     }
 
     function setStatus(msg, isError = false) {
-      statusDiv.style.color = isError ? '#ef4444' : '#1e8e3e'
+      lastStatusError = Boolean(isError)
+      const dark = lastAppliedDark !== null ? lastAppliedDark : isPageDark()
+      statusDiv.style.color = lastStatusError ? (dark ? ERROR_DARK : ERROR_LIGHT) : dark ? ACCENT_DARK_TEXT : ACCENT
       statusDiv.textContent = msg
     }
 
@@ -1881,22 +1976,29 @@
       const rect = panel.getBoundingClientRect()
       const w = panel.offsetWidth || rect.width || 390
       const h = panel.offsetHeight || rect.height || 360
-      const edge = config.btnEdge
-      const pct = config.btnPosPct
       let left
       let top
-      if (edge === 'left') {
-        left = marginPx
-        top = (pct / 100) * vh - h / 2
-      } else if (edge === 'right') {
-        left = vw - w - marginPx
-        top = (pct / 100) * vh - h / 2
-      } else if (edge === 'top') {
-        left = (pct / 100) * vw - w / 2
-        top = marginPx
+      if (panelManuallyMoved && panel.style.left && panel.style.top) {
+        left = parseFloat(panel.style.left)
+        top = parseFloat(panel.style.top)
+        if (!Number.isFinite(left)) left = vw - w - marginPx
+        if (!Number.isFinite(top)) top = (vh - h) / 2
       } else {
-        left = (pct / 100) * vw - w / 2
-        top = vh - h - marginPx
+        const edge = config.btnEdge
+        const pct = config.btnPosPct
+        if (edge === 'left') {
+          left = marginPx
+          top = (pct / 100) * vh - h / 2
+        } else if (edge === 'right') {
+          left = vw - w - marginPx
+          top = (pct / 100) * vh - h / 2
+        } else if (edge === 'top') {
+          left = (pct / 100) * vw - w / 2
+          top = marginPx
+        } else {
+          left = (pct / 100) * vw - w / 2
+          top = vh - h - marginPx
+        }
       }
       const clampedLeft = Math.min(Math.max(marginPx, left), Math.max(marginPx, vw - w - marginPx))
       const clampedTop = Math.min(Math.max(marginPx, top), Math.max(marginPx, vh - h - marginPx))
@@ -1907,8 +2009,99 @@
       panel.style.transform = 'none'
     }
 
+    const EDGE_CYCLE = ['right', 'bottom', 'left', 'top']
+
+    function setDockEdge(nextEdge) {
+      if (!VALID_EDGES.includes(nextEdge)) return
+      config.btnEdge = nextEdge
+      applyDockTabPosition(config.btnEdge, config.btnPosPct)
+      saveConfig()
+      applyTheme()
+      if (panel.style.display !== 'none') {
+        panelManuallyMoved = false
+        positionPanelNearDock()
+      }
+    }
+
+    function moveDockTabByArrow(key, shiftKey) {
+      const stepPct = 5
+      const curEdge = config.btnEdge
+      if (shiftKey) {
+        const edgeMap = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'top', ArrowDown: 'bottom' }
+        setDockEdge(edgeMap[key])
+        return
+      }
+      if (curEdge === 'left' || curEdge === 'right') {
+        if (key === 'ArrowLeft') {
+          setDockEdge('left')
+          return
+        }
+        if (key === 'ArrowRight') {
+          setDockEdge('right')
+          return
+        }
+        if (key === 'ArrowUp') {
+          if (config.btnPosPct <= 5) {
+            setDockEdge('top')
+            return
+          }
+          config.btnPosPct = clampPct(config.btnPosPct - stepPct, config.btnPosPct)
+        } else if (key === 'ArrowDown') {
+          if (config.btnPosPct >= 95) {
+            setDockEdge('bottom')
+            return
+          }
+          config.btnPosPct = clampPct(config.btnPosPct + stepPct, config.btnPosPct)
+        }
+      } else {
+        if (key === 'ArrowUp') {
+          setDockEdge('top')
+          return
+        }
+        if (key === 'ArrowDown') {
+          setDockEdge('bottom')
+          return
+        }
+        if (key === 'ArrowLeft') {
+          if (config.btnPosPct <= 5) {
+            setDockEdge('left')
+            return
+          }
+          config.btnPosPct = clampPct(config.btnPosPct - stepPct, config.btnPosPct)
+        } else if (key === 'ArrowRight') {
+          if (config.btnPosPct >= 95) {
+            setDockEdge('right')
+            return
+          }
+          config.btnPosPct = clampPct(config.btnPosPct + stepPct, config.btnPosPct)
+        }
+      }
+      applyDockTabPosition(config.btnEdge, config.btnPosPct)
+      saveConfig()
+      applyTheme()
+    }
+
+    function stepMovePanel(dx, dy, marginPx = 14) {
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800
+      const rect = panel.getBoundingClientRect()
+      const w = panel.offsetWidth || rect.width || 390
+      const h = panel.offsetHeight || rect.height || 360
+      const curLeft = Number.isFinite(parseFloat(panel.style.left)) ? parseFloat(panel.style.left) : rect.left
+      const curTop = Number.isFinite(parseFloat(panel.style.top)) ? parseFloat(panel.style.top) : rect.top
+      const nextLeft = Math.min(Math.max(marginPx, curLeft + dx), Math.max(marginPx, vw - w - marginPx))
+      const nextTop = Math.min(Math.max(marginPx, curTop + dy), Math.max(marginPx, vh - h - marginPx))
+      panelManuallyMoved = true
+      panel.style.left = `${Math.round(nextLeft)}px`
+      panel.style.top = `${Math.round(nextTop)}px`
+      panel.style.right = 'auto'
+      panel.style.bottom = 'auto'
+      panel.style.transform = 'none'
+    }
+
     function openPanel() {
       clearAutoClose()
+      panelManuallyMoved = false
       applyTheme()
       setStatus('')
       panel.style.display = 'block'
@@ -2028,6 +2221,47 @@
       toggleBtn.addEventListener('pointercancel', finish)
       toggleBtn.addEventListener('lostpointercapture', finish)
       window.addEventListener('blur', finish)
+    })
+
+    toggleBtn.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault()
+        e.stopPropagation()
+        moveDockTabByArrow(e.key, Boolean(e.shiftKey))
+      }
+    })
+
+    headerMoveBtn.addEventListener('click', () => {
+      const open = posBar.classList.toggle('open')
+      headerMoveBtn.setAttribute('aria-expanded', String(open))
+      requestAnimationFrame(() => positionPanelNearDock())
+    })
+
+    headerMoveBtn.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault()
+        e.stopPropagation()
+        if (e.shiftKey) {
+          const edgeMap = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'top', ArrowDown: 'bottom' }
+          setDockEdge(edgeMap[e.key])
+        } else {
+          const deltaMap = {
+            ArrowLeft: [-24, 0],
+            ArrowRight: [24, 0],
+            ArrowUp: [0, -24],
+            ArrowDown: [0, 24]
+          }
+          const [dx, dy] = deltaMap[e.key]
+          stepMovePanel(dx, dy)
+        }
+      }
+    })
+
+    dockCycleBtn.addEventListener('click', () => {
+      const idx = EDGE_CYCLE.indexOf(config.btnEdge)
+      setDockEdge(EDGE_CYCLE[(idx + 1) % EDGE_CYCLE.length])
     })
 
     toggleBtn.addEventListener('click', (e) => {

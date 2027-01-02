@@ -68,6 +68,7 @@
     skipBinaryPlaceholders: true,
     autoCloseAfterInject: true,
     autoInterceptChatPaste: false,
+    autoDismissPastePill: true,
     sideTabEdge: 'right',
     sideTabPosPct: 54
   }
@@ -95,6 +96,8 @@
         typeof src.autoInterceptChatPaste === 'boolean'
           ? src.autoInterceptChatPaste
           : DEFAULT_PREFS.autoInterceptChatPaste,
+      autoDismissPastePill:
+        typeof src.autoDismissPastePill === 'boolean' ? src.autoDismissPastePill : DEFAULT_PREFS.autoDismissPastePill,
       sideTabEdge: VALID_EDGES.has(src.sideTabEdge) ? src.sideTabEdge : DEFAULT_PREFS.sideTabEdge,
       sideTabPosPct: clampNumber(legacyTop, 5, 95, DEFAULT_PREFS.sideTabPosPct)
     }
@@ -1727,8 +1730,11 @@
       --bc-border: rgba(255, 255, 255, 0.12);
       --bc-text: #e6edf3;
       --bc-text-dim: #9aa5b4;
-      --bc-primary: #3b82f6;
-      --bc-primary-hover: #2563eb;
+      --bc-primary: #2563eb;
+      --bc-primary-hover: #1d4ed8;
+      --bc-accent-text: #60a5fa;
+      --bc-success-text: #34d399;
+      --bc-error-text: #f87171;
       --bc-warn-bg: rgba(245, 158, 11, 0.14);
       --bc-warn-border: rgba(245, 158, 11, 0.38);
       --bc-warn-text: #fbbf24;
@@ -1741,10 +1747,13 @@
       --bc-input-bg: rgba(248, 250, 252, 0.98);
       --bc-border: rgba(15, 23, 42, 0.12);
       --bc-text: #0f172a;
-      --bc-text-dim: #64748b;
+      --bc-text-dim: #475569;
+      --bc-accent-text: #1d4ed8;
+      --bc-success-text: #065f46;
+      --bc-error-text: #b91c1c;
       --bc-warn-bg: rgba(245, 158, 11, 0.12);
       --bc-warn-border: rgba(217, 119, 6, 0.35);
-      --bc-warn-text: #b45309;
+      --bc-warn-text: #92400e;
       --bc-shadow: 0 14px 36px rgba(15, 23, 42, 0.18), 0 2px 10px rgba(15, 23, 42, 0.08);
       --bc-scroll-thumb: rgba(15, 23, 42, 0.22);
     }
@@ -1773,10 +1782,10 @@
     .bc-hud-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; font-weight: 600; }
     .bc-hud-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
     .bc-hud-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .bc-hud-pct { font-variant-numeric: tabular-nums; font-size: 11.5px; color: var(--bc-primary); flex-shrink: 0; }
-    .bc-hud[data-state="success"] .bc-hud-pct { color: #10b981; }
-    .bc-hud[data-state="error"] .bc-hud-pct { color: #ef4444; }
-    .bc-hud[data-state="warn"] .bc-hud-pct { color: #f59e0b; }
+    .bc-hud-pct { font-variant-numeric: tabular-nums; font-size: 11.5px; color: var(--bc-accent-text); flex-shrink: 0; }
+    .bc-hud[data-state="success"] .bc-hud-pct { color: var(--bc-success-text); }
+    .bc-hud[data-state="error"] .bc-hud-pct { color: var(--bc-error-text); }
+    .bc-hud[data-state="warn"] .bc-hud-pct { color: var(--bc-warn-text); }
     .bc-hud-sub { font-size: 11px; color: var(--bc-text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .bc-spinner {
       width: 14px; height: 14px; border-radius: 50%;
@@ -1802,28 +1811,31 @@
       opacity: 1; visibility: visible; pointer-events: auto; transform: translate(-50%, 0);
       backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
     }
-    .bc-pill-btn { border: none; border-radius: 999px; padding: 4px 10px; background: var(--bc-primary); color: #fff; font-size: 11px; font-weight: 600; cursor: pointer; }
+    .bc-pill-btn { border: none; border-radius: 999px; min-height: 24px; padding: 4px 10px; background: var(--bc-primary); color: #fff; font-size: 11px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
     .bc-pill-btn:hover { background: var(--bc-primary-hover); }
-    .bc-pill-close { border: none; background: transparent; color: var(--bc-text-dim); cursor: pointer; padding: 2px 6px; font-size: 13px; border-radius: 50%; }
+    .bc-pill-close { border: none; background: transparent; color: var(--bc-text-dim); cursor: pointer; min-width: 24px; min-height: 24px; padding: 2px 6px; font-size: 13px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; }
     .bc-pill-close:hover { color: var(--bc-text); }
 
     .bc-side-tab {
       position: fixed; margin: 0;
-      background: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%); color: #ffffff;
+      min-width: 24px; min-height: 24px;
+      background: linear-gradient(180deg, #2563eb 0%, #1d4ed8 100%); color: #ffffff;
       border: 1px solid rgba(255, 255, 255, 0.24);
       cursor: grab; font-size: 11px; font-weight: 700; letter-spacing: 1px; line-height: 1;
       box-shadow: 0 2px 10px rgba(37, 99, 235, 0.32); user-select: none; touch-action: none;
-      opacity: 0.72; z-index: 2147483645;
+      opacity: 1; z-index: 2147483645;
+      display: inline-flex; align-items: center; justify-content: center;
       transition: opacity 0.14s ease, transform 0.14s ease, border-radius 0.14s ease;
     }
-    .bc-side-tab:hover, .bc-side-tab:focus-visible { opacity: 1; outline: none; }
-    .bc-side-tab[data-edge="right"] { writing-mode: vertical-rl; padding: 7px 4px; border-right: none; border-radius: 6px 0 0 6px; transform: translate(calc(100% - 7px), -50%); }
+    .bc-side-tab:hover, .bc-side-tab:focus-visible { opacity: 1; }
+    .bc-side-tab:focus-visible { outline: 2px solid #ffffff; outline-offset: -3px; }
+    .bc-side-tab[data-edge="right"] { writing-mode: vertical-rl; padding: 8px 6px; border-right: none; border-radius: 6px 0 0 6px; transform: translate(calc(100% - 24px), -50%); }
     .bc-side-tab[data-edge="right"]:hover, .bc-side-tab[data-edge="right"]:focus-visible { transform: translate(0, -50%); }
-    .bc-side-tab[data-edge="left"] { writing-mode: vertical-rl; padding: 7px 4px; border-left: none; border-radius: 0 6px 6px 0; transform: translate(calc(-100% + 7px), -50%); }
+    .bc-side-tab[data-edge="left"] { writing-mode: vertical-rl; padding: 8px 6px; border-left: none; border-radius: 0 6px 6px 0; transform: translate(calc(-100% + 24px), -50%); }
     .bc-side-tab[data-edge="left"]:hover, .bc-side-tab[data-edge="left"]:focus-visible { transform: translate(0, -50%); }
-    .bc-side-tab[data-edge="top"] { writing-mode: horizontal-tb; padding: 4px 8px; border-top: none; border-radius: 0 0 6px 6px; transform: translate(-50%, calc(-100% + 7px)); }
+    .bc-side-tab[data-edge="top"] { writing-mode: horizontal-tb; padding: 6px 10px; border-top: none; border-radius: 0 0 6px 6px; transform: translate(-50%, calc(-100% + 24px)); }
     .bc-side-tab[data-edge="top"]:hover, .bc-side-tab[data-edge="top"]:focus-visible { transform: translate(-50%, 0); }
-    .bc-side-tab[data-edge="bottom"] { writing-mode: horizontal-tb; padding: 4px 8px; border-bottom: none; border-radius: 6px 6px 0 0; transform: translate(-50%, calc(100% - 7px)); }
+    .bc-side-tab[data-edge="bottom"] { writing-mode: horizontal-tb; padding: 6px 10px; border-bottom: none; border-radius: 6px 6px 0 0; transform: translate(-50%, calc(100% - 24px)); }
     .bc-side-tab[data-edge="bottom"]:hover, .bc-side-tab[data-edge="bottom"]:focus-visible { transform: translate(-50%, 0); }
     .bc-side-tab.dragging { cursor: grabbing; opacity: 1; transition: none; border: 1px solid rgba(255, 255, 255, 0.36); border-radius: 6px; transform: translate(-50%, -50%) !important; }
     .bc-side-tab.hidden { display: none; }
@@ -1872,31 +1884,32 @@
     }
     .bc-panel.dragging .bc-header { cursor: grabbing; }
     .bc-title-wrap { display: flex; align-items: center; gap: 7px; min-width: 0; }
-    .bc-drag-hint { font-size: 11px; color: var(--bc-text-dim); opacity: 0.7; line-height: 1; }
+    .bc-drag-hint { font-size: 11px; color: var(--bc-text-dim); line-height: 1; }
     .bc-title { font-weight: 600; font-size: 13.5px; color: var(--bc-text); white-space: nowrap; }
-    .bc-tag { font-size: 10px; padding: 1px 6px; background: rgba(59, 130, 246, 0.16); color: #60a5fa; border-radius: 4px; border: 1px solid rgba(59, 130, 246, 0.3); white-space: nowrap; }
-    :host([data-theme="light"]) .bc-tag { color: #2563eb; }
+    .bc-tag { font-size: 10px; padding: 1px 6px; background: rgba(59, 130, 246, 0.16); color: var(--bc-accent-text); border-radius: 4px; border: 1px solid rgba(59, 130, 246, 0.3); white-space: nowrap; }
     .bc-actions { display: flex; align-items: center; gap: 4px; }
-    .bc-icon-btn { background: transparent; border: none; color: var(--bc-text-dim); padding: 4px 7px; border-radius: 6px; cursor: pointer; font-size: 13px; transition: background 0.15s, color 0.15s; }
+    .bc-icon-btn { background: transparent; border: none; color: var(--bc-text-dim); min-width: 24px; min-height: 24px; padding: 4px 7px; border-radius: 6px; cursor: pointer; font-size: 13px; display: inline-flex; align-items: center; justify-content: center; transition: background 0.15s, color 0.15s; }
     .bc-icon-btn:hover:not(:disabled) { background: rgba(128, 128, 128, 0.14); color: var(--bc-text); }
     .bc-icon-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .bc-pos-bar { display: none; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 10px; border-bottom: 1px solid var(--bc-border); background: var(--bc-surface); font-size: 11px; color: var(--bc-text-dim); }
+    .bc-pos-bar.open { display: flex; }
+    .bc-pos-group { display: inline-flex; align-items: center; gap: 4px; }
 
     .bc-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--bc-scroll-thumb) transparent; }
     .bc-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
     .bc-seg { display: inline-flex; background: var(--bc-surface); border: 1px solid var(--bc-border); border-radius: 8px; padding: 2px; gap: 2px; }
-    .bc-seg-btn { border: none; background: transparent; color: var(--bc-text-dim); padding: 3px 8px; font-size: 11px; font-weight: 500; border-radius: 6px; cursor: pointer; transition: all 0.15s; }
+    .bc-seg-btn { border: none; background: transparent; color: var(--bc-text-dim); min-width: 24px; min-height: 24px; padding: 3px 8px; font-size: 11px; font-weight: 500; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; transition: all 0.15s; }
     .bc-seg-btn.active { background: var(--bc-primary); color: #fff; }
     .bc-seg-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-    .bc-quick-btn { border: 1px solid rgba(16, 185, 129, 0.42); background: rgba(16, 185, 129, 0.14); color: #10b981; border-radius: 7px; padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer; transition: all 0.15s; }
+    .bc-quick-btn { border: 1px solid rgba(16, 185, 129, 0.42); background: rgba(16, 185, 129, 0.14); color: var(--bc-success-text); border-radius: 7px; min-height: 24px; padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer; transition: all 0.15s; }
     .bc-quick-btn:hover:not(:disabled) { background: rgba(16, 185, 129, 0.24); }
     .bc-quick-btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .bc-delivery-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 6px; margin-top: 2px; border-top: 1px solid var(--bc-border); font-size: 11.5px; flex-wrap: wrap; }
     .bc-input-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--bc-text-dim); margin-bottom: 4px; }
-    .bc-paste-btn { color: #3b82f6; background: transparent; border: none; cursor: pointer; font-size: 11px; font-weight: 500; padding: 2px 4px; border-radius: 4px; }
+    .bc-paste-btn { color: var(--bc-accent-text); background: transparent; border: none; cursor: pointer; font-size: 11px; font-weight: 500; min-height: 24px; padding: 2px 6px; border-radius: 4px; display: inline-flex; align-items: center; }
     .bc-paste-btn:hover:not(:disabled) { text-decoration: underline; }
     .bc-paste-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-    .bc-large-badge { display: none; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; padding: 5px 9px; margin-bottom: 5px; border-radius: 6px; background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.3); color: #60a5fa; }
-    :host([data-theme="light"]) .bc-large-badge { color: #1d4ed8; }
+    .bc-large-badge { display: none; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; padding: 5px 9px; margin-bottom: 5px; border-radius: 6px; background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.3); color: var(--bc-accent-text); }
     .bc-textarea { width: 100%; height: 104px; background: var(--bc-input-bg); border: 1px solid var(--bc-border); border-radius: 8px; padding: 9px; color: var(--bc-text); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; resize: vertical; outline: none; transition: border-color 0.18s; scrollbar-width: thin; scrollbar-color: var(--bc-scroll-thumb) transparent; }
     .bc-textarea:focus { border-color: var(--bc-primary); }
     .bc-btn-primary { width: 100%; padding: 8px 14px; background: var(--bc-primary); border: none; border-radius: 8px; color: #fff; font-weight: 600; font-size: 12.5px; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px; transition: background 0.15s; }
@@ -1907,14 +1920,14 @@
     .bc-inline-progress.show { display: flex; }
     .bc-inline-progress-head { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; font-weight: 500; gap: 8px; }
     .bc-inline-progress-msg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .bc-inline-progress-pct { font-variant-numeric: tabular-nums; color: var(--bc-primary); flex-shrink: 0; }
+    .bc-inline-progress-pct { font-variant-numeric: tabular-nums; color: var(--bc-accent-text); flex-shrink: 0; }
 
     .bc-alert { display: none; padding: 7px 10px; border-radius: 8px; font-size: 11px; background: var(--bc-warn-bg); border: 1px solid var(--bc-warn-border); color: var(--bc-warn-text); align-items: center; justify-content: space-between; gap: 8px; }
-    .bc-alert-btn { border: 1px solid currentColor; background: transparent; color: inherit; font-size: 10.5px; padding: 2px 7px; border-radius: 5px; cursor: pointer; flex-shrink: 0; }
+    .bc-alert-btn { border: 1px solid currentColor; background: transparent; color: inherit; font-size: 10.5px; min-width: 24px; min-height: 24px; padding: 2px 7px; border-radius: 5px; cursor: pointer; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; }
     .bc-alert-btn:disabled { opacity: 0.5; cursor: not-allowed; }
     .bc-result-box { padding: 11px; background: var(--bc-surface); border: 1px solid var(--bc-border); border-radius: 10px; display: none; flex-direction: column; gap: 9px; }
     .bc-summary-row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 600; }
-    .bc-stat-badge { color: #10b981; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.32); padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    .bc-stat-badge { color: var(--bc-success-text); background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.32); padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
 
     .bc-file-card { padding: 9px 11px; border-radius: 8px; border: 1px solid var(--bc-border); background: var(--bc-input-bg); display: flex; align-items: center; gap: 10px; }
     .bc-file-card.dimmed { opacity: 0.45; pointer-events: none; }
@@ -1929,7 +1942,7 @@
     .bc-btn-sub { flex: 1; padding: 7px 10px; border-radius: 7px; font-size: 12px; font-weight: 500; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 5px; transition: all 0.15s; border: 1px solid var(--bc-border); background: rgba(128, 128, 128, 0.08); color: var(--bc-text); }
     .bc-btn-sub:hover:not(:disabled) { background: rgba(128, 128, 128, 0.16); }
     .bc-btn-sub:disabled { opacity: 0.55; cursor: not-allowed; }
-    .bc-btn-inject { background: rgba(16, 185, 129, 0.18); border-color: rgba(16, 185, 129, 0.44); color: #10b981; font-weight: 600; }
+    .bc-btn-inject { background: rgba(16, 185, 129, 0.18); border-color: rgba(16, 185, 129, 0.44); color: var(--bc-success-text); font-weight: 600; }
     .bc-btn-inject:hover:not(:disabled) { background: rgba(16, 185, 129, 0.28); }
 
     .bc-tree-toggle { font-size: 11px; color: var(--bc-text-dim); cursor: pointer; display: flex; align-items: center; justify-content: space-between; padding: 3px 0; user-select: none; }
@@ -2008,6 +2021,9 @@
     let repackTimer = null
     let hudHideTimer = null
     let pastePillTimer = null
+    let pastePillVisible = false
+    let pastePillHovered = false
+    let pastePillFocused = false
     let pendingChatPasteText = ''
     let pendingChatPasteTarget = null
 
@@ -2163,6 +2179,7 @@
           prefs.sideTabPosPct = nextPct
           applyDockTabPosition(tabEl, nextEdge, nextPct)
           savePrefs(prefs)
+          syncEdgeButtonsUI()
         }
         dragged = false
       }
@@ -2245,6 +2262,104 @@
       handleEl.addEventListener('pointerup', finishDrag)
       handleEl.addEventListener('pointercancel', finishDrag)
       handleEl.addEventListener('lostpointercapture', finishDrag)
+    }
+
+    const EDGE_CYCLE = ['right', 'bottom', 'left', 'top']
+
+    function setDockEdge(nextEdge, tabEl = sideTabBtn) {
+      if (!VALID_EDGES.has(nextEdge)) return
+      prefs.sideTabEdge = nextEdge
+      applyDockTabPosition(tabEl, prefs.sideTabEdge, prefs.sideTabPosPct, 12)
+      savePrefs(prefs)
+      syncEdgeButtonsUI()
+      if (isOpen) {
+        panelManuallyDragged = false
+        positionPanelNearDock(14)
+      }
+    }
+
+    function moveDockTabByArrow(key, shiftKey, tabEl = sideTabBtn) {
+      const stepPct = 5
+      const curEdge = prefs.sideTabEdge
+      if (shiftKey) {
+        const edgeMap = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'top', ArrowDown: 'bottom' }
+        setDockEdge(edgeMap[key], tabEl)
+        return
+      }
+      if (curEdge === 'left' || curEdge === 'right') {
+        if (key === 'ArrowLeft') {
+          setDockEdge('left', tabEl)
+          return
+        }
+        if (key === 'ArrowRight') {
+          setDockEdge('right', tabEl)
+          return
+        }
+        if (key === 'ArrowUp') {
+          if (prefs.sideTabPosPct <= 5) {
+            setDockEdge('top', tabEl)
+            return
+          }
+          prefs.sideTabPosPct = Number(
+            clampNumber(prefs.sideTabPosPct - stepPct, 5, 95, prefs.sideTabPosPct).toFixed(2)
+          )
+        } else if (key === 'ArrowDown') {
+          if (prefs.sideTabPosPct >= 95) {
+            setDockEdge('bottom', tabEl)
+            return
+          }
+          prefs.sideTabPosPct = Number(
+            clampNumber(prefs.sideTabPosPct + stepPct, 5, 95, prefs.sideTabPosPct).toFixed(2)
+          )
+        }
+      } else {
+        if (key === 'ArrowUp') {
+          setDockEdge('top', tabEl)
+          return
+        }
+        if (key === 'ArrowDown') {
+          setDockEdge('bottom', tabEl)
+          return
+        }
+        if (key === 'ArrowLeft') {
+          if (prefs.sideTabPosPct <= 5) {
+            setDockEdge('left', tabEl)
+            return
+          }
+          prefs.sideTabPosPct = Number(
+            clampNumber(prefs.sideTabPosPct - stepPct, 5, 95, prefs.sideTabPosPct).toFixed(2)
+          )
+        } else if (key === 'ArrowRight') {
+          if (prefs.sideTabPosPct >= 95) {
+            setDockEdge('right', tabEl)
+            return
+          }
+          prefs.sideTabPosPct = Number(
+            clampNumber(prefs.sideTabPosPct + stepPct, 5, 95, prefs.sideTabPosPct).toFixed(2)
+          )
+        }
+      }
+      applyDockTabPosition(tabEl, prefs.sideTabEdge, prefs.sideTabPosPct, 12)
+      savePrefs(prefs)
+      syncEdgeButtonsUI()
+    }
+
+    function stepMovePanel(dx, dy, marginPx = 14) {
+      if (!panelEl) return
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800
+      const rect = panelEl.getBoundingClientRect()
+      const w = panelEl.offsetWidth || rect.width || 445
+      const h = panelEl.offsetHeight || rect.height || 360
+      const curLeft = Number.isFinite(parseFloat(panelEl.style.left)) ? parseFloat(panelEl.style.left) : rect.left
+      const curTop = Number.isFinite(parseFloat(panelEl.style.top)) ? parseFloat(panelEl.style.top) : rect.top
+      const nextLeft = Math.min(Math.max(marginPx, curLeft + dx), Math.max(marginPx, vw - w - marginPx))
+      const nextTop = Math.min(Math.max(marginPx, curTop + dy), Math.max(marginPx, vh - h - marginPx))
+      panelManuallyDragged = true
+      panelEl.style.left = `${Math.round(nextLeft)}px`
+      panelEl.style.top = `${Math.round(nextTop)}px`
+      panelEl.style.right = 'auto'
+      panelEl.style.bottom = 'auto'
     }
 
     const hudSpinner = safeEl('span', { className: 'bc-spinner' })
@@ -2368,20 +2483,73 @@
         },
         '⚡ 转为附件秒传'
       ),
-      safeEl('button', { type: 'button', className: 'bc-pill-close', title: '忽略', onClick: hidePastePill }, '✕')
+      safeEl(
+        'button',
+        {
+          type: 'button',
+          className: 'bc-pill-close',
+          title: '关闭提示 (Esc)',
+          'aria-label': '关闭提示',
+          onClick: hidePastePill
+        },
+        '✕'
+      )
     )
 
-    function showPastePill(fileCount, text, targetEl) {
+    function pausePastePillTimer() {
       clearTimeout(pastePillTimer)
+      pastePillTimer = null
+    }
+
+    function schedulePastePillAutoHide() {
+      clearTimeout(pastePillTimer)
+      pastePillTimer = null
+      if (!pastePillVisible || !prefs.autoDismissPastePill || pastePillHovered || pastePillFocused) return
+      pastePillTimer = setTimeout(hidePastePill, 7500)
+    }
+
+    pastePillEl.addEventListener('pointerenter', () => {
+      pastePillHovered = true
+      pausePastePillTimer()
+    })
+    pastePillEl.addEventListener('pointerleave', () => {
+      pastePillHovered = false
+      schedulePastePillAutoHide()
+    })
+    pastePillEl.addEventListener('focusin', () => {
+      pastePillFocused = true
+      pausePastePillTimer()
+    })
+    pastePillEl.addEventListener('focusout', (e) => {
+      if (e.relatedTarget && pastePillEl.contains?.(e.relatedTarget)) return
+      pastePillFocused = false
+      schedulePastePillAutoHide()
+    })
+    pastePillEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        hidePastePill()
+      }
+    })
+
+    function showPastePill(fileCount, text, targetEl) {
+      pausePastePillTimer()
+      pastePillVisible = true
+      pastePillHovered = false
+      pastePillFocused = false
       pendingChatPasteText = text
       pendingChatPasteTarget = targetEl || null
       pillTextEl.textContent = `📦 检测到 BlockClip 代码 (${fileCount} 个文件)`
       pastePillEl.classList.add('show')
-      pastePillTimer = setTimeout(hidePastePill, 7500)
+      schedulePastePillAutoHide()
     }
 
     function hidePastePill() {
-      clearTimeout(pastePillTimer)
+      pausePastePillTimer()
+      pastePillVisible = false
+      pastePillHovered = false
+      pastePillFocused = false
       pendingChatPasteText = ''
       pendingChatPasteTarget = null
       pastePillEl.classList.remove('show')
@@ -2515,13 +2683,22 @@
         type: 'button',
         className: 'bc-side-tab',
         dataset: { edge: prefs.sideTabEdge },
-        title: '自由拖动吸附上下左右四边 · 点击打开 BlockClip 面板 (Alt+B) | 剪贴板一键秒传 (Alt+Shift+Z)',
+        title: '拖动或方向键调整边缘位置 · 点击打开 BlockClip 面板 (Alt+B) | 剪贴板一键秒传 (Alt+Shift+Z)',
+        'aria-label': '打开 BlockClip 面板，聚焦后可使用方向键调整吸附位置',
         onClick: () => {
           if (performance.now() < Number(sideTabBtn.dataset.bcSuppressUntil || 0)) {
             delete sideTabBtn.dataset.bcSuppressUntil
             return
           }
           setPanelOpen(true)
+        },
+        onKeydown: (e) => {
+          if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return
+          if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+            e.preventDefault()
+            e.stopPropagation()
+            moveDockTabByArrow(e.key, Boolean(e.shiftKey), sideTabBtn)
+          }
         }
       },
       'ZIP'
@@ -2670,6 +2847,10 @@
         'autoInterceptChatPaste',
         () => syncAutoInterceptAttr()
       ),
+      makeSettingToggle('底部转附件提示自动消失（7.5秒）', 'autoDismissPastePill', (checked) => {
+        if (!checked) pausePastePillTimer()
+        else schedulePastePillAutoHide()
+      }),
       safeEl(
         'div',
         { className: 'bc-delivery-row' },
@@ -3397,24 +3578,138 @@
       '⚡ 还原层级并打包 ZIP'
     )
 
+    const edgeButtons = [
+      { edge: 'left', label: '左' },
+      { edge: 'top', label: '上' },
+      { edge: 'bottom', label: '下' },
+      { edge: 'right', label: '右' }
+    ].map((item) =>
+      safeEl(
+        'button',
+        {
+          type: 'button',
+          className: 'bc-seg-btn bc-edge-btn',
+          dataset: { edge: item.edge },
+          title: `吸附到${item.label}边`,
+          onClick: () => setDockEdge(item.edge, sideTabBtn)
+        },
+        item.label
+      )
+    )
+
+    function syncEdgeButtonsUI() {
+      for (const btn of edgeButtons) {
+        const active = btn.dataset.edge === prefs.sideTabEdge
+        btn.className = `bc-seg-btn bc-edge-btn${active ? ' active' : ''}`
+        btn.setAttribute('aria-pressed', String(active))
+      }
+    }
+    syncEdgeButtonsUI()
+
+    const stepButtons = [
+      { dx: -24, dy: 0, label: '←', title: '向左移动面板', step: 'left' },
+      { dx: 0, dy: -24, label: '↑', title: '向上移动面板', step: 'up' },
+      { dx: 0, dy: 24, label: '↓', title: '向下移动面板', step: 'down' },
+      { dx: 24, dy: 0, label: '→', title: '向右移动面板', step: 'right' }
+    ].map((item) =>
+      safeEl(
+        'button',
+        {
+          type: 'button',
+          className: 'bc-icon-btn bc-step-btn',
+          dataset: { step: item.step },
+          title: item.title,
+          'aria-label': item.title,
+          onClick: () => stepMovePanel(item.dx, item.dy, 14)
+        },
+        item.label
+      )
+    )
+
+    const posBarEl = safeEl(
+      'div',
+      { className: 'bc-pos-bar' },
+      safeEl('div', { className: 'bc-pos-group' }, safeEl('span', {}, '位置'), ...stepButtons),
+      safeEl(
+        'div',
+        { className: 'bc-pos-group' },
+        safeEl('span', {}, '吸附'),
+        safeEl('div', { className: 'bc-seg' }, edgeButtons)
+      )
+    )
+
+    const movePanelBtn = safeEl(
+      'button',
+      {
+        type: 'button',
+        className: 'bc-icon-btn bc-drag-hint bc-move-btn',
+        title: '移动面板：点击展开位置控制，聚焦后可用方向键微调位置（Shift+方向键切换吸附边）',
+        'aria-label': '移动面板位置',
+        'aria-expanded': 'false',
+        onClick: () => {
+          const open = posBarEl.classList.toggle('open')
+          movePanelBtn.setAttribute('aria-expanded', String(open))
+          requestAnimationFrame(() => positionPanelNearDock(14))
+        },
+        onKeydown: (e) => {
+          if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+            e.preventDefault()
+            e.stopPropagation()
+            if (e.shiftKey) {
+              const edgeMap = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'top', ArrowDown: 'bottom' }
+              setDockEdge(edgeMap[e.key], sideTabBtn)
+            } else {
+              const deltaMap = {
+                ArrowLeft: [-24, 0],
+                ArrowRight: [24, 0],
+                ArrowUp: [0, -24],
+                ArrowDown: [0, 24]
+              }
+              const [dx, dy] = deltaMap[e.key]
+              stepMovePanel(dx, dy, 14)
+            }
+          }
+        }
+      },
+      '⋮⋮'
+    )
+
+    const dockCycleBtn = safeEl(
+      'button',
+      {
+        type: 'button',
+        className: 'bc-icon-btn bc-dock-cycle-btn',
+        title: '单次点击切换停靠边缘（右→下→左→上）',
+        'aria-label': '切换停靠边缘',
+        onClick: () => {
+          const idx = EDGE_CYCLE.indexOf(prefs.sideTabEdge)
+          const nextEdge = EDGE_CYCLE[(idx + 1) % EDGE_CYCLE.length]
+          setDockEdge(nextEdge, sideTabBtn)
+        }
+      },
+      '⇄'
+    )
+
     const panelHeaderEl = safeEl(
       'div',
-      { className: 'bc-header', title: '按住标题栏可上下拖动面板位置' },
+      { className: 'bc-header', title: '按住标题栏可拖动，或点击位置按钮/使用方向键移动面板' },
       safeEl(
         'div',
         { className: 'bc-title-wrap' },
-        safeEl('span', { className: 'bc-drag-hint' }, '⋮⋮'),
+        movePanelBtn,
         safeEl('span', { className: 'bc-title' }, '📦 BlockClip to ZIP'),
         safeEl('span', { className: 'bc-tag' }, IS_AISTUDIO ? 'AI Studio' : 'Gemini'),
-        safeEl('span', { style: { fontSize: '10.5px', opacity: '0.65' } }, 'v3.1.13')
+        safeEl('span', { style: { fontSize: '10.5px', color: 'var(--bc-text-dim)' } }, 'v3.1.13')
       ),
-      safeEl('div', { className: 'bc-actions' }, settingsBtn, clearBtn, closeBtn)
+      safeEl('div', { className: 'bc-actions' }, dockCycleBtn, settingsBtn, clearBtn, closeBtn)
     )
 
     const panelEl = safeEl(
       'div',
       { className: 'bc-panel hidden' },
       panelHeaderEl,
+      posBarEl,
       safeEl(
         'div',
         { className: 'bc-body' },
@@ -3644,12 +3939,18 @@
           runInstantFromClipboard()
           return
         }
-        if (e.key === 'Escape' && isOpen) {
+        if (e.key === 'Escape') {
           if (e.isComposing || e.key === 'Process') return
-          if (shadow.activeElement === nameInputEl) return
-          e.preventDefault()
-          e.stopPropagation()
-          setPanelOpen(false)
+          if (isOpen) {
+            if (shadow.activeElement === nameInputEl) return
+            e.preventDefault()
+            e.stopPropagation()
+            setPanelOpen(false)
+          } else if (pastePillVisible) {
+            e.preventDefault()
+            e.stopPropagation()
+            hidePastePill()
+          }
         }
       },
       true
