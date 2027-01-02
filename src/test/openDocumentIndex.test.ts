@@ -220,7 +220,18 @@ describe('OpenDocumentIndex', () => {
       return originalLoad?.call(Module, request, parent, isMain)
     }
 
-    for (const rel of ['../vscodeFileReader', '../clipStack', '../extension']) {
+    const modulesToClear = [
+      '../vscodeFileReader',
+      '../clipStack',
+      '../workspaceUtils',
+      '../directoryTraversal',
+      '../clipboardExporter',
+      '../copyCommands',
+      '../clipStackQuickPick',
+      '../clipStackCommands',
+      '../extension'
+    ]
+    for (const rel of modulesToClear) {
       const resolved = require.resolve(rel)
       delete require.cache[resolved]
     }
@@ -235,7 +246,17 @@ describe('OpenDocumentIndex', () => {
       const moduleWithLoad = Module as ModuleWithLoad
       moduleWithLoad._load = originalLoad
     }
-    for (const rel of ['../vscodeFileReader', '../clipStack', '../extension']) {
+    for (const rel of [
+      '../vscodeFileReader',
+      '../clipStack',
+      '../workspaceUtils',
+      '../directoryTraversal',
+      '../clipboardExporter',
+      '../copyCommands',
+      '../clipStackQuickPick',
+      '../clipStackCommands',
+      '../extension'
+    ]) {
       const resolved = require.resolve(rel)
       delete require.cache[resolved]
     }
